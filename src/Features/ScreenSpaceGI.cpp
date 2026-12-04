@@ -346,6 +346,7 @@ void ScreenSpaceGI::DrawDebugSection()
 	}
 	BUFFER_VIEWER_NODE(texAo[0], debugRescale)
 	BUFFER_VIEWER_NODE(texAo[1], debugRescale)
+	BUFFER_VIEWER_NODE(texAoOutput, debugRescale)
 	BUFFER_VIEWER_NODE(texIlY[0], debugRescale)
 	BUFFER_VIEWER_NODE(texIlY[1], debugRescale)
 	BUFFER_VIEWER_NODE(texIlCoCg[0], debugRescale)
@@ -443,7 +444,14 @@ void ScreenSpaceGI::SetupResources()
 		mainTex.texture->GetDesc(&texDesc);
 		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = 5;
+		// Mips the target cannot hold keep null UAVs, which the passes bind as no-ops.
+		const uint mipCount = Util::MipChainLength(texDesc.Width, texDesc.Height, 5);
+		for (uint i = 0; i < 5; ++i) {
+			uavRadiance[i] = nullptr;
+			uavWorkingDepth[i] = nullptr;
+			uavNormal[i] = nullptr;
+		}
+		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = mipCount;
 
 		{
 			texRadiance = eastl::make_unique<Texture2D>(texDesc, "SSGI::Radiance");
@@ -451,7 +459,7 @@ void ScreenSpaceGI::SetupResources()
 			// No default UAV needed: prefilterRadiance binds per-mip UAVs via uavRadiance[].
 
 			// Create individual UAVs for each mip level for prefiltering
-			for (uint i = 0; i < 5; ++i) {
+			for (uint i = 0; i < mipCount; ++i) {
 				D3D11_UNORDERED_ACCESS_VIEW_DESC mipUavDesc = {
 					.Format = DXGI_FORMAT_R11G11B10_FLOAT,
 					.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D,
@@ -494,10 +502,10 @@ void ScreenSpaceGI::SetupResources()
 		{
 			texWorkingDepth = eastl::make_unique<Texture2D>(texDesc, "SSGI::WorkingDepth");
 			texWorkingDepth->CreateSRV(srvDesc);
-			for (int i = 0; i < 5; ++i) {
+			for (uint i = 0; i < mipCount; ++i) {
 				uavDesc.Texture2D.MipSlice = i;
 				DX::ThrowIfFailed(device->CreateUnorderedAccessView(texWorkingDepth->resource.get(), &uavDesc, uavWorkingDepth[i].put()));
-				Util::SetResourceName(uavWorkingDepth[i].get(), "SSGI::WorkingDepth UAV mip%d", i);
+				Util::SetResourceName(uavWorkingDepth[i].get(), "SSGI::WorkingDepth UAV mip%u", i);
 			}
 		}
 
@@ -505,7 +513,7 @@ void ScreenSpaceGI::SetupResources()
 		{
 			texNormal = eastl::make_unique<Texture2D>(texDesc, "SSGI::Normal");
 			texNormal->CreateSRV(srvDesc);
-			for (uint i = 0; i < 5; ++i) {
+			for (uint i = 0; i < mipCount; ++i) {
 				uavDesc.Texture2D.MipSlice = i;
 				DX::ThrowIfFailed(device->CreateUnorderedAccessView(texNormal->resource.get(), &uavDesc, uavNormal[i].put()));
 				Util::SetResourceName(uavNormal[i].get(), "SSGI::Normal UAV mip%u", i);
@@ -553,6 +561,10 @@ void ScreenSpaceGI::SetupResources()
 			texAo[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::AO[1]");
 			texAo[1]->CreateSRV(srvDesc);
 			texAo[1]->CreateUAV(uavDesc);
+
+			texAoOutput = eastl::make_unique<Texture2D>(texDesc, "SSGI::AOOutput");
+			texAoOutput->CreateSRV(srvDesc);
+			texAoOutput->CreateUAV(uavDesc);
 		}
 
 		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R8_UNORM;
@@ -754,11 +766,13 @@ void ScreenSpaceGI::DrawSSGI()
 	if (BSImagespaceShaderISSAOBlurH)
 		BSImagespaceShaderISSAOBlurH->enableSAO = settings.EnableVanillaSSAO;
 
-	if (!(settings.Enabled && ShadersOK())) {
+	if (!(settings.Enabled && ShadersOK()) || globals::state->IsFlatWorldMapOpen()) {
+		queuedResetHistory = true;
 		FLOAT clr[4] = { 0.f, 0.f, 0.f, 0.f };
-		context->ClearUnorderedAccessViewFloat(texAo[outputAoIdx]->uav.get(), clr);
+		context->ClearUnorderedAccessViewFloat(texAoOutput->uav.get(), clr);
 		context->ClearUnorderedAccessViewFloat(texIlY[outputIlIdx]->uav.get(), clr);
 		context->ClearUnorderedAccessViewFloat(texIlCoCg[outputIlIdx]->uav.get(), clr);
+		context->ClearUnorderedAccessViewFloat(texGiSpecular[outputAoIdx]->uav.get(), clr);
 		return;
 	}
 
@@ -850,7 +864,7 @@ void ScreenSpaceGI::DrawSSGI()
 		srvs.at(7) = texIlY[inputGITexIdx]->srv.get();
 		srvs.at(8) = texIlCoCg[inputGITexIdx]->srv.get();
 		srvs.at(9) = texGiSpecular[inputAoTexIdx]->srv.get();
-		srvs.at(10) = nullptr;
+		srvs.at(10) = Util::GetCurrentSceneDepthSRV();
 
 		uavs.at(0) = texRadianceTemp->uav.get();
 		uavs.at(1) = texAccumFrames[!lastFrameAccumTexIdx]->uav.get();
@@ -935,6 +949,7 @@ void ScreenSpaceGI::DrawSSGI()
 		uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
 		uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();
 		uavs.at(4) = texPrevGeo->uav.get();
+		uavs.at(5) = texAoOutput->uav.get();
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
@@ -985,7 +1000,7 @@ void ScreenSpaceGI::DrawSSGI()
 		srvs.at(3) = texIlCoCg[inputGITexIdx]->srv.get();
 		srvs.at(4) = texGiSpecular[inputAoTexIdx]->srv.get();
 
-		uavs.at(0) = texAo[!inputAoTexIdx]->uav.get();
+		uavs.at(0) = texAoOutput->uav.get();
 		uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
 		uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
 		uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();

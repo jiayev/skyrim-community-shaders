@@ -1,0 +1,77 @@
+{
+    "aerosolAbsorption": [0.6615324020385742, 0.7338919639587402, 0.806682825088501],
+    "aerosolFalloff": 0.8333333134651184,
+    "aerosolHumidity": 20.0,
+    "aerosolLoading": 1.0,
+    "aerosolPhaseG": 0.5920916199684143,
+    "aerosolScatter": [9.781353950500488, 13.253780364990234, 17.75579833984375],
+    "aerosolType": 1,
+    "apLumMix": 1.0,
+    "apTrMix": 1.0,
+    "atmosphereRadius": 6420.0,
+    "cloudOriginalMix": 0.5,
+    "cloudRelightMix": 1.0,
+    "cloudShadowRemapRange": [0.0, 1.0],
+    "enableAllExteriorCells": false,
+    "enabled": true,
+    "fallbackZBottom": 0.0,
+    "forceEnableAllInteriorCells": false,
+    "groundAlbedo": [0.20000000298023224, 0.20000000298023224, 0.20000000298023224],
+    "halfResApShadow": false,
+    "lightSkyStatics": true,
+    "masserColor": [0.10000000149011612, 0.06000000238418579, 0.06000000238418579],
+    "masserDiscMatchLight": true,
+    "masserDiskRad": 0.13962633907794952,
+    "overrideDirLight": true,
+    "ozoneAbsorption": [2.291100025177002, 1.5404000282287598, 0.0],
+    "ozoneAbsorptionAP1": [2.2499001026153564, 1.6601999998092651, 0.0],
+    "ozoneAltitude": 40.18025207519531,
+    "ozoneThickness": 35.660709381103516,
+    "planetRadius": 6360.0,
+    "proceduralSun": true,
+    "rayleighFalloff": 0.11498944461345673,
+    "rayleighScatter": [6.604899883270264, 12.345000267028809, 29.413000106811523],
+    "rayleighScatterAP1": [6.9344000816345215, 12.020299911499023, 28.90999984741211],
+    "secundaColor": [0.04000000283122063, 0.05000000074505806, 0.05000000074505806],
+    "secundaDiscMatchLight": true,
+    "secundaDiskRad": 0.06981316953897476,
+    "silverLiningMix": 1.0,
+    "silverLiningSpread": 0.0,
+    "skyStaticsBrightness": 1.0,
+    "sunDiskRad": 0.009250244125723839,
+    "sunlightColor": [102.5711441040039, 99.4940185546875, 97.44258880615234],
+    "trMix": 1.0,
+    "vanillaMix": 0.0,
+    "worldspaceWhitelist": {
+        "DLC01FalmerValley": {
+            "zBottom": 3000.0
+        },
+        "DLC1HunterHQWorld": {
+            "zBottom": -14500.0
+        },
+        "DLC2SolstheimWorld": {
+            "zBottom": 256.0
+        },
+        "MarkarthWorld": {
+            "zBottom": -14500.0
+        },
+        "RiftenWorld": {
+            "zBottom": -14500.0
+        },
+        "SolitudeWorld": {
+            "zBottom": -14500.0
+        },
+        "Tamriel": {
+            "zBottom": -14500.0
+        },
+        "WhiterunDragonsreachWorld": {
+            "zBottom": -14500.0
+        },
+        "WhiterunWorld": {
+            "zBottom": -14500.0
+        },
+        "WindhelmWorld": {
+            "zBottom": -14500.0
+        }
+    }
+}

@@ -1,0 +1,18 @@
+{
+    "_feature": "PhysicalSky",
+    "_metadata": {
+        "description": "Physical Sky scene settings overwrite (Weather)",
+        "timeOfDayEnabled": false
+    },
+    "aerosolAbsorption": {
+        "x": 0.0,
+        "y": 98.88961029052734,
+        "z": 300.0
+    },
+    "aerosolPhaseG": 0.6673588156700134,
+    "aerosolScatter": {
+        "x": 50.0,
+        "y": 49.40513610839844,
+        "z": 47.290916442871094
+    }
+}

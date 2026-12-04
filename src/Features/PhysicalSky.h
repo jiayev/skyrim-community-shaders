@@ -4,6 +4,7 @@
 #include "Utils/TexturePreview.h"
 
 #include "PhysicalSky/Aerosol.h"
+#include "PhysicalSky/AtmosphereLutCache.h"
 #include "PhysicalSky/CloudNoiseGenerator.h"
 #include "PhysicalSky/CloudWeather.h"
 #include "PhysicalSky/Lightning.h"
@@ -169,6 +170,7 @@ struct PhysicalSky final : public Feature
 			{ "SolitudeWorld", { -14500.f } },
 			{ "WhiterunDragonsreachWorld", { -14500.f } },
 			{ "DLC01FalmerValley", { 3000.f } },
+			{ "DLC1HunterHQWorld", { -14500.f } },
 			{ "DLC2SolstheimWorld", { 256.f } }
 		};
 		float fallbackZBottom = 0.f;
@@ -345,6 +347,7 @@ struct PhysicalSky final : public Feature
 	/** @brief Rebuilds normalized finite-disc scattering responses when angular radii or particle optics change. */
 	void UpdateDiskPhaseLut();
 	eastl::unique_ptr<Texture2D> texMsLut = nullptr;  // multiscattering
+	PhysicalSkyLut::AtmosphereLutCache atmosphereLutCache;
 	eastl::unique_ptr<Texture2D> texSvLut = nullptr;  // sky view
 	eastl::unique_ptr<Texture2D> texSkyTail = nullptr;
 	eastl::unique_ptr<Texture3D> texApLut = nullptr;
