@@ -197,9 +197,8 @@ class SceneSettingsPolicyTests(unittest.TestCase):
             ("ozoneAbsorption", "x"), ("ozoneAbsorptionAP1", "x"),
             ("cloudWeather", "layout"), ("cloudWeather", "coverage"),
             ("cloudWeather", "cloudType"), ("cloudWeather", "typeVariation"), ("cloudWeather", "convection"),
-            ("cloudLayer/low", "baseDepthScale"), ("cloudLayer/low", "curvatureRadius"),
             ("cloudLayer/low/weatherSize", "x"), ("cloudLayer/low/weatherSize", "y"),
-            ("cloudLayer/low", "baseAltitude"), ("cloudLayer/low", "worldScale"),
+            ("cloudLayer/low", "baseAltitude"), ("cloudLayer/low", "stormBaseAltitude"),
             ("cloudLayer/low", "stratusExtinction"), ("cloudLayer/low", "cumulusExtinction"),
             ("cloudLayer/low", "stormExtinction"), ("cloudLayer/low", "baseFadeMeters"),
             ("cloudLayer/middle", "densityScale"), ("cloudLayer/middle", "altitude"),
@@ -230,7 +229,7 @@ class SceneSettingsPolicyTests(unittest.TestCase):
             ("enableAllExteriorCells",), ("forceEnableAllInteriorCells",),
             ("fallbackZBottom",), ("planetRadius",), ("atmosphereRadius",),
             ("halfResApShadow",), ("rayMarchRange",), ("shadowVolumeRange",),
-            ("marchStepScale",), ("cloudNoise",),
+            ("marchStepScale",), ("cloudNoise",), ("cloudLayer", "curvatureRadius"),
             # The aerosol mixture, loading and humidity are authoring inputs: the coefficients they
             # derive are what a scene stores, so the inputs themselves must stay out of the layer.
             ("aerosolType",), ("aerosolLoading",), ("aerosolHumidity",),

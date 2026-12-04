@@ -198,8 +198,10 @@ Texture2D<float4> TexSkyTail : register(t66);
 		// Keep planet visibility separate from the smooth, unoccluded LUT.
 		const float discWidth = max(sin(angularRadius) * sinHorizon, 1e-6);
 		const float visibility = smoothstep(-discWidth, discWidth, mu - cosHorizon);
-		[branch] if (visibility <= 0.0 || radius < SharedData::physSkyData.rPlanet) return 0.0;
-		return transmittance.SampleLevel(samp, TrLutUv(radius, mu), 0).rgb * visibility;
+		float3 result = 0.0;
+		[branch] if (visibility > 0.0 && radius >= SharedData::physSkyData.rPlanet)
+			result = transmittance.SampleLevel(samp, TrLutUv(radius, mu), 0).rgb * visibility;
+		return result;
 	}
 
 	float2 TrLutUvPlanet(float3 pos, float3 sunDir)

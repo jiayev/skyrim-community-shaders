@@ -11,6 +11,9 @@
 
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneSettingsManager.h"
+#include "Utils/SceneBlend.h"
+
+struct ImGuiLastItemData;
 
 /// Binds one intercepted ImGui control to a scene entry and owns its gutter toggle.
 namespace SceneWidgetBinding
@@ -28,7 +31,8 @@ namespace SceneWidgetBinding
 			Int,
 			Float,
 			FloatVector,
-			Scalar
+			Scalar,
+			Blend
 		};
 
 		Kind kind = Kind::Float;
@@ -48,6 +52,7 @@ namespace SceneWidgetBinding
 		{
 			return { Kind::Scalar, a_data, 1, a_type };
 		}
+		static Value Blend(SceneBlend* a_data) { return { Kind::Blend, a_data, 1, ImGuiDataType_COUNT }; }
 	};
 
 	/// Scratch for one widget value of any intercepted kind, sized for the widest control.
@@ -103,10 +108,19 @@ namespace SceneWidgetBinding
 		bool* Bool();
 		int* Int();
 		float* Float();
+		SceneBlend* Blend();
+
+		/** @brief Whether controls inside a compound section should be disabled (paused or unbindable). */
+		bool IsReadOnly() const
+		{
+			return state == State::Paused || state == State::Unbound || state == State::Unavailable;
+		}
 
 		/** @brief Closes the disabled scope, commits any edit, and draws the gutter and menu.
+		 *  @param a_headerItem Optional header item for compound sections (e.g. Blend TreeNode/CollapsingHeader)
+		 *                      so hover tooltips, gestures and right-click menus bind to the section header.
 		 *  @return What the intercepted function should return: never true while paused. */
-		bool Finish(bool a_changed);
+		bool Finish(bool a_changed, const ImGuiLastItemData* a_headerItem = nullptr);
 
 		/** @brief How the control resolved this frame. */
 		State GetState() const { return state; }
@@ -311,6 +325,9 @@ namespace SceneWidgetBinding
 		ValueStorage preCall;
 		/// Storage a bound scene control reads and writes, so no write reaches the feature member.
 		ValueStorage holding;
+		/// Non-trivially copyable snapshots for Kind::Blend controls.
+		SceneBlend blendPreCall;
+		SceneBlend blendHolding;
 		/// Whether the control was bound to `holding` rather than the caller's storage.
 		bool boundToHolding = false;
 

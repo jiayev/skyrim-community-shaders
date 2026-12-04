@@ -72,35 +72,46 @@ namespace AtmosphereShadow
 		return dot(float4(depths > positionLS.z), 0.25);
 	}
 
-	/** @brief Sun visibility at a camera-relative position from the cascade shadow map, fading to 1 at the cascade end. */
+	float CloudCascadeOcclusion(uint index, float3 positionLS, float2 dimensions)
+	{
+		if (any(positionLS < 0.0) || any(positionLS > 1.0))
+			return 0.0;
+		const float2 f = frac(positionLS.xy * dimensions - 0.5);
+		const float4 taps = TexDirectShadows.GatherRed(SampTr, float3(positionLS.xy, index)) < positionLS.z;
+		const float occlusion = lerp(lerp(taps.w, taps.z, f.x), lerp(taps.x, taps.y, f.x), f.y);
+		const float2 border = min(positionLS.xy, 1.0 - positionLS.xy) * dimensions;
+		return occlusion * saturate(min(border.x, border.y));
+	}
+
+	/** @brief Sample both scene cascades in the overlap used by the game's shadow pass. */
 	float SampleCascadeShadow(float3 posWorldRel)
 	{
 		uint lightCount, lightStride;
 		DirectionalShadowLights.GetDimensions(lightCount, lightStride);
 		uint shadowWidth, shadowHeight, shadowLayers;
 		TexDirectShadows.GetDimensions(shadowWidth, shadowHeight, shadowLayers);
-		[branch] if (lightCount == 0u || shadowWidth == 0u || shadowHeight == 0u || shadowLayers < 2u) return 1.0;
-
-		const DirectionalShadowLightData light = DirectionalShadowLights[0];
-		const float4 clipPos = mul(FrameBuffer::CameraViewProj, float4(posWorldRel, 1));
-		if (clipPos.w <= 0.0)
-			return 1.0;
-		const float shadowMapDepth = SharedData::GetScreenDepth(clipPos.z / clipPos.w);
-		[branch] if (light.EndSplitDistances.y <= 0.0 || shadowMapDepth >= light.EndSplitDistances.y) return 1.0;
-
-		const uint cascadeIndex = shadowMapDepth >= light.EndSplitDistances.x ? 1u : 0u;
-		const float3 positionLS = mul(light.ShadowProj[cascadeIndex], float4(posWorldRel + FrameBuffer::CameraPosAdjust.xyz, 1)).xyz;
-		// Elevated cloud receivers can leave the light's frustum well before the
-		// camera-depth split. Its last row of blockers does not extend into the sky.
-		if (any(positionLS < 0.0) || any(positionLS > 1.0))
-			return 1.0;
-		const float2 dimensions = float2(shadowWidth, shadowHeight);
-		const float2 f = frac(positionLS.xy * dimensions - 0.5);
-		const float4 taps = TexDirectShadows.GatherRed(SampTr, float3(positionLS.xy, cascadeIndex)) >= positionLS.z;
-		const float visibility = lerp(lerp(taps.w, taps.z, f.x), lerp(taps.x, taps.y, f.x), f.y);
-		const float2 border = min(positionLS.xy, 1.0 - positionLS.xy) * dimensions;
-		const float coverage = saturate(min(border.x, border.y)) * (1.0 - pow(saturate(shadowMapDepth / light.EndSplitDistances.y), 16));
-		return lerp(1.0, visibility, coverage);
+		float transmission = 1.0;
+		[branch] if (lightCount > 0u && shadowWidth > 0u && shadowHeight > 0u && shadowLayers >= 2u)
+		{
+			const DirectionalShadowLightData light = DirectionalShadowLights[0];
+			const float4 clipPos = mul(FrameBuffer::CameraViewProj, float4(posWorldRel, 1));
+			const float shadowMapDepth = SharedData::GetScreenDepth(clipPos.z / max(clipPos.w, 1e-20));
+			[branch] if (clipPos.w > 0.0 && light.EndSplitDistances.y > 0.0 && shadowMapDepth < light.EndSplitDistances.y)
+			{
+				const float4 world = float4(posWorldRel + FrameBuffer::CameraPosAdjust.xyz, 1);
+				const float2 dimensions = float2(shadowWidth, shadowHeight);
+				const float overlap = light.EndSplitDistances.x - light.StartSplitDistances.y;
+				const float blend = overlap > 0.0 ? smoothstep(0.0, overlap, shadowMapDepth - light.StartSplitDistances.y) :
+				                                    step(light.EndSplitDistances.x, shadowMapDepth);
+				float occlusion = 0.0;
+				[branch] if (blend < 1.0)
+					occlusion = (1.0 - blend) * CloudCascadeOcclusion(0u, mul(light.ShadowProj[0], world).xyz, dimensions);
+				[branch] if (blend > 0.0)
+					occlusion += blend * CloudCascadeOcclusion(1u, mul(light.ShadowProj[1], world).xyz, dimensions);
+				transmission = 1.0 - occlusion * (1.0 - pow(saturate(shadowMapDepth / light.EndSplitDistances.y), 16));
+			}
+		}
+		return transmission;
 	}
 
 	float SampleShadow(float3 posWorldRel, float distance, ShadowRayData ray)

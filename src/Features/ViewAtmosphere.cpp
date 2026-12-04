@@ -627,7 +627,7 @@ void ViewAtmosphere::CompositeAfterWater()
 	context->CSSetShaderResources(113, 1, &lightningChannels);
 	std::array<ID3D11ShaderResourceView*, 2> depths = {
 		renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV,
-		sky.texVolFilteredAux ? sky.texVolFilteredAux->srv.get() : nullptr
+		sky.texVolAux ? sky.texVolAux->srv.get() : nullptr
 	};
 	context->CSSetShaderResources(40, 2, depths.data());
 	std::array<ID3D11SamplerState*, 5> samplers = { linearSampler.get(), nullptr, nullptr, linearSampler.get(), linearSampler.get() };
@@ -653,8 +653,8 @@ void ViewAtmosphere::CompositeAfterWater()
 	context->CSSetConstantBuffers(12, 1, &nullBuffer);
 	std::array<ID3D11SamplerState*, 5> nullSamplers = {};
 	context->CSSetSamplers(0, static_cast<uint32_t>(nullSamplers.size()), nullSamplers.data());
-	if (sky.texVolFilteredAux) {
-		auto* aux = sky.texVolFilteredAux->srv.get();
+	if (sky.texVolAux) {
+		auto* aux = sky.texVolAux->srv.get();
 		context->PSSetShaderResources(116, 1, &aux);
 	}
 	mediumCompositeFrame = globals::state->frameCount;

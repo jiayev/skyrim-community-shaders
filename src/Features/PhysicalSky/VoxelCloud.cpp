@@ -399,136 +399,109 @@ std::array<uint32_t, 4> VoxelCloudManager::ScreenRect(float bottomZ, uint32_t wi
 
 void VoxelCloudManager::DrawSettings(SceneBlend& selection, const std::string& worldspace, float3 cameraMeters)
 {
-	if (!scanned)
-		LoadInstances();
-	if (ImGui::Button(T(TKEY("voxel_scan"), "Reload voxel cloud assets")))
-		LoadInstances();
-	ImGui::TextUnformatted(kRoot);
-	ImGui::TextWrapped("%s", T(TKEY("voxel_scene_hint"), "Each scene has its own voxel cloud placements. When switching scenes, the two cloud configurations fade in and out."));
-	const auto* armed = SceneWidgetInterceptor::GetArmedContext();
-	const bool scene = armed && !armed->baseline;
-	auto* manager = SceneSettingsManager::GetSingleton();
-	const SceneSettingsManager::SettingIdentity identity{ "PhysicalSky", {}, "voxelClouds" };
-	std::optional<size_t> entryIndex;
-	nlohmann::json value = selection;
-	bool editable = true;
-	if (scene) {
-		entryIndex = manager->FindContextUserEntry(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-		const auto entries = manager->GetContextEntries(armed->contextId);
-		if (!entryIndex || *entryIndex >= entries.size() || entries[*entryIndex].deleted) {
-			if (ImGui::Button(T(TKEY("voxel_override"), "Override voxel clouds in this scene"))) {
-				if (entryIndex)
-					manager->ClearContextTombstone(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-				manager->AddContextSetting(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
+	SceneWidgetInterceptor::InterceptBlendSection(
+		T(TKEY("voxel_section"), "Voxel Clouds"), selection,
+		[&](SceneBlend& bound) -> bool {
+			if (!scanned)
+				LoadInstances();
+			if (ImGui::Button(T(TKEY("voxel_scan"), "Reload voxel cloud assets")))
+				LoadInstances();
+			ImGui::TextUnformatted(kRoot);
+			ImGui::TextWrapped("%s", T(TKEY("voxel_scene_hint"), "Each scene has its own voxel cloud placements. When switching scenes, the two cloud configurations fade in and out."));
+			std::vector<VoxelCloudPlacement> placements;
+			if (bound.states.is_array() && !bound.states.empty()) {
+				const auto endpoint = std::max_element(bound.states.begin(), bound.states.end(), [](const auto& a, const auto& b) {
+					return a["weight"].template get<float>() < b["weight"].template get<float>();
+				});
+				try {
+					placements = endpoint->at("value").value("placements", nlohmann::json::array()).get<std::vector<VoxelCloudPlacement>>();
+				} catch (const nlohmann::json::exception&) {}
+				if (bound.states.size() > 1)
+					ImGui::TextWrapped("%s", T(TKEY("voxel_edit_mixed"), "A scene transition is active. Editing uses the cloud configuration with the highest current weight."));
 			}
-			return;
-		}
-		value = entries[*entryIndex].value;
-		editable = !entries[*entryIndex].paused;
-		if (ImGui::Button(T(TKEY("voxel_inherit"), "Remove voxel cloud override / inherit"))) {
-			manager->RemoveContextSetting(armed->contextId, *entryIndex);
-			return;
-		}
-	}
-	std::vector<VoxelCloudPlacement> placements;
-	if (SceneBlend::IsValid(value) && !value["states"].empty()) {
-		const auto endpoint = std::max_element(value["states"].begin(), value["states"].end(), [](const auto& a, const auto& b) {
-			return a["weight"].template get<float>() < b["weight"].template get<float>();
-		});
-		try {
-			placements = endpoint->at("value").value("placements", nlohmann::json::array()).get<std::vector<VoxelCloudPlacement>>();
-		} catch (const nlohmann::json::exception&) {}
-		if (value["states"].size() > 1)
-			ImGui::TextWrapped("%s", T(TKEY("voxel_edit_mixed"), "A scene transition is active. Editing uses the cloud configuration with the highest current weight."));
-	}
-	ImGui::BeginDisabled(!editable);
-	bool changed = false;
-	if (ImGui::BeginCombo(T(TKEY("voxel_add"), "Add voxel cloud"), "")) {
-		for (const auto& [id, asset] : assets)
-			if (ImGui::Selectable((asset.name.empty() ? id : asset.name).c_str())) {
-				auto placement = asset.placement;
-				placement.asset = id;
-				placement.worldspace = worldspace;
-				placement.center = cameraMeters;
-				placements.push_back(placement);
-				changed = true;
+			bool changed = false;
+			if (ImGui::BeginCombo(T(TKEY("voxel_add"), "Add voxel cloud"), "")) {
+				for (const auto& [id, asset] : assets)
+					if (ImGui::Selectable((asset.name.empty() ? id : asset.name).c_str())) {
+						auto placement = asset.placement;
+						placement.asset = id;
+						placement.worldspace = worldspace;
+						placement.center = cameraMeters;
+						placements.push_back(placement);
+						changed = true;
+					}
+				ImGui::EndCombo();
 			}
-		ImGui::EndCombo();
-	}
-	for (size_t i = 0; i < placements.size(); ++i) {
-		ImGui::PushID(static_cast<int>(i));
-		auto& placement = placements[i];
-		if (ImGui::TreeNode(placement.asset.c_str())) {
-			changed |= ImGui::Checkbox(T(TKEY("voxel_enabled"), "Enable placement"), &placement.enabled);
-			changed |= ImGui::InputText(T(TKEY("voxel_worldspace"), "Worldspace Editor ID"), &placement.worldspace);
-			changed |= ImGui::DragFloat3(T(TKEY("voxel_center"), "Center X / Y / Z (m)"), &placement.center.x, 1.f);
-			changed |= ImGui::DragFloat3(T(TKEY("voxel_rotation"), "Rotation X / Y / Z (degrees)"), &placement.rotation.x, 1.f);
-			changed |= ImGui::DragFloat(T(TKEY("voxel_scale"), "Uniform scale"), &placement.scale, .01f, .001f, 100.f);
-			changed |= ImGui::SliderFloat(T(TKEY("voxel_strength"), "Height reveal"), &placement.strength, 0.f, 1.f);
-			changed |= ImGui::DragFloat(T(TKEY("voxel_density"), "Density multiplier"), &placement.density, .01f, 0.f, 10.f);
-			if (const auto found = assets.find(placement.asset); found != assets.end()) {
-				const auto& asset = found->second;
-				float boxSize = placement.boxSize > 0.f ? placement.boxSize : std::max({ asset.size.x, asset.size.y, asset.size.z });
-				if (ImGui::DragFloat(T(TKEY("voxel_box_size"), "Bounding box longest axis (m)"), &boxSize, 1.f, 1.f, 100000.f)) {
-					placement.boxSize = boxSize;
-					changed = true;
+			for (size_t i = 0; i < placements.size(); ++i) {
+				ImGui::PushID(static_cast<int>(i));
+				auto& placement = placements[i];
+				if (ImGui::TreeNode(placement.asset.c_str())) {
+					changed |= ImGui::Checkbox(T(TKEY("voxel_enabled"), "Enable placement"), &placement.enabled);
+					changed |= ImGui::InputText(T(TKEY("voxel_worldspace"), "Worldspace Editor ID"), &placement.worldspace);
+					changed |= ImGui::DragFloat3(T(TKEY("voxel_center"), "Center X / Y / Z (m)"), &placement.center.x, 1.f);
+					changed |= ImGui::DragFloat3(T(TKEY("voxel_rotation"), "Rotation X / Y / Z (degrees)"), &placement.rotation.x, 1.f);
+					changed |= ImGui::DragFloat(T(TKEY("voxel_scale"), "Uniform scale"), &placement.scale, .01f, .001f, 100.f);
+					changed |= ImGui::SliderFloat(T(TKEY("voxel_strength"), "Height reveal"), &placement.strength, 0.f, 1.f);
+					changed |= ImGui::DragFloat(T(TKEY("voxel_density"), "Density multiplier"), &placement.density, .01f, 0.f, 10.f);
+					if (const auto found = assets.find(placement.asset); found != assets.end()) {
+						const auto& asset = found->second;
+						float boxSize = placement.boxSize > 0.f ? placement.boxSize : std::max({ asset.size.x, asset.size.y, asset.size.z });
+						if (ImGui::DragFloat(T(TKEY("voxel_box_size"), "Bounding box longest axis (m)"), &boxSize, 1.f, 1.f, 100000.f)) {
+							placement.boxSize = boxSize;
+							changed = true;
+						}
+						float frequency = placement.noiseFrequency > 0.f ? placement.noiseFrequency : asset.noiseFrequency;
+						if (ImGui::DragFloat(T(TKEY("voxel_noise_frequency"), "Noise frequency multiplier"), &frequency, .01f, .001f, 100.f)) {
+							placement.noiseFrequency = frequency;
+							changed = true;
+						}
+						float adjustment = placement.noiseFrequencyAdjustmentDistance >= 0.f ? placement.noiseFrequencyAdjustmentDistance : asset.noiseFrequencyAdjustmentDistance;
+						if (ImGui::DragFloat(T(TKEY("voxel_noise_adjustment"), "Noise frequency adjustment distance (m)"), &adjustment, 1.f, 0.f, 100000.f)) {
+							placement.noiseFrequencyAdjustmentDistance = adjustment;
+							changed = true;
+						}
+						bool mips = placement.noiseMipsEnabled >= 0 ? placement.noiseMipsEnabled != 0 : asset.noiseMipsEnabled;
+						if (ImGui::Checkbox(T(TKEY("voxel_noise_mips"), "Adjust noise detail with distance"), &mips)) {
+							placement.noiseMipsEnabled = mips ? 1 : 0;
+							changed = true;
+						}
+						float mipDistance = placement.noiseMipDistance > 0.f ? placement.noiseMipDistance : asset.noiseMipDistance;
+						ImGui::BeginDisabled(!mips);
+						if (ImGui::DragFloat(T(TKEY("voxel_noise_mip_distance"), "Noise detail transition distance (m)"), &mipDistance, 1.f, 1.f, 100000.f)) {
+							placement.noiseMipDistance = mipDistance;
+							changed = true;
+						}
+						ImGui::EndDisabled();
+						if (ImGui::Button(T(TKEY("voxel_asset_defaults"), "Restore default size and noise settings"))) {
+							placement.boxSize = placement.noiseFrequency = placement.noiseMipDistance = 0.f;
+							placement.noiseFrequencyAdjustmentDistance = -1.f;
+							placement.noiseMipsEnabled = -1;
+							changed = true;
+						}
+					}
+					if (ImGui::Button(T(TKEY("voxel_camera"), "Move to camera / current worldspace"))) {
+						placement.center = cameraMeters;
+						placement.worldspace = worldspace;
+						changed = true;
+					}
+					if (ImGui::Button(T(TKEY("voxel_remove"), "Remove placement"))) {
+						placements.erase(placements.begin() + i);
+						--i;
+						changed = true;
+					}
+					ImGui::TreePop();
 				}
-				float frequency = placement.noiseFrequency > 0.f ? placement.noiseFrequency : asset.noiseFrequency;
-				if (ImGui::DragFloat(T(TKEY("voxel_noise_frequency"), "Noise frequency multiplier"), &frequency, .01f, .001f, 100.f)) {
-					placement.noiseFrequency = frequency;
-					changed = true;
-				}
-				float adjustment = placement.noiseFrequencyAdjustmentDistance >= 0.f ? placement.noiseFrequencyAdjustmentDistance : asset.noiseFrequencyAdjustmentDistance;
-				if (ImGui::DragFloat(T(TKEY("voxel_noise_adjustment"), "Noise frequency adjustment distance (m)"), &adjustment, 1.f, 0.f, 100000.f)) {
-					placement.noiseFrequencyAdjustmentDistance = adjustment;
-					changed = true;
-				}
-				bool mips = placement.noiseMipsEnabled >= 0 ? placement.noiseMipsEnabled != 0 : asset.noiseMipsEnabled;
-				if (ImGui::Checkbox(T(TKEY("voxel_noise_mips"), "Adjust noise detail with distance"), &mips)) {
-					placement.noiseMipsEnabled = mips ? 1 : 0;
-					changed = true;
-				}
-				float mipDistance = placement.noiseMipDistance > 0.f ? placement.noiseMipDistance : asset.noiseMipDistance;
-				ImGui::BeginDisabled(!mips);
-				if (ImGui::DragFloat(T(TKEY("voxel_noise_mip_distance"), "Noise detail transition distance (m)"), &mipDistance, 1.f, 1.f, 100000.f)) {
-					placement.noiseMipDistance = mipDistance;
-					changed = true;
-				}
-				ImGui::EndDisabled();
-				if (ImGui::Button(T(TKEY("voxel_asset_defaults"), "Restore default size and noise settings"))) {
-					placement.boxSize = placement.noiseFrequency = placement.noiseMipDistance = 0.f;
-					placement.noiseFrequencyAdjustmentDistance = -1.f;
-					placement.noiseMipsEnabled = -1;
-					changed = true;
-				}
+				ImGui::PopID();
 			}
-			if (ImGui::Button(T(TKEY("voxel_camera"), "Move to camera / current worldspace"))) {
-				placement.center = cameraMeters;
-				placement.worldspace = worldspace;
-				changed = true;
-			}
-			if (ImGui::Button(T(TKEY("voxel_remove"), "Remove placement"))) {
-				placements.erase(placements.begin() + i);
-				--i;
-				changed = true;
-			}
-			ImGui::TreePop();
-		}
-		ImGui::PopID();
-	}
-	ImGui::EndDisabled();
-	if (changed && editable) {
-		SceneBlend updated;
-		updated.states.push_back({ { "value", { { "placements", placements } } }, { "weight", 1.f } });
-		if (scene && entryIndex) {
-			const SceneSettingsManager::EntryValueUpdate update{ *entryIndex, updated };
-			manager->UpdateContextEntryValues(armed->contextId, { &update, 1 }, true);
-		} else {
-			selection = updated;
-			manager->RecordBaselineEdit(identity, updated);
-		}
-		globals::features::physicalSky.volMainHistoryValid = false;
-	}
-	if (!error.empty())
-		ImGui::TextWrapped("%s: %s", T(TKEY("voxel_error"), "Voxel cloud asset error"), error.c_str());
+			if (!error.empty())
+				ImGui::TextWrapped("%s: %s", T(TKEY("voxel_error"), "Voxel cloud asset error"), error.c_str());
+			if (!changed)
+				return false;
+			SceneBlend updated;
+			updated.states.push_back({ { "value", { { "placements", placements } } }, { "weight", 1.f } });
+			bound = std::move(updated);
+			globals::features::physicalSky.volMainHistoryValid = false;
+			return true;
+		},
+		true);
 }

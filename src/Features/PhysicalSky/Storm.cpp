@@ -608,78 +608,64 @@ RE::BSShaderProperty::RenderPassArray* PhysicalSky::Hooks::BSEffectShaderPropert
 
 void PhysicalSky::DrawCloudStormSection()
 {
-	const bool scene = SceneWidgetInterceptor::IsArmed();
-	const char* label = scene ? T(TKEY("supercell_storms"), "Supercell Storms") : T(TKEY("storm_section"), "Storm Instances");
-	if (!ImGui::CollapsingHeader(label, ImGuiTreeNodeFlags_SpanAvailWidth))
+	if (SceneWidgetInterceptor::IsArmed()) {
+		cloudStormManager.DrawSceneSettings(settings.supercellStorms);
 		return;
-	if (scene)
-		cloudStormManager.DrawSceneSettings();
-	else
-		cloudStormManager.DrawSettings();
+	}
+	if (!ImGui::CollapsingHeader(T(TKEY("storm_section"), "Storm Instances"), ImGuiTreeNodeFlags_SpanAvailWidth))
+		return;
+	cloudStormManager.DrawSettings();
 }
 
-void CloudStormManager::DrawSceneSettings()
+void CloudStormManager::DrawSceneSettings(SceneBlend& selection)
 {
-	const auto* armed = SceneWidgetInterceptor::GetArmedContext();
-	auto* manager = SceneSettingsManager::GetSingleton();
-	const SceneSettingsManager::SettingIdentity identity{ "PhysicalSky", {}, "supercellStorms" };
-	const auto index = manager->FindContextUserEntry(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-	const auto entries = manager->GetContextEntries(armed->contextId);
-	if (!index || *index >= entries.size() || entries[*index].deleted) {
-		if (Util::Button(T(TKEY("supercell_override"), "Override Supercell Storms in this scene"))) {
-			if (index)
-				manager->ClearContextTombstone(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-			manager->AddContextSetting(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-		}
-		return;
-	}
-	if (Util::Button(T(TKEY("supercell_inherit"), "Remove Supercell Storm override / inherit"))) {
-		manager->RemoveContextSetting(armed->contextId, *index);
-		return;
-	}
-
-	const auto authored = entries[*index].value.get<SceneBlend>();
-	StormSelection storms;
-	const auto endpoint = std::ranges::max_element(authored.states, {}, [](const auto& state) { return state["weight"].template get<float>(); });
-	const auto* selectedStorms = endpoint != authored.states.end() ? ReadStormSelection(*endpoint) : nullptr;
-	if (selectedStorms) {
-		for (const auto& [id, state] : selectedStorms->items())
-			if (state.is_boolean())
-				storms.emplace(id, state.get<bool>());
-	} else {
-		for (const auto& [id, instance] : instances)
-			if (instance.mode != "Volcanic" && instance.enabled)
-				storms.emplace(id, true);
-	}
-	ImGui::TextWrapped("%s", T(TKEY("supercell_scene_hint"), "Add instances saved under Physical Sky's Storm Instances. Weather and scene changes build up and dissipate their cloud fields."));
-	Util::DisableGuard disabled(entries[*index].paused);
-	bool changed = false;
-	if (ImGui::BeginCombo(T(TKEY("supercell_add"), "Add Supercell Storm"), "")) {
-		for (const auto& [id, storm] : instances)
-			if (storm.mode != "Volcanic" && !storms.contains(id) && ImGui::Selectable(id.c_str())) {
-				storms.emplace(id, true);
-				changed = true;
+	SceneWidgetInterceptor::InterceptBlendSection(
+		T(TKEY("supercell_storms"), "Supercell Storms"), selection,
+		[&](SceneBlend& bound) -> bool {
+			StormSelection storms;
+			if (bound.states.is_array() && !bound.states.empty()) {
+				const auto endpoint = std::ranges::max_element(bound.states, {}, [](const auto& state) { return state["weight"].template get<float>(); });
+				const auto* selectedStorms = endpoint != bound.states.end() ? ReadStormSelection(*endpoint) : nullptr;
+				if (selectedStorms) {
+					for (const auto& [id, state] : selectedStorms->items())
+						if (state.is_boolean())
+							storms.emplace(id, state.get<bool>());
+				}
+			} else {
+				for (const auto& [id, instance] : instances)
+					if (instance.mode != "Volcanic" && instance.enabled)
+						storms.emplace(id, true);
 			}
-		ImGui::EndCombo();
-	}
-	for (auto it = storms.begin(); it != storms.end();) {
-		ImGui::PushID(it->first.c_str());
-		changed |= ImGui::Checkbox(it->first.c_str(), &it->second);
-		ImGui::SameLine();
-		if (Util::Button(T(TKEY("supercell_remove"), "Remove storm"))) {
-			it = storms.erase(it);
-			changed = true;
-		} else {
-			++it;
-		}
-		ImGui::PopID();
-	}
-	if (changed) {
-		SceneBlend updated;
-		updated.states.push_back({ { "value", { { "instances", storms } } }, { "weight", 1.f } });
-		const SceneSettingsManager::EntryValueUpdate update{ *index, updated };
-		manager->UpdateContextEntryValues(armed->contextId, { &update, 1 }, true);
-	}
+			ImGui::TextWrapped("%s", T(TKEY("supercell_scene_hint"), "Add instances saved under Physical Sky's Storm Instances. Weather and scene changes build up and dissipate their cloud fields."));
+			bool changed = false;
+			if (ImGui::BeginCombo(T(TKEY("supercell_add"), "Add Supercell Storm"), "")) {
+				for (const auto& [id, storm] : instances)
+					if (storm.mode != "Volcanic" && !storms.contains(id) && ImGui::Selectable(id.c_str())) {
+						storms.emplace(id, true);
+						changed = true;
+					}
+				ImGui::EndCombo();
+			}
+			for (auto it = storms.begin(); it != storms.end();) {
+				ImGui::PushID(it->first.c_str());
+				changed |= ImGui::Checkbox(it->first.c_str(), &it->second);
+				ImGui::SameLine();
+				if (Util::Button(T(TKEY("supercell_remove"), "Remove storm"))) {
+					it = storms.erase(it);
+					changed = true;
+				} else {
+					++it;
+				}
+				ImGui::PopID();
+			}
+			if (!changed)
+				return false;
+			SceneBlend updated;
+			updated.states.push_back({ { "value", { { "instances", storms } } }, { "weight", 1.f } });
+			bound = std::move(updated);
+			return true;
+		},
+		true);
 }
 
 void CloudStormManager::DrawSettings()

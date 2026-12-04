@@ -29,10 +29,10 @@ namespace SceneSettingsPolicy
 		{ "PhysicalSky", "shadowVolumeRange" },
 		{ "PhysicalSky", "marchStepScale" },
 		{ "PhysicalSky", "usePerformanceCloudSteps" },
-		{ "PhysicalSky", "cloudHalfResTrace" },
 		{ "PhysicalSky", "cloudFastReconstruction" },
 		{ "PhysicalSky", "cloudCascadeShadows" },
 		{ "PhysicalSky", "cloudNoise" },
+		{ "PhysicalSky", "cloudLayer", "curvatureRadius" },
 		{ "PhysicalSky", "cloudLayer", "cirrus", "uvSize" },
 		{ "PhysicalSky", "cloudRelightMix" },
 		{ "PhysicalSky", "cloudOriginalMix" },
@@ -40,6 +40,8 @@ namespace SceneSettingsPolicy
 		{ "PhysicalSky", "silverLiningSpread" },
 		{ "PhysicalSky", "cloudShadowRemapRange" },
 		{ "PhysicalSky", "cloudWeather", "noise" },
+		// Parent identity is shared across weather scenes. Interpolating seeds relocates entire systems.
+		{ "PhysicalSky", "cloudWeather", "region", "seed" },
 		// Debug visualisation, never a look
 		{ "LightLimitFix", "EnableLightsVisualisation" },
 		{ "LightLimitFix", "LightsVisualisationMode" },
@@ -62,6 +64,10 @@ namespace SceneSettingsPolicy
 		{ "Upscaling", "streamlineLogLevel" },
 		{ "VolumetricLighting" },
 		{ "ViewAtmosphere" },
+	};
+
+	inline const std::vector<SettingPolicyPath> kCircularDegrees = {
+		{ "PhysicalSky", "cloudWeather", "region", "directionDegrees" },
 	};
 
 	inline const std::vector<SettingPolicyPath> kLocationFeatureWhitelist = {

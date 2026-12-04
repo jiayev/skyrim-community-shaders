@@ -47,6 +47,22 @@ float WeatherCloudWorldHeight(float2 relativeXY, float altitude, float curvature
 	return altitude - xy2 / (r + sqrt(max(r * r - xy2, 0.0)));
 }
 
+// Translate between wind-relative grids while preserving altitude above the weather shell.
+float3 ShiftWeatherCloudPosition(float3 position, float2 shift, float sourceRadius, float targetRadius)
+{
+	const float2 xy = position.xy + shift;
+	if (sourceRadius == targetRadius) {
+		const float axis = 0.5 * sourceRadius + position.z;
+		// On the same sphere, the change in squared axial distance is |oldXY|^2 - |newXY|^2.
+		const float delta = -dot(shift, position.xy + xy);
+		const float axisSquared = axis * axis + delta;
+		if (axis > 0.0 && axisSquared >= 0.0)
+			return float3(xy, position.z + delta / (axis + sqrt(axisSquared)));
+	}
+	const float altitude = WeatherCloudAltitude(position, sourceRadius);
+	return float3(xy, WeatherCloudWorldHeight(xy, altitude, targetRadius));
+}
+
 float2 WeatherSphereRoots(float axis, float radialDelta)
 {
 	const float discriminant = axis * axis - radialDelta;

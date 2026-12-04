@@ -363,14 +363,16 @@ reads this cache rather than tracing upper weather per view sample. Heights
 between the endpoints are interpolated; fine shadow detail and out-of-band
 storm illumination remain approximate.
 
-Cirrus radiance and transmission first compose with atmosphere lighting.
-Middle-cloud outgoing surface radiance then becomes the low-cloud environment
-boundary, using the same lighting functions as the visible middle cloud.
-Middle and cirrus density do not enter the low-cloud ambient transport volume.
-Its spatial boundary is evaluated per cell, while the external SH fallback is
-cached using the camera column at five altitudes. The fallback therefore also
-sees the cloud environment rather than unfiltered sky. Middle density remains
-included separately in the ground-shadow integration.
+Low-cloud environment light uses eight directional bands of atmospheric and
+ground radiance from five altitudes. A coarse world-space cache composes middle
+cloud and cirrus in ray order. Each layer transmits the incoming field, reflects
+diffuse light from its near side and scatters a portion of the incident beam.
+The atmosphere between that layer and the receiver still contributes radiance.
+The broad beam-to-diffuse estimate is separate from the upper solar shadow map.
+The low-cloud response traces only the weather cloud density, with finer
+vertical spacing near cloud base and more integration samples near the receiver.
+The response and boundary are combined into one RGB volume before view tracing.
+Middle density remains included separately in the ground-shadow integration.
 
 In-game appearance and pass timings still require validation. This layer does
 not implement Tcu/Cb growth.

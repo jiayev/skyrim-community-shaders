@@ -6,12 +6,15 @@
 #include "Util.h"
 
 #include <DDSTextureLoader.h>
+#include <DirectXTex.h>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <imgui_stdlib.h>
 #include <numbers>
+#include <span>
+#include <utility>
 
 #define I18N_KEY_PREFIX "feature.physical_sky."
 
@@ -46,8 +49,80 @@ bool TextureManager::LoadTexture(std::filesystem::path path)
 		return false;
 	const auto key = Key(path);
 	winrt::com_ptr<ID3D11ShaderResourceView> loaded;
-	const HRESULT result = DirectX::CreateDDSTextureFromFile(globals::d3d::device, globals::d3d::context,
+	HRESULT result = DirectX::CreateDDSTextureFromFile(globals::d3d::device, globals::d3d::context,
 		path.wstring().c_str(), nullptr, loaded.put());
+	registrations.erase(key);
+	if (SUCCEEDED(result) && key.ends_with("/weather.dds")) {
+		std::ifstream input(path.parent_path() / "Weather.json");
+		if (input) {
+			bool columns = false;
+			try {
+				const auto registration = json::parse(input);
+				const auto encoding = registration.value("encoding", std::string{});
+				const bool convectiveDepth = encoding == "column-v2";
+				columns = encoding == "column-v1" || convectiveDepth;
+				if (columns) {
+					D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+					loaded->GetDesc(&desc);
+					if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+						result = E_INVALIDARG;
+				}
+				const auto span = registration.value("spanMeters", std::array<float, 2>{});
+				const auto origin = columns || registration.value("worldProfile", false) ? registration.value("originMeters", std::array<float, 2>{}) : std::array<float, 2>{};
+				const bool validSpan = std::ranges::all_of(span, [](float axis) { return axis >= 1.f && axis <= 4.e7f; });
+				const uint32_t resolution = registration.value(columns ? "columnResolution" : "profileResolution", 512u);
+				if (SUCCEEDED(result) && validSpan && std::isfinite(origin[0]) && std::isfinite(origin[1])) {
+					registrations[key] = { { span[0], span[1] }, columns || registration.value("ordinaryAddress", "repeat") == "finite", columns, { origin[0], origin[1] }, convectiveDepth,
+						(resolution == 1024u || resolution == 1536u) ? resolution : 512u };
+					auto& source = registrations[key];
+					source.worldProfile = !columns && registration.value("worldProfile", false);
+					if (source.worldProfile)
+						source.viewKm = std::clamp(registration.value("regionalViewKm", 0.f), 0.f, 64.f);
+				} else if (columns)
+					result = E_INVALIDARG;
+			} catch (const json::exception& e) {
+				if (columns)
+					result = E_INVALIDARG;
+				logger::warn("Invalid weather map registration {}: {}", key, e.what());
+			}
+		}
+	} else if (SUCCEEDED(result) && key.ends_with("/midweather.dds")) {
+		std::ifstream input(path.parent_path() / "MidWeather.json");
+		if (input) {
+			try {
+				const auto registration = json::parse(input);
+				const auto encoding = registration.value("encoding", std::string{});
+				const bool separateVirgaDepth = encoding == "mid-column-v2";
+				const bool midColumns = encoding == "mid-column-v1" || separateVirgaDepth;
+				if (midColumns) {
+					D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+					loaded->GetDesc(&desc);
+					if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+						result = E_INVALIDARG;
+				}
+				const auto span = registration.value("spanMeters", std::array<float, 2>{ 48000.f, 48000.f });
+				const auto origin = registration.value("originMeters", std::array<float, 2>{});
+				const bool validSpan = std::ranges::all_of(span, [](float axis) { return axis >= 1.f && axis <= 4.e7f; });
+				const bool finite = registration.value("address", "repeat") == "finite";
+				std::string matPath;
+				std::string virgaPath;
+				if (const auto matFile = registration.value("materialMap", std::string{}); !matFile.empty())
+					matPath = Util::PathHelpers::ToUtf8(path.parent_path() / std::filesystem::u8path(matFile));
+				if (separateVirgaDepth) {
+					const auto virgaFile = registration.value("virgaDepthMap", std::string{ "MidWeatherVirga.dds" });
+					virgaPath = Util::PathHelpers::ToUtf8(path.parent_path() / std::filesystem::u8path(virgaFile));
+				}
+				if (SUCCEEDED(result) && validSpan && std::isfinite(origin[0]) && std::isfinite(origin[1])) {
+					registrations[key] = { { span[0], span[1] }, finite, false, { origin[0], origin[1] }, false, 512u, midColumns, std::move(matPath), std::move(virgaPath) };
+				} else if (midColumns) {
+					result = E_INVALIDARG;
+				}
+			} catch (const json::exception& e) {
+				result = E_INVALIDARG;
+				logger::warn("Invalid middle weather map registration {}: {}", key, e.what());
+			}
+		}
+	}
 	loadResults[key] = result;
 	if (FAILED(result)) {
 		texList.erase(key);
@@ -109,6 +184,34 @@ namespace nlohmann
 
 namespace
 {
+	constexpr auto kWeatherMapDirectory = "Data/Textures/PhysicalSky/WeatherMaps";
+
+	std::vector<std::filesystem::path> ScanPaintedWeatherFile(const char* filename)
+	{
+		std::vector<std::filesystem::path> maps;
+		std::error_code ec;
+		for (std::filesystem::directory_iterator it(kWeatherMapDirectory, ec), end; !ec && it != end; it.increment(ec)) {
+			const auto file = it->path() / filename;
+			DirectX::TexMetadata metadata{};
+			if (SUCCEEDED(DirectX::GetMetadataFromDDSFile(file.c_str(), DirectX::DDS_FLAGS_NONE, metadata)) &&
+				metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D && metadata.arraySize == 1 && !metadata.IsCubemap() &&
+				CloudWeatherManager::IsLinearFormat(metadata.format, 4))
+				maps.push_back(file);
+		}
+		std::ranges::sort(maps);
+		return maps;
+	}
+
+	std::vector<std::filesystem::path> ScanPaintedWeather()
+	{
+		return ScanPaintedWeatherFile("Weather.dds");
+	}
+
+	std::vector<std::filesystem::path> ScanPaintedMidWeather()
+	{
+		return ScanPaintedWeatherFile("MidWeather.dds");
+	}
+
 	eastl::unique_ptr<Texture2D> CreateWeatherTexture(uint32_t dimension, DXGI_FORMAT format, const char* name, bool mips = false, uint32_t height = 0)
 	{
 		D3D11_TEXTURE2D_DESC desc{
@@ -128,6 +231,73 @@ namespace
 		return texture;
 	}
 
+	winrt::com_ptr<ID3D11SamplerState> CreateLinearSampler(D3D11_TEXTURE_ADDRESS_MODE address, const char* name)
+	{
+		D3D11_SAMPLER_DESC desc{
+			.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+			.AddressU = address,
+			.AddressV = address,
+			.AddressW = address,
+			.ComparisonFunc = D3D11_COMPARISON_NEVER,
+			.MinLOD = 0.f,
+			.MaxLOD = D3D11_FLOAT32_MAX
+		};
+		winrt::com_ptr<ID3D11SamplerState> state;
+		DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, state.put()));
+		if (name)
+			Util::SetResourceName(state.get(), name);
+		return state;
+	}
+
+	std::pair<uint32_t, uint32_t> GetSrvDimensions2D(ID3D11ShaderResourceView* srv)
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+		srv->GetDesc(&view);
+		winrt::com_ptr<ID3D11Resource> resource;
+		srv->GetResource(resource.put());
+		D3D11_TEXTURE2D_DESC desc{};
+		resource.as<ID3D11Texture2D>()->GetDesc(&desc);
+		return { std::max(desc.Width >> view.Texture2D.MostDetailedMip, 1u),
+			std::max(desc.Height >> view.Texture2D.MostDetailedMip, 1u) };
+	}
+
+	struct ScopedCSSampler0
+	{
+		ID3D11DeviceContext* context;
+		winrt::com_ptr<ID3D11SamplerState> previous;
+
+		ScopedCSSampler0(ID3D11DeviceContext* a_context, ID3D11SamplerState* a_sampler) :
+			context(a_context)
+		{
+			context->CSGetSamplers(0, 1, previous.put());
+			context->CSSetSamplers(0, 1, &a_sampler);
+		}
+
+		~ScopedCSSampler0()
+		{
+			auto* saved = previous.get();
+			context->CSSetSamplers(0, 1, &saved);
+		}
+	};
+
+	template <class State, class GetTexturePath>
+	std::vector<std::pair<State, float>> ExtractWeightedStates(const nlohmann::json& endpoints, TextureManager& textures, GetTexturePath&& getTexturePath)
+	{
+		std::vector<std::pair<State, float>> states;
+		for (const auto& endpoint : endpoints) {
+			try {
+				const float weight = endpoint.at("weight").get<float>();
+				if (!std::isfinite(weight) || weight <= 0.f)
+					continue;
+				auto state = endpoint.at("value").get<State>();
+				textures.EnsureLoaded(getTexturePath(state));
+				states.emplace_back(std::move(state), weight);
+			} catch (const nlohmann::json::exception&) {
+			}
+		}
+		return states;
+	}
+
 	float FiniteClamp(float value, float minimum, float maximum, float fallback)
 	{
 		return std::isfinite(value) ? std::clamp(value, minimum, maximum) : fallback;
@@ -142,36 +312,78 @@ namespace
 		range.z = limitOutput ? FiniteClamp(range.z, -16.f, 16.f, 0.f) : (std::isfinite(range.z) ? range.z : 0.f);
 		range.w = limitOutput ? FiniteClamp(range.w, -16.f, 16.f, 1.f) : (std::isfinite(range.w) ? range.w : 1.f);
 	}
+
+	void SanitizeCirrusNoiseLayers(std::span<CirrusNoiseLayer> layers, bool limitOutput)
+	{
+		for (auto& layer : layers) {
+			layer.noise = std::min(layer.noise, 4u);
+			layer.frequency = FiniteClamp(layer.frequency, 0.f, 64.f, 1.f);
+			layer.offset.x = FiniteClamp(layer.offset.x, -10000.f, 10000.f, 0.f);
+			layer.offset.y = FiniteClamp(layer.offset.y, -10000.f, 10000.f, 0.f);
+			SanitizeRange(layer.range, limitOutput);
+		}
+	}
+
+	RegionalWeatherParameters MakeRegionalWeather(const RegionalWeatherSettings& settings, float2 windDelta = {})
+	{
+		const float strength = FiniteClamp(settings.strength, 0.f, 1.f, 0.f);
+		if (strength == 0.f)
+			return {};
+		const float radians = FiniteClamp(settings.directionDegrees, -180.f, 180.f, 20.f) * std::numbers::pi_v<float> / 180.f;
+		// Sub-texel motion of a hundred-kilometre front need not invalidate both
+		// middle maps every frame. Maximum registration error is 8 m per axis.
+		return { .strength = strength, .fronts = FiniteClamp(settings.frontality, 0.f, 1.f, .85f), .normal = { std::cos(radians), std::sin(radians) }, .inverseScale = .001f / FiniteClamp(settings.scaleKm, 60.f, 320.f, 120.f), .displacement = 1000.f * FiniteClamp(settings.offsetKm, -1000.f, 1000.f, 0.f), .windDelta = { std::round(windDelta.x / 16.f) * 16.f, std::round(windDelta.y / 16.f) * 16.f }, .seed = settings.seed };
+	}
+
+	std::array<uint32_t, 4> MakeLatticeField(const std::array<int, 2>& cells, uint32_t seed)
+	{
+		return { static_cast<uint32_t>(std::clamp(cells[0], 1, 64)),
+			static_cast<uint32_t>(std::clamp(cells[1], 1, 64)), seed, 0u };
+	}
+
+	std::array<uint32_t, 4> MakeBaseLatticeField(const CloudWeatherLayout& layout, float2 span)
+	{
+		auto cells = MakeLatticeField(layout.baseCells, layout.baseSeed);
+		// The ragged bands are sampled analytically. A 64 km window still
+		// resolves a 400 m band on the 512-texel map.
+		const float limit = layout.fragmentShear > 0.f ? CloudWeatherManager::kMapSize * .5f : 64.f;
+		for (size_t axis = 0; axis < 2; ++axis) {
+			const float spacing = layout.cellSpacingMeters[axis];
+			if (spacing > 0.f && std::isfinite(spacing))
+				cells[axis] = static_cast<uint32_t>(std::round(std::clamp((axis ? span.y : span.x) / spacing, 1.f, limit)));
+		}
+		return cells;
+	}
 }
 
 void CloudWeatherManager::SetupResources()
 {
 	generatorCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GenerationParameters>(), "PhysicalSky::CloudWeatherConstants");
+	bodyCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<BodyParameters>(), "PhysicalSky::CloudBodyConstants");
 	noiseCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<WeatherNoiseParameters>());
 	for (auto& map : maps)
 		map = CreateWeatherTexture(kMapSize, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CloudWeather");
-	D3D11_SAMPLER_DESC desc{
-		.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-		.AddressU = D3D11_TEXTURE_ADDRESS_WRAP,
-		.AddressV = D3D11_TEXTURE_ADDRESS_WRAP,
-		.AddressW = D3D11_TEXTURE_ADDRESS_WRAP,
-		.ComparisonFunc = D3D11_COMPARISON_NEVER,
-		.MinLOD = 0.f,
-		.MaxLOD = D3D11_FLOAT32_MAX
-	};
-	sampler = nullptr;
-	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
-	Util::SetResourceName(sampler.get(), "PhysicalSky::CloudWeatherSampler");
+	stormParents = CreateWeatherTexture(128, DXGI_FORMAT_R32G32B32A32_FLOAT, "PhysicalSky::StormParents", false, 64);
+	sampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_WRAP, "PhysicalSky::CloudWeatherSampler");
+	bodyBorderSampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_BORDER, "PhysicalSky::CloudSourceBorderSampler");
+	bodyValid = false;
 }
 
 CloudWeatherSettings::CloudWeatherSettings()
 {
-	layout.states.push_back({ { "value", CloudWeatherLayout{} }, { "weight", 1.f } });
+	CloudWeatherLayout initial;
+	initial.cellSpacingMeters = { 3200.f, 2800.f };
+	initial.noiseWavelengthMeters = { 16000.f, 2800.f, 850.f };
+	initial.noiseTypes = { 1, 0, 2 };
+	layout.states.push_back({ { "value", initial }, { "weight", 1.f } });
 }
 
 void CloudWeatherManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 {
 	generatedValid = false;
+	bodyValid = false;
+	columnViewFilterValid = false;
+	failedColumnFilterWidth = 0;
 	for (auto& field : sharedNoise)
 		field.valid = false;
 	layoutNoise.clear();
@@ -179,13 +391,18 @@ void CloudWeatherManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 	for (auto& resource : noiseInputResources)
 		resource = nullptr;
 	a_shaders.Add(generatorProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl");
+	a_shaders.Add(stormParentProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "chooseStormParent");
+	a_shaders.Add(regionalParentProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "chooseRegionalStormParent");
+	a_shaders.Add(columnProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "accumulateColumnWeather");
+	a_shaders.Add(columnFilterProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "filterColumnWeather");
+	a_shaders.Add(bodyProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "buildCloudBody");
 	a_shaders.Add(noiseProgram, L"Data\\Shaders\\PhysicalSky\\WeatherNoise.cs.hlsl");
 }
 
 namespace
 {
 	/// One texture slot of the weather map: a combo over the loaded textures, plus a validity line.
-	void DrawNdfTextureChoice(TextureManager& textures, const char* a_label, std::string& a_path, uint32_t a_channels,
+	void DrawWeatherTextureChoice(TextureManager& textures, const char* a_label, std::string& a_path, uint32_t a_channels,
 		const char* a_emptyLabel = nullptr)
 	{
 		if (!a_emptyLabel)
@@ -211,7 +428,7 @@ void CloudWeatherManager::DrawNoise(CloudWeatherSettings& settings, TextureManag
 		ImGui::PushID(static_cast<int>(index));
 		if (ImGui::TreeNode("Noise", T(TKEY("ndf_noise_input"), "Noise input %u"), index)) {  // i18n-ignore: ImGui ID
 			auto& input = settings.noise[index];
-			DrawNdfTextureChoice(textures, T(TKEY("ndf_dds_override"), "DDS override"), input.texturePath, 1, T(TKEY("ndf_generated"), "Generated"));
+			DrawWeatherTextureChoice(textures, T(TKEY("ndf_dds_override"), "DDS override"), input.texturePath, 1, T(TKEY("ndf_generated"), "Generated"));
 			auto& noise = input.parameters;
 			if (Util::Button(T(TKEY("ndf_reset_noise_parameters"), "Reset noise parameters")))
 				noise = CloudWeatherSettings{}.noise[index].parameters;
@@ -241,6 +458,68 @@ void CloudWeatherManager::DrawNoise(CloudWeatherSettings& settings, TextureManag
 }
 
 #undef I18N_KEY_PREFIX
+
+void PhysicalSky::UpdateWeatherScene(bool settingsChanged)
+{
+	const auto* sky = globals::game::sky;
+	const auto id = sky && sky->currentWeather ? sky->currentWeather->GetFormID() : 0u;
+	const float progress = sky ? sky->currentWeatherPct : 0.f;
+	const bool cut = id != weatherSceneId || std::abs(progress - weatherSceneProgress) > 0.1f;
+	weatherSceneId = id;
+	weatherSceneProgress = progress;
+	const double now = volWind.stormTime;
+	if (cut && weatherSceneValid && (shownWeather.low.region.strength > 0.f || settings.cloudWeather.region.strength > 0.f)) {
+		weatherFadeSource = shownWeather;
+		weatherFadeStart = now;
+	}
+	if (weatherSceneValid && !settingsChanged && weatherFadeStart < 0.0)
+		return;
+	weatherSceneValid = true;
+	shownWeather = { settings.cloudWeather, settings.cloudLayer.middle, settings.cloudLayer.low };
+	if (weatherFadeStart < 0.0)
+		return;
+	const float t = std::clamp(static_cast<float>((now - weatherFadeStart) / 5.0), 0.f, 1.f);
+	if (t == 1.f) {
+		weatherFadeStart = -1.0;
+		return;
+	}
+	const float weight = t * t * (3.f - 2.f * t);
+	const auto blend = [weight](float from, float& to) { to = std::lerp(from, to, weight); };
+	const auto blendStates = [weight](const SceneBlend& from, SceneBlend& to) {
+		if (from.states != to.states)
+			to = SceneBlend::Interpolate(from, to, weight).get<SceneBlend>();
+	};
+	const auto& from = weatherFadeSource;
+	auto& [low, middle, layer] = shownWeather;
+	blend(from.low.coverage, low.coverage);
+	blend(from.low.cloudType, low.cloudType);
+	blend(from.low.typeVariation, low.typeVariation);
+	blend(from.low.convection, low.convection);
+	blendStates(from.low.layout, low.layout);
+	blend(from.low.region.strength, low.region.strength);
+	blend(from.low.region.frontality, low.region.frontality);
+	blend(from.low.region.scaleKm, low.region.scaleKm);
+	blend(from.low.region.offsetKm, low.region.offsetKm);
+	const float startAngle = from.low.region.directionDegrees;
+	low.region.directionDegrees = std::remainder(startAngle + weight * std::remainder(low.region.directionDegrees - startAngle, 360.f), 360.f);
+	blend(from.middle.coverage, middle.coverage);
+	blend(from.middle.cloudForm, middle.cloudForm);
+	blend(from.middle.thicknessScale, middle.thicknessScale);
+	blend(from.middle.altitude, middle.altitude);
+	middle.densityScale = std::lerp(from.middle.enabled ? from.middle.densityScale : 0.f, middle.enabled ? middle.densityScale : 0.f, weight);
+	middle.enabled |= from.middle.enabled;
+	blendStates(from.middle.weather, middle.weather);
+	blend(from.layer.weatherSize.x, layer.weatherSize.x);
+	blend(from.layer.weatherSize.y, layer.weatherSize.y);
+	blend(from.layer.baseAltitude, layer.baseAltitude);
+	blend(from.layer.stormBaseAltitude, layer.stormBaseAltitude);
+	blend(from.layer.stratusExtinction, layer.stratusExtinction);
+	blend(from.layer.cumulusExtinction, layer.cumulusExtinction);
+	blend(from.layer.stormExtinction, layer.stormExtinction);
+	blend(from.layer.baseFadeMeters, layer.baseFadeMeters);
+	blend(from.layer.baseHeightVariation, layer.baseHeightVariation);
+	blend(from.layer.nvdfDetail, layer.nvdfDetail);
+}
 
 bool CloudWeatherManager::UpdateNoise(NoiseField& field, const WeatherNoiseParameters& parameters)
 {
@@ -281,11 +560,8 @@ bool CloudWeatherManager::UpdateNoise(NoiseField& field, const WeatherNoiseParam
 	return true;
 }
 
-bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureManager& textures, double phase, float2 flow)
+void CloudWeatherManager::UpdateSharedNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures)
 {
-	if (!Ready() || !generatorCb || !noiseCb || !sampler)
-		return false;
-	auto* context = globals::d3d::context;
 	std::array<ID3D11ShaderResourceView*, 4> sources{};
 	for (const auto& input : settings.noise)
 		textures.EnsureLoaded(input.texturePath);
@@ -295,8 +571,7 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 			sources[i] = inputTexture;
 			continue;
 		}
-		const bool changed = UpdateNoise(sharedNoise[i], input.parameters);
-		if (changed) {
+		if (UpdateNoise(sharedNoise[i], input.parameters)) {
 			++weatherNoiseRevision;
 			if (i == 2u)
 				++noiseRevision;
@@ -312,162 +587,550 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 		for (size_t i = 0; i < noiseInputs.size(); ++i)
 			noiseInputResources[i].copy_from(noiseInputs[i]);
 	}
+}
 
-	const float4 weather{
-		FiniteClamp(settings.coverage, 0.f, 1.f, .58f),
-		FiniteClamp(settings.cloudType, -1.f, 1.f, .24f),
-		FiniteClamp(settings.typeVariation, 0.f, 1.f, .30f),
-		FiniteClamp(settings.convection, 0.f, 1.f, 0.f)
-	};
-	// The slow local moisture changes update roughly three times a second at the default speed.
-	const auto fieldPhase = static_cast<float>(std::floor(std::fmod(phase * 1.5, 4096.0) * 256.0) / 256.0);
-	if (generatedValid && generatedLayout == settings.layout.states && textureRevision == textures.revision &&
-		generatedNoiseRevision == weatherNoiseRevision &&
-		(!hasProceduralLayout || (generatedPhase == fieldPhase && generatedFlow.x == flow.x && generatedFlow.y == flow.y)) &&
-		std::memcmp(&weather, &generatedWeather, sizeof(weather)) == 0)
-		return false;
+CloudWeatherManager::RollingColumnWindow CloudWeatherManager::ComputeRollingColumnWindow(float2 configuredSpan, float2 airPosition, float traceRangeKm)
+{
+	// The column cache covers the traced disk plus a feeder halo. A shift of
+	// whole source mip footprints preserves their world-space alignment.
+	const float diameter = 2000.f * FiniteClamp(traceRangeKm, 1.f, 64.f, 10.f);
+	const float minimumSpan = (diameter + 8192.f) / (1.f - 64.f / kMapSize);
+	const float2 requiredSpan{ std::max(configuredSpan.x, minimumSpan), std::max(configuredSpan.y, minimumSpan) };
+	const auto tiers = std::clamp(static_cast<uint32_t>(std::ceil(std::max(requiredSpan.x, requiredSpan.y) / 45056.f)), 1u, 3u);
+	const uint32_t rollingWidth = kMapSize * tiers;
+	// Integer metre texels keep the rebased world positions identical at
+	// overlapping samples, including across negative cell coordinates.
+	const float2 rollingSpan{ std::ceil(requiredSpan.x / rollingWidth) * rollingWidth,
+		std::ceil(requiredSpan.y / rollingWidth) * rollingWidth };
+	const auto feederTexels = static_cast<uint32_t>(std::ceil(2200.f * rollingWidth / std::min(rollingSpan.x, rollingSpan.y)));
+	const float2 tileSize = rollingSpan * (static_cast<float>(std::max(8u, std::bit_ceil(feederTexels))) / rollingWidth);
+	const float2 cameraOrigin{ std::round(airPosition.x / tileSize.x) * tileSize.x, std::round(airPosition.y / tileSize.y) * tileSize.y };
+	return { rollingSpan, cameraOrigin, rollingWidth };
+}
 
-	std::vector<std::pair<CloudWeatherLayout, float>> layouts;
-	float totalWeight = 0.f;
-	for (const auto& endpoint : settings.layout.states) {
-		try {
-			const float weight = endpoint.at("weight").get<float>();
-			if (!std::isfinite(weight) || weight <= 0.f)
-				continue;
-			auto layout = endpoint.at("value").get<CloudWeatherLayout>();
-			textures.EnsureLoaded(layout.paintedMap);
-			layouts.emplace_back(std::move(layout), weight);
-			totalWeight += weight;
-		} catch (const nlohmann::json::exception&) {
-		}
-	}
-	if (layouts.empty())
-		layouts.emplace_back(CloudWeatherLayout{}, 1.f);
-	else {
-		for (auto& [layout, weight] : layouts)
-			weight /= totalWeight;
-	}
-
-	const auto field = [](const std::array<int, 2>& cells, uint32_t seed) {
-		return std::array{ static_cast<uint32_t>(std::clamp(cells[0], 1, 64)),
-			static_cast<uint32_t>(std::clamp(cells[1], 1, 64)), seed, 0u };
-	};
+void CloudWeatherManager::UpdateLayoutNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures,
+	const std::vector<std::pair<CloudWeatherLayout, float>>& layouts, float2 span, float4 weather,
+	std::vector<std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>>& outSources)
+{
 	layoutNoise.resize(layouts.size());
-	std::vector<std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>> layoutSources(layouts.size());
-	hasFiniteWeather = false;
+	outSources.assign(layouts.size(), {});
+	constexpr std::array<size_t, kWeatherNoiseFields> sharedInputs{ 0, 1, 3, 2 };
 	for (size_t i = 0; i < layouts.size(); ++i) {
 		const auto& layout = layouts[i].first;
 		if (layout.paintedWeight >= 1.f && IsLinearTexture(textures.Query(layout.paintedMap), 4))
 			continue;
-		hasFiniteWeather |= weather.w > 0.f;
-		const auto base = field(layout.baseCells, layout.baseSeed);
-		const auto storm = field(layout.stormCells, layout.stormSeed);
-		const std::array<size_t, kWeatherNoiseFields> sharedInputs{ 0, 1, 3, 0 };
+		const auto base = MakeBaseLatticeField(layout, span);
+		const auto storm = MakeLatticeField(layout.stormCells, layout.stormSeed);
 		for (size_t channel = 0; channel < kWeatherNoiseFields; ++channel) {
 			const bool convective = channel == 3;
+			if (layout.mixedColumns && (!convective || weather.w <= 0.f))
+				continue;
 			const auto& configuration = convective ? storm : base;
 			const auto slot = sharedInputs[channel];
 			const uint32_t referenceCells = convective ? 4u : 6u;
 			const uint32_t referenceSeed = convective ? 15373u : 1763u;
 			const auto& shared = sharedNoise[slot];
-			const bool imported = !shared.valid || shared.texture->srv.get() != sources[slot];
-			if (imported || (configuration[0] == referenceCells && configuration[1] == referenceCells && configuration[2] == referenceSeed)) {
-				layoutSources[i][channel] = sources[slot];
+			const bool imported = !shared.valid || shared.texture->srv.get() != noiseInputs[slot];
+			const float wavelength = convective ? layout.stormNoiseWavelengthMeters : layout.noiseWavelengthMeters[channel];
+			const int algorithm = convective ? layout.stormNoiseType : layout.noiseTypes[channel];
+			if (imported || (wavelength <= 0.f && algorithm < 0 && configuration[0] == referenceCells && configuration[1] == referenceCells && configuration[2] == referenceSeed)) {
+				outSources[i][channel] = noiseInputs[slot];
 				continue;
 			}
 			auto params = settings.noise[slot].parameters;
 			const uint32_t frequency = std::clamp(params.frequency, 1u, 128u);
 			params.frequency = std::max(1u, (frequency * configuration[0] + referenceCells / 2u) / referenceCells);
 			params.frequencyY = std::max(1u, (frequency * configuration[1] + referenceCells / 2u) / referenceCells);
+			if (wavelength > 0.f && std::isfinite(wavelength)) {
+				const float tile = std::max(1.f, wavelength) * std::clamp(params.repetitions, 1u, 8u);
+				params.frequency = static_cast<uint32_t>(std::round(std::clamp(span.x / tile, 1.f, 128.f)));
+				params.frequencyY = static_cast<uint32_t>(std::round(std::clamp(span.y / tile, 1.f, 128.f)));
+			}
+			if (algorithm >= 0)
+				params.type = static_cast<uint32_t>(std::min(algorithm, 2));
 			params.seed ^= configuration[2] ^ referenceSeed;
 			auto& noise = layoutNoise[i][channel];
 			UpdateNoise(noise, params);
-			layoutSources[i][channel] = noise.texture->srv.get();
+			outSources[i][channel] = noise.texture->srv.get();
 		}
 	}
-	if (hasFiniteWeather && !finiteMaps[0]) {
-		// Keep the background available outside the convection footprint, including
-		// any painted contribution shared by both maps during a weather transition.
-		for (auto& map : finiteMaps)
-			map = CreateWeatherTexture(kMapSize, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::FiniteCloudWeather");
-	}
+}
 
-	auto* cb = generatorCb->CB();
-	auto* samp = sampler.get();
-	winrt::com_ptr<ID3D11SamplerState> previousSampler;
-	context->CSGetSamplers(0, 1, previousSampler.put());
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &samp);
-	context->CSSetShader(generatorProgram.get(), nullptr, 0);
-	globals::profiler->BeginPass("PhysicalSky::CloudWeather");
-	ID3D11ShaderResourceView* previous = nullptr;
-	ID3D11ShaderResourceView* previousFinite = nullptr;
+void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layout, float weight, float4 weather, float2 span,
+	uint32_t columnWidth, bool rebuildProfiles, float2 flow, float shearSpeed, float continuousPhase, float fieldPhase, TextureManager& textures,
+	const std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>& noiseSources,
+	ID3D11ShaderResourceView*& previous, ID3D11ShaderResourceView*& previousColumns, uint32_t& target)
+{
+	auto* context = globals::d3d::context;
 	ID3D11ShaderResourceView* nullSrvs[3 + kWeatherNoiseFields] = {};
 	ID3D11UnorderedAccessView* nullUavs[2] = {};
-	uint32_t target = 0;
-	hasConvection = false;
-	hasProceduralLayout = false;
-	proceduralWeight = 0.f;
-	for (size_t i = 0; i < layouts.size(); ++i) {
-		const auto& [layout, weight] = layouts[i];
-		auto* painted = textures.Query(layout.paintedMap);
-		const float paintedWeight = IsLinearTexture(painted, 4) ? FiniteClamp(layout.paintedWeight, 0.f, 1.f, 1.f) : 0.f;
-		hasConvection |= paintedWeight > 0.f || weather.w > 0.f;
-		hasProceduralLayout |= paintedWeight < 1.f && (weather.x > 0.f || weather.w > 0.f);
-		proceduralWeight += weight * (1.f - paintedWeight);
-		const CloudWeatherLayout defaults;
-		std::array<float, 3> weights;
-		for (size_t channel = 0; channel < weights.size(); ++channel)
-			weights[channel] = FiniteClamp(layout.coverageWeights[channel], 0.f, 1.f, defaults.coverageWeights[channel]);
-		if (weights[0] + weights[1] + weights[2] <= 0.f)
-			weights = defaults.coverageWeights;
-		const GenerationParameters data{
-			.weather = weather,
-			.shape = { FiniteClamp(layout.baseEdge, .01f, 1.f, .18f), FiniteClamp(layout.stormEdge, .01f, 1.f, .24f),
-				FiniteClamp(layout.coreFraction, 0.f, 1.f, .35f), paintedWeight },
-			.base = field(layout.baseCells, layout.baseSeed),
-			.storm = field(layout.stormCells, layout.stormSeed),
-			.phase = fieldPhase,
-			.weight = weight,
-			.hasPrevious = previous ? 1u : 0u,
-			.resolve = i + 1 == layouts.size() ? 1u : 0u,
-			.organization = { flow.x, flow.y, FiniteClamp(layout.cellular, 0.f, 1.f, 0.f), FiniteClamp(layout.stormOutflow, 0.f, 1.f, .65f) },
-			.coverageMix = { weights[0], weights[1], weights[2], FiniteClamp(layout.secondaryCoverage, 0.f, 1.f, 0.f) },
-			.updraftOrganization = FiniteClamp(layout.updraftOrganization, 0.f, 1.f, defaults.updraftOrganization),
-			.regionalCoverageStrength = FiniteClamp(layout.regionalCoverageStrength, 0.f, 1.f, 0.f),
-			.regionalCells = static_cast<uint32_t>(std::clamp(layout.regionalCells, 2, 8)),
-			.writeFiniteWeather = hasFiniteWeather ? 1u : 0u,
-		};
+
+	auto* painted = textures.Query(layout.paintedMap);
+	const float paintedWeight = IsLinearTexture(painted, 4) ? FiniteClamp(layout.paintedWeight, 0.f, 1.f, 1.f) : 0.f;
+	hasProceduralLayout |= paintedWeight < 1.f && (weather.x > 0.f || weather.w > 0.f);
+	const CloudWeatherLayout defaults;
+	std::array<float, 3> weights;
+	for (size_t channel = 0; channel < weights.size(); ++channel)
+		weights[channel] = FiniteClamp(layout.coverageWeights[channel], 0.f, 1.f, defaults.coverageWeights[channel]);
+	if (weights[0] + weights[1] + weights[2] <= 0.f)
+		weights = defaults.coverageWeights;
+	auto base = MakeBaseLatticeField(layout, span);
+	base[3] = std::min(layout.stratocumulusPattern, 2u);
+	const auto registration = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
+	const bool columnSource = paintedWeight > 0.f && registration != textures.registrations.end() && registration->second.columns;
+	const bool generateColumns = layout.mixedColumns && paintedWeight < 1.f;
+	const bool paintedConvectiveDepth = columnSource && registration->second.convectiveDepth;
+	const float sourceStrength = FiniteClamp(layout.peakCoverage, 0.f, 1.f, 1.f);
+	const float maximumInstability = 0.5f * (1.f + weather.y) + std::abs(weather.z) * (1.f + 0.5f * region.strength);
+	hasConvectiveDepth |= paintedConvectiveDepth ||
+	                      (generateColumns && sourceStrength > 0.f && weather.x > 0.f && maximumInstability > 0.32f);
+	hasProceduralColumns |= generateColumns && weather.x > 0.f;
+	columnsOnly &= (paintedWeight == 0.f || columnSource) && (paintedWeight == 1.f || (generateColumns && weather.w == 0.f));
+	const float2 paintScale = registration == textures.registrations.end() ? float2{ 1.f, 1.f } :
+	                                                                         float2{ span.x / registration->second.span.x, span.y / registration->second.span.y };
+	GenerationParameters data{
+		.weather = weather,
+		.shape = { FiniteClamp(layout.baseEdge, .01f, 1.f, .18f), FiniteClamp(layout.stormEdge, .01f, 1.f, .24f),
+			FiniteClamp(layout.coreFraction, 0.f, 1.f, .35f), paintedWeight },
+		.base = base,
+		.storm = MakeLatticeField(layout.stormCells, layout.stormSeed),
+		.phase = generateColumns && region.strength == 0.f ? continuousPhase : fieldPhase,
+		.weight = weight,
+		.fieldFlags = (previous ? 1u : 0u) | (columnSource ? 2u : 0u) | (generateColumns ? 4u : 0u) | (paintedConvectiveDepth ? 8u : 0u),
+		.shearSpeed = shearSpeed,
+		.organization = { flow.x, flow.y, FiniteClamp(layout.cellular, 0.f, 1.f, 0.f), FiniteClamp(layout.stormOutflow, 0.f, 1.f, .65f) },
+		.coverageMix = { weights[0], weights[1], weights[2], FiniteClamp(layout.secondaryCoverage, 0.f, 1.f, 0.f) },
+		.updraftOrganization = FiniteClamp(layout.updraftOrganization, 0.f, 1.f, defaults.updraftOrganization),
+		.regionalCoverageStrength = FiniteClamp(layout.regionalCoverageStrength, 0.f, 1.f, 0.f),
+		.regionalCells = static_cast<uint32_t>(std::clamp(layout.regionalCells, 2, 8)),
+		.generateStorm = weather.w > 0.f ? 1u : 0u,
+		.spanMeters = span,
+		.paintScale = paintScale,
+		.stormWidth = FiniteClamp(layout.stormWidthMeters, 1000.f, 30000.f, 8000.f),
+		.anvilLength = FiniteClamp(layout.anvilLengthMeters, 1000.f, 60000.f, 16000.f),
+		.towerGrowth = FiniteClamp(layout.towerGrowth, 0.f, 1.f, 0.f),
+		.crownDiameter = FiniteClamp(layout.crownDiameter, 500.f, 4000.f, 2000.f),
+		.secondaryDiameter = FiniteClamp(layout.secondaryDiameter, 200.f, 2000.f, 900.f),
+		.finitePaint = registration != textures.registrations.end() && registration->second.finiteOrdinary ? 1u : 0u,
+		.coverageReduction = 1.f - sourceStrength,
+		.fragmentShear = FiniteClamp(layout.fragmentShear, 0.f, 1.f, 0.f),
+		.columnSpacing = { FiniteClamp(layout.cellSpacingMeters[0], 400.f, 40000.f, 3200.f), FiniteClamp(layout.cellSpacingMeters[1], 400.f, 40000.f, 2800.f) },
+		.columnOrigin = columnOrigin,
+		.paintOrigin = registration != textures.registrations.end() ? registration->second.origin : float2{},
+		.liftedLayerDepthMeters = FiniteClamp(layout.liftedLayerDepthMeters, 0.f, 5700.f, 0.f),
+		.region = region,
+		.profileSpan = profileSpan,
+		.profileOrigin = profileOrigin,
+	};
+	if (rebuildProfiles) {
 		generatorCb->Update(data);
-		std::array<ID3D11ShaderResourceView*, 3 + kWeatherNoiseFields> inputs{ paintedWeight > 0.f ? painted : nullptr, previous };
-		std::copy(layoutSources[i].begin(), layoutSources[i].end(), inputs.begin() + 2);
-		inputs.back() = previousFinite;
-		ID3D11UnorderedAccessView* outputs[]{ maps[target]->uav.get(), hasFiniteWeather ? finiteMaps[target]->uav.get() : nullptr };
+		std::array<ID3D11ShaderResourceView*, 2 + kWeatherNoiseFields> inputs{ paintedWeight > 0.f ? painted : nullptr, previous };
+		std::copy(noiseSources.begin(), noiseSources.end(), inputs.begin() + 2);
+		ID3D11UnorderedAccessView* outputs[]{ maps[target]->uav.get() };
 		context->CSSetShaderResources(0, static_cast<UINT>(inputs.size()), inputs.data());
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(outputs), outputs, nullptr);
-		context->Dispatch(kMapSize / 8u, kMapSize / 8u, 1);
+		if (data.generateStorm && paintedWeight < 1.f) {
+			auto* parentUav = stormParents->uav.get();
+			context->CSSetUnorderedAccessViews(1, 1, &parentUav, nullptr);
+			const auto activeCells = [&](float metres, uint32_t requested) {
+				return std::min(requested, static_cast<uint32_t>(std::ceil(metres / data.stormWidth)));
+			};
+			if (region.strength < 1.f) {
+				context->CSSetShader(stormParentProgram.get(), nullptr, 0);
+				context->Dispatch(activeCells(span.x, data.storm[0]), activeCells(span.y, data.storm[1]), 1);
+			}
+			if (region.strength > 0.f) {
+				context->CSSetShader(regionalParentProgram.get(), nullptr, 0);
+				// One parent per absolute world cell, plus the contributing neighbours
+				// outside the window. See RegionalStormSpacing in the generator.
+				const float spacing = std::max({ 32000.f, 0.35f / region.inverseScale, 2.5f * data.stormWidth, 1.6f * data.anvilLength });
+				context->Dispatch(static_cast<UINT>(std::ceil(profileSpan.x / spacing)) + 5u,
+					static_cast<UINT>(std::ceil(profileSpan.y / spacing)) + 5u, 1);
+			}
+			context->CSSetUnorderedAccessViews(1, 1, nullUavs, nullptr);
+			auto* parents = stormParents->srv.get();
+			context->CSSetShaderResources(6, 1, &parents);
+		}
+		context->CSSetShader(generatorProgram.get(), nullptr, 0);
+		context->Dispatch(profileWidth / 8u, profileWidth / 8u, 1);
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUavs), nullUavs, nullptr);
 		context->CSSetShaderResources(0, ARRAYSIZE(nullSrvs), nullSrvs);
 		previous = maps[target]->srv.get();
-		previousFinite = hasFiniteWeather ? finiteMaps[target]->srv.get() : nullptr;
 		outputIndex = target;
 		target ^= 1u;
 	}
-	globals::profiler->EndPass();
-	cb = nullptr;
-	samp = previousSampler.get();
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &samp);
-	context->CSSetShader(nullptr, nullptr, 0);
+
+	if (columnSource || generateColumns) {
+		data.spanMeters = columnSpan;
+		data.phase = continuousPhase;
+		if (columnSource)
+			data.paintScale = { columnSpan.x / registration->second.span.x, columnSpan.y / registration->second.span.y };
+		generatorCb->Update(data);
+		columnIndex = previousColumns ? columnIndex ^ 1u : 0u;
+		auto& map = columnMaps[columnIndex];
+		if (!map || map->desc.Width != columnWidth)
+			map = CreateWeatherTexture(columnWidth, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CloudColumns", true);
+		auto* columnOutput = columnMaps[columnIndex]->uav.get();
+		const auto columnInputs = std::array{ painted, previousColumns };
+		context->CSSetShaderResources(0, static_cast<UINT>(columnInputs.size()), columnInputs.data());
+		context->CSSetUnorderedAccessViews(0, 1, &columnOutput, nullptr);
+		context->CSSetShader(columnProgram.get(), nullptr, 0);
+		context->Dispatch(columnWidth / 8u, columnWidth / 8u, 1);
+		context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		context->CSSetShaderResources(0, static_cast<UINT>(columnInputs.size()), nullSrvs);
+		previousColumns = columnMaps[columnIndex]->srv.get();
+	}
+}
+
+bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureManager& textures, double phase, float2 shear, float2 spanKm, float2 airPosition, float traceRangeKm)
+{
+	if (!Ready() || !generatorCb || !noiseCb || !sampler)
+		return false;
+	UpdateSharedNoiseInputs(settings, textures);
+
+	spanKm = { FiniteClamp(spanKm.x, 4.f, 64.f, 24.f), FiniteClamp(spanKm.y, 4.f, 64.f, 24.f) };
+	const float2 configuredSpan = spanKm * 1000.f;
+	const auto nextRegion = MakeRegionalWeather(settings.region);
+	const auto rolling = ComputeRollingColumnWindow(configuredSpan, airPosition, traceRangeKm);
+	const float4 weather{
+		FiniteClamp(settings.coverage, 0.f, 1.f, .58f),
+		FiniteClamp(settings.cloudType, -1.f, 1.f, .24f),
+		FiniteClamp(settings.typeVariation, 0.f, 1.f, .30f),
+		FiniteClamp(settings.convection, 0.f, 1.f, 0.f)
+	};
+	// Only extend the view when a procedural regional storm is possible.
+	const float nextViewKm = weather.w > 0.f ? std::lerp(traceRangeKm, std::max(traceRangeKm, 32.f), nextRegion.strength) : traceRangeKm;
+	const auto profileWindow = [&](float paintedRange) {
+		const float extent = std::max(paintedRange, nextRegion.strength > 0.f && weather.w > 0.f ? 32.f : 0.f);
+		return extent > traceRangeKm ? ComputeRollingColumnWindow(configuredSpan, airPosition, extent) : rolling;
+	};
+	auto profile = profileWindow(paintedViewKm);
+	const bool sameRegion = std::memcmp(&nextRegion, &region, sizeof(region)) == 0;
+	// The slow local moisture changes update roughly three times a second at the default speed.
+	const double phaseInCycle = std::fmod(phase * 1.5, 4096.0);
+	const float continuousPhase = static_cast<float>(phaseInCycle);
+	const auto fieldPhase = static_cast<float>(std::floor(phaseInCycle * 256.0) / 256.0);
+	const bool sameInputs = generatedValid && generatedLayout == settings.layout.states &&
+	                        (sameRegion || !generatedPaint.empty()) && textureRevision == textures.revision &&
+	                        generatedNoiseRevision == weatherNoiseRevision && generatedSpanKm == spanKm && generatedShear == shear &&
+	                        weather == generatedWeather;
+	const bool sameProfileWindow = !rollingProfiles || (profileOrigin == profile.origin && profileSpan == profile.span &&
+														   (region.strength == 0.f || regionalViewKm == std::max(nextViewKm, paintedViewKm)));
+	if (sameInputs && sameProfileWindow && (!rollingColumns || (rolling.origin == columnOrigin && rolling.span == columnSpan)) &&
+		(!hasProceduralLayout || generatedPhase == fieldPhase))
+		return false;
+
+	auto layouts = ExtractWeightedStates<CloudWeatherLayout>(settings.layout.states, textures, [](const CloudWeatherLayout& l) -> const std::string& { return l.paintedMap; });
+	if (layouts.empty())
+		layouts.emplace_back(CloudWeatherLayout{}, 1.f);
+	else {
+		float totalWeight = 0.f;
+		for (const auto& [layout, weight] : layouts)
+			totalWeight += weight;
+		for (auto& [layout, weight] : layouts)
+			weight /= totalWeight;
+	}
+
+	// Editing a procedural recipe while a painting owns the entire map
+	// must not trigger a dispatch or change temporal accumulation.
+	json paintKey = json::array();
+	for (const auto& [layout, weight] : layouts) {
+		const auto path = TextureManager::Key(std::filesystem::u8path(layout.paintedMap));
+		if (layout.paintedWeight < 1.f || !IsLinearTexture(textures.Query(path), 4)) {
+			paintKey.clear();
+			break;
+		}
+		paintKey.push_back({ path, weight });
+	}
+	if (generatedValid && sameProfileWindow && !paintKey.empty() && paintKey == generatedPaint && textureRevision == textures.revision &&
+		spanKm.x == generatedSpanKm.x && spanKm.y == generatedSpanKm.y) {
+		generatedLayout = settings.layout.states;
+		generatedWeather = weather;
+		generatedNoiseRevision = weatherNoiseRevision;
+		return false;
+	}
+	generatedPaint = std::move(paintKey);
+	const bool regional = nextRegion.strength > 0.f && generatedPaint.empty();
+	const bool rebuildProfiles = !regional || !sameInputs || !sameProfileWindow || generatedProfilePhase != fieldPhase;
+	region = regional ? nextRegion : RegionalWeatherParameters{};
+
+	// Resolve every endpoint into the same world-aligned window. A fully
+	// painted endpoint uses the exact footprint recorded with its DDS.
+	float2 span = configuredSpan;
+	bool sharedPaintSpan = !generatedPaint.empty();
+	float2 firstSpan{};
+	float2 registeredOrigin{};
+	uint32_t paintedWidth = kMapSize;
+	bool commonOrigin = true;
+	bool hasWorldProfile = false;
+	paintedViewKm = 0.f;
+	rollingColumns = false;
+	finiteOrdinary = false;
+	for (const auto& [layout, weight] : layouts) {
+		const auto registration = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
+		rollingColumns |= layout.mixedColumns && (layout.paintedWeight < 1.f || !IsLinearTexture(textures.Query(layout.paintedMap), 4));
+		if (registration == textures.registrations.end()) {
+			sharedPaintSpan = false;
+			continue;
+		}
+		const auto& source = registration->second;
+		if (layout.paintedWeight > 0.f && source.worldProfile) {
+			hasWorldProfile = true;
+			paintedViewKm = std::max(paintedViewKm, source.viewKm);
+		}
+		paintedWidth = std::max(paintedWidth, source.columnResolution);
+		if (firstSpan.x == 0.f) {
+			firstSpan = source.span;
+			registeredOrigin = source.origin;
+		}
+		commonOrigin &= source.origin.x == registeredOrigin.x && source.origin.y == registeredOrigin.y;
+		sharedPaintSpan &= source.span.x == firstSpan.x && source.span.y == firstSpan.y;
+		finiteOrdinary |= layout.paintedWeight > 0.f && !source.columns && source.finiteOrdinary;
+	}
+	if (sharedPaintSpan)
+		span = firstSpan;
+	columnOrigin = rollingColumns ? rolling.origin : (sharedPaintSpan && commonOrigin ? registeredOrigin : float2{});
+	columnSpan = rollingColumns ? rolling.span : span;
+	const uint32_t columnWidth = rollingColumns ? rolling.width : paintedWidth;
+	rollingProfiles = regional || (hasWorldProfile && !(sharedPaintSpan && commonOrigin));
+	profile = profileWindow(paintedViewKm);
+	profileOrigin = rollingProfiles ? profile.origin : (sharedPaintSpan && commonOrigin ? registeredOrigin : float2{});
+	profileSpan = rollingProfiles ? profile.span : span;
+	profileWidth = rollingProfiles ? profile.width : (sharedPaintSpan && !rollingColumns ? paintedWidth : kMapSize);
+	regionalViewKm = std::max(regional ? nextViewKm : 0.f, paintedViewKm);
+	finiteOrdinary |= rollingProfiles;
+	for (auto& map : maps) {
+		if (map->desc.Width != profileWidth)
+			map = CreateWeatherTexture(profileWidth, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CloudWeather");
+	}
+
+	std::vector<std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>> layoutSources;
+	UpdateLayoutNoiseInputs(settings, textures, layouts, span, weather, layoutSources);
+
+	auto* context = globals::d3d::context;
+	auto* cb = generatorCb->CB();
+	{
+		ScopedCSSampler0 scopedSampler(context, sampler.get());
+		context->CSSetConstantBuffers(1, 1, &cb);
+		globals::profiler->BeginPass("PhysicalSky::CloudWeather");
+		ID3D11ShaderResourceView* previous = nullptr;
+		ID3D11ShaderResourceView* previousColumns = nullptr;
+		uint32_t target = 0;
+		hasProceduralLayout = false;
+		hasProceduralColumns = false;
+		hasConvectiveDepth = false;
+		columnsOnly = true;
+		const float shearSpeed = std::hypot(shear.x, shear.y);
+		const float2 flow = shear * (1.f / std::max(shearSpeed, 1.f));
+		for (size_t i = 0; i < layouts.size(); ++i) {
+			DispatchWeatherEndpoint(layouts[i].first, layouts[i].second, weather, span, columnWidth, rebuildProfiles, flow, shearSpeed,
+				continuousPhase, fieldPhase, textures, layoutSources[i], previous, previousColumns, target);
+		}
+		hasColumns = previousColumns != nullptr;
+		columnViewFilterValid = false;
+		bodyValid = false;
+		bodyBuilding = false;
+		bodyBuildStrip = 0;
+		if (hasConvectiveDepth && previousColumns)
+			context->GenerateMips(previousColumns);
+		globals::profiler->EndPass();
+		cb = nullptr;
+		context->CSSetConstantBuffers(1, 1, &cb);
+		context->CSSetShader(nullptr, nullptr, 0);
+	}
 
 	textureRevision = textures.revision;
 	generatedWeather = weather;
 	generatedLayout = settings.layout.states;
 	generatedPhase = fieldPhase;
-	generatedFlow = flow;
+	generatedShear = shear;
+	generatedProfilePhase = fieldPhase;
+	generatedSpanKm = spanKm;
+	outputSpan = profileSpan;
 	generatedNoiseRevision = weatherNoiseRevision;
 	generatedValid = true;
 	return true;
+}
+
+ID3D11ShaderResourceView* CloudWeatherManager::PrepareColumnViewFilter()
+{
+	if (!Columns() || !columnFilterProgram)
+		return nullptr;
+	const uint32_t width = columnMaps[columnIndex]->desc.Width;
+	// The view cache is optional and uses at most 32 MiB.
+	if (width > 2u * kMapSize || width == failedColumnFilterWidth)
+		return nullptr;
+	if (columnViewFilterValid)
+		return columnViewFilter->srv.get();
+	const uint32_t filteredWidth = 2u * width;
+	if (!columnViewFilter || columnViewFilter->desc.Width != filteredWidth) {
+		try {
+			columnViewFilter = CreateWeatherTexture(filteredWidth, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::ColumnViewFilter");
+		} catch (const std::exception& e) {
+			failedColumnFilterWidth = width;
+			logger::warn("Physical Sky column view filter allocation failed: {}", e.what());
+			return nullptr;
+		}
+	}
+
+	auto* context = globals::d3d::context;
+	auto* destination = columnViewFilter->uav.get();
+	globals::profiler->BeginPass("PhysicalSky::ColumnViewFilter");
+	context->CSSetUnorderedAccessViews(7, 1, &destination, nullptr);
+	context->CSSetShader(columnFilterProgram.get(), nullptr, 0);
+	context->Dispatch((filteredWidth + 7u) / 8u, (filteredWidth + 7u) / 8u, 1);
+	destination = nullptr;
+	context->CSSetUnorderedAccessViews(7, 1, &destination, nullptr);
+	globals::profiler->EndPass();
+	columnViewFilterValid = true;
+	return columnViewFilter->srv.get();
+}
+
+bool CloudWeatherManager::UpdateBody(ID3D11ShaderResourceView* transport, float phase)
+{
+	if (!hasConvectiveDepth || !Columns() || !bodyProgram || !bodyCb || !bodyBorderSampler)
+		return false;
+	const float quantizedPhase = phase >= 0.f ? std::floor(phase / kBodyPhaseStep) * kBodyPhaseStep : phase;
+	const uint32_t bodyWidth = columnMaps[columnIndex]->desc.Width / 4u;
+	const bool needsFullRebuild = !bodyValid || bodyTransport.get() != transport || !bodyAtlas || bodyAtlas->desc.Width != 8u * bodyWidth;
+	if (!needsFullRebuild && !bodyBuilding && bodyPhase == quantizedPhase)
+		return false;
+
+	if (!bodyAtlas || bodyAtlas->desc.Width != 8u * bodyWidth)
+		bodyAtlas = CreateWeatherTexture(8 * bodyWidth, DXGI_FORMAT_R16_FLOAT, "PhysicalSky::CloudBody");
+
+	Texture2D* destination = bodyAtlas.get();
+	uint32_t firstRow = 0;
+	uint32_t rowCount = bodyWidth;
+	float dispatchPhase = quantizedPhase;
+	bool publishNow = true;
+
+	if (!needsFullRebuild) {
+		if (!bodyBuilding) {
+			if (!bodyBuildUnavailable && (!bodyBuildAtlas || bodyBuildAtlas->desc.Width != 8u * bodyWidth)) {
+				try {
+					bodyBuildAtlas = CreateWeatherTexture(8 * bodyWidth, DXGI_FORMAT_R16_FLOAT, "PhysicalSky::CloudBodyBuild");
+				} catch (const std::exception& e) {
+					bodyBuildUnavailable = true;
+					bodyBuildAtlas.reset();
+					logger::warn("Physical Sky cloud body staging allocation failed: {}", e.what());
+				}
+			}
+			if (bodyBuildAtlas && bodyWidth >= kBodyStrips && (bodyWidth % kBodyStrips) == 0u) {
+				bodyBuilding = true;
+				bodyBuildStrip = 0;
+				bodyBuildPhase = quantizedPhase;
+			}
+		}
+		if (bodyBuilding && bodyBuildAtlas) {
+			const uint32_t stripRows = bodyWidth / kBodyStrips;
+			destination = bodyBuildAtlas.get();
+			firstRow = bodyBuildStrip * stripRows;
+			rowCount = stripRows;
+			dispatchPhase = bodyBuildPhase;
+			publishNow = (bodyBuildStrip + 1u) >= kBodyStrips;
+		}
+	} else {
+		bodyBuilding = false;
+		bodyBuildStrip = 0;
+	}
+
+	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, dispatchPhase, firstRow });
+
+	auto* context = globals::d3d::context;
+	winrt::com_ptr<ID3D11ComputeShader> previousShader;
+	winrt::com_ptr<ID3D11Buffer> previousCb;
+	winrt::com_ptr<ID3D11UnorderedAccessView> previousTarget;
+	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> previousInputs;
+	std::array<winrt::com_ptr<ID3D11SamplerState>, 2> previousSamplers;
+	context->CSGetShader(previousShader.put(), nullptr, nullptr);
+	context->CSGetConstantBuffers(1, 1, previousCb.put());
+	context->CSGetUnorderedAccessViews(0, 1, previousTarget.put());
+	for (UINT i = 0; i < 2; ++i) {
+		context->CSGetShaderResources(i, 1, previousInputs[i].put());
+		context->CSGetSamplers(i, 1, previousSamplers[i].put());
+	}
+	auto* cb = bodyCb->CB();
+	auto inputs = std::array{ Columns(), transport };
+	auto samplers = std::array{ sampler.get(), bodyBorderSampler.get() };
+	auto* target = destination->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
+	context->CSSetShaderResources(0, 2, inputs.data());
+	context->CSSetSamplers(0, 2, samplers.data());
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShader(bodyProgram.get(), nullptr, 0);
+	globals::profiler->BeginPass("PhysicalSky::CloudBody");
+	constexpr uint32_t bodyTileX = 4u;  // CloudBodyGenerate.cs.hlsl
+	constexpr uint32_t bodyTileY = 2u;
+	context->Dispatch((bodyWidth + bodyTileX - 1u) / bodyTileX, (rowCount + bodyTileY - 1u) / bodyTileY, 1);
+	globals::profiler->EndPass();
+	inputs = { previousInputs[0].get(), previousInputs[1].get() };
+	samplers = { previousSamplers[0].get(), previousSamplers[1].get() };
+	target = previousTarget.get();
+	cb = previousCb.get();
+	context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
+	context->CSSetShaderResources(0, 2, inputs.data());
+	context->CSSetSamplers(0, 2, samplers.data());
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShader(previousShader.get(), nullptr, 0);
+
+	if (bodyBuilding) {
+		if (!publishNow) {
+			++bodyBuildStrip;
+			return false;
+		}
+		bodyAtlas.swap(bodyBuildAtlas);
+		bodyBuilding = false;
+		bodyBuildStrip = 0;
+	}
+
+	bodyValid = true;
+	bodyPhase = dispatchPhase;
+	bodyTransport.copy_from(transport);
+	return true;
+}
+
+bool CloudWeatherManager::SaveSnapshot(const std::array<double, 2>& windOffset, float2 layerBases, float transportPhase) const
+{
+	auto* weather = Preview();
+	if (hasColumns && !columnsOnly)
+		return false;
+	if (!weather)
+		return false;
+	winrt::com_ptr<ID3D11Resource> resource;
+	weather->GetResource(resource.put());
+	DirectX::ScratchImage image;
+	if (FAILED(DirectX::CaptureTexture(globals::d3d::device, globals::d3d::context, resource.get(), image)))
+		return false;
+
+	const auto path = std::filesystem::path(kWeatherMapDirectory) /
+	                  std::format("Snapshot {}", std::chrono::system_clock::now().time_since_epoch().count());
+	std::error_code ec;
+	if (!std::filesystem::create_directories(path, ec))
+		return false;
+	const auto file = path / "Weather.dds";
+	const auto registration = path / "Weather.json";
+	auto metadata = json{ { "spanMeters", { outputSpan.x, outputSpan.y } }, { "originMeters", { profileOrigin.x, profileOrigin.y } }, { "worldProfile", !columnsOnly }, { "profileResolution", profileWidth },
+		{ "axes", { "+X", "+Y" } }, { "ordinaryAddress", finiteOrdinary || columnsOnly ? "finite" : "repeat" }, { "stormAddress", "finite" },
+		{ "layerBaseMeters", { layerBases.x, layerBases.y } }, { "windOffsetMeters", windOffset },
+		{ "generatorPhase", generatedPhase }, { "transportPhase", transportPhase } };
+	if (!columnsOnly && regionalViewKm > 0.f)
+		metadata["regionalViewKm"] = regionalViewKm;
+	if (columnsOnly) {
+		metadata["spanMeters"] = { columnSpan.x, columnSpan.y };
+		metadata["columnResolution"] = columnMaps[columnIndex]->desc.Width;
+		metadata["encoding"] = hasConvectiveDepth ? "column-v2" : "column-v1";
+		metadata["originMeters"] = { columnOrigin.x, columnOrigin.y };
+	}
+	std::ofstream output(registration);
+	output << metadata.dump(2);
+	output.close();
+	if (output && SUCCEEDED(DirectX::SaveToDDSFile(*image.GetImage(0, 0, 0), DirectX::DDS_FLAGS_FORCE_DX10_EXT, file.c_str())))
+		return true;
+	std::filesystem::remove(file, ec);
+	std::filesystem::remove(registration, ec);
+	std::filesystem::remove(path, ec);
+	return false;
 }
 
 bool CloudWeatherManager::IsLinearTexture(ID3D11ShaderResourceView* srv, uint32_t channels)
@@ -518,16 +1181,7 @@ bool CloudWeatherManager::IsTexturePair(NdfTextureSet maps)
 {
 	if (!IsLinearTexture(maps.height, 2) || !IsLinearTexture(maps.modeling, 3))
 		return false;
-	auto dimensions = [](ID3D11ShaderResourceView* srv) {
-		D3D11_SHADER_RESOURCE_VIEW_DESC view;
-		srv->GetDesc(&view);
-		winrt::com_ptr<ID3D11Resource> resource;
-		srv->GetResource(resource.put());
-		D3D11_TEXTURE2D_DESC desc;
-		resource.as<ID3D11Texture2D>()->GetDesc(&desc);
-		return std::pair{ std::max(desc.Width >> view.Texture2D.MostDetailedMip, 1u), std::max(desc.Height >> view.Texture2D.MostDetailedMip, 1u) };
-	};
-	return dimensions(maps.height) == dimensions(maps.modeling);
+	return GetSrvDimensions2D(maps.height) == GetSrvDimensions2D(maps.modeling);
 }
 
 CirrusSettings::CirrusSettings()
@@ -537,121 +1191,566 @@ CirrusSettings::CirrusSettings()
 
 MidCloudSettings::MidCloudSettings()
 {
-	weather.states.push_back({ { "value", MidCloudWeatherState{} }, { "weight", 1.f } });
+	weather.states.push_back({ { "value", MidCloudLayout{} }, { "weight", 1.f } });
 }
 
-float2 MidCloudSettings::GetAltitudeRange() const
+namespace
 {
-	const float base = FiniteClamp(altitude, 100.f, 16000.f, 3500.f);
-	const float span = FiniteClamp(thickness, 100.f, 4000.f, 800.f);
-	const float lift = span * FiniteClamp(bands.displacement, 0.f, 0.5f, 0.f);
-	return { base - lift, base + span + lift };
+	template <class Fn>
+	void ForEachMidLayout(const SceneBlend& blend, Fn&& fn)
+	{
+		float totalWeight = 0.f;
+		std::vector<std::pair<MidCloudLayout, float>> entries;
+		if (blend.states.is_array()) {
+			for (const auto& entry : blend.states) {
+				if (!entry.is_object() || !entry.contains("value") || !entry.contains("weight"))
+					continue;
+				const float w = entry["weight"].is_number() ? std::max(entry["weight"].get<float>(), 0.f) : 0.f;
+				if (w <= 0.f)
+					continue;
+				MidCloudLayout layout{};
+				try {
+					layout = entry["value"].get<MidCloudLayout>();
+				} catch (const nlohmann::json::exception&) {
+				}
+				entries.emplace_back(std::move(layout), w);
+				totalWeight += w;
+			}
+		}
+		if (entries.empty() || totalWeight <= 0.f) {
+			fn(MidCloudLayout{}, 1.f);
+			return;
+		}
+		for (const auto& [layout, w] : entries)
+			fn(layout, w / totalWeight);
+	}
+}
+
+float2 MidCloudSettings::GetAltitudeRange(float regionalStrength) const
+{
+	const float refAlt = FiniteClamp(altitude, 1000.f, 12000.f, 3800.f);
+	const float thickMul = FiniteClamp(thicknessScale, 0.25f, 2.5f, 1.f);
+	const float form = FiniteClamp(cloudForm, 0.f, 1.f, 0.62f);
+	float minOffset = 0.f;
+	float maxOffset = 400.f;
+	ForEachMidLayout(weather, [&](const MidCloudLayout& layout, float) {
+		const float baseH = FiniteClamp(layout.baseThicknessMeters, 60.f, 3800.f, 320.f) * thickMul *
+		                    (1.f + .25f * FiniteClamp(regionalStrength, 0.f, 1.f, 0.f));
+		const float undul = FiniteClamp(layout.bandUndulation, 0.f, 0.5f, 0.12f) * baseH + 0.14f * baseH;
+		const float turret = FiniteClamp(layout.turretStrength, 0.f, 1.f, 0.f) > 0.f ?
+		                         FiniteClamp(layout.turretHeightMeters, 0.f, 2800.f, 0.f) * thickMul :
+		                         0.f;
+		const float virga = FiniteClamp(layout.virgaDensity, 0.f, 1.f, 0.f) > 0.f ?
+		                        FiniteClamp(layout.virgaDepthMeters, 0.f, kVirgaScaleMeters, 0.f) :
+		                        0.f;
+		// Upper limits of the sheet and cellular thickness multipliers in MidCloudGenerate.
+		const float cells = FiniteClamp(layout.cellStrength, 0.f, 1.f, 0.54f);
+		const float waves = FiniteClamp(layout.bandStrength, 0.f, 1.f, 0.22f);
+		const float fold = form < 0.35f && cells < 0.15f ? 1.38f : 1.f;
+		const float sheet = std::lerp(1.18f * 1.16f, 1.58f * 1.32f, form);
+		const float thickness = std::min(kHeightScaleMeters,
+			baseH * sheet * (1.f + 0.50f * cells) * (1.f + 0.285f * waves) * fold + turret);
+		constexpr float margin = 140.f;
+		minOffset = std::min(minOffset, -undul - virga - margin);
+		maxOffset = std::max(maxOffset, undul + thickness + margin);
+	});
+	const float bottom = std::max(refAlt + minOffset, 200.f);
+	const float top = std::min(refAlt + maxOffset, 16000.f);
+	return { bottom, std::max(top, bottom + 200.f) };
+}
+
+float MidCloudSettings::GetWindAdvectionScale() const
+{
+	float sum = 0.f;
+	ForEachMidLayout(weather, [&](const MidCloudLayout& layout, float w) {
+		sum += w * FiniteClamp(layout.windAdvectionScale, 0.f, 1.f, 1.f);
+	});
+	return std::clamp(sum, 0.f, 1.f);
+}
+
+float MidCloudSettings::GetLaminarStacking() const
+{
+	float sum = 0.f;
+	ForEachMidLayout(weather, [&](const MidCloudLayout& layout, float w) {
+		sum += w * FiniteClamp(layout.laminarStacking, 0.f, 1.f, 0.f) * FiniteClamp(layout.lenticularStrength, 0.f, 1.f, 0.f);
+	});
+	return std::clamp(sum, 0.f, 1.f);
 }
 
 void MidCloudMapManager::SetupResources()
 {
-	parameters = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<Parameters>(), "PhysicalSky::MiddleCloudWeatherConstants");
-	for (auto& map : maps)
-		map = CreateWeatherTexture(512, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleCloudWeather");
-	D3D11_SAMPLER_DESC desc{};
-	desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-	desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-	desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-	desc.MaxLOD = D3D11_FLOAT32_MAX;
-	sampler = nullptr;
-	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
-	Util::SetResourceName(sampler.get(), "PhysicalSky::MiddleCloudWeatherSampler");
+	parameters = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GenerationParameters>(), "PhysicalSky::MiddleCloudWeatherConstants");
+	wrapSampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_WRAP, "PhysicalSky::MiddleCloudWrapSampler");
+	clampSampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_CLAMP, "PhysicalSky::MiddleCloudClampSampler");
+}
+
+bool MidCloudMapManager::EnsureWindow(WindowPair& window, uint32_t size, bool doubleBuffer, const char* tag)
+{
+	const uint32_t count = doubleBuffer ? 2u : 1u;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!window.geo[i])
+			window.geo[i] = CreateWeatherTexture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, std::format("PhysicalSky::MidGeo{}{}", tag, i).c_str());
+		if (!window.mat[i])
+			window.mat[i] = CreateWeatherTexture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, std::format("PhysicalSky::MidMat{}{}", tag, i).c_str());
+		if (!window.virga[i])
+			window.virga[i] = CreateWeatherTexture(size, DXGI_FORMAT_R16_FLOAT, std::format("PhysicalSky::MidVirga{}{}", tag, i).c_str());
+		if (!window.geo[i] || !window.mat[i] || !window.virga[i])
+			return false;
+	}
+	return true;
+}
+
+bool MidCloudMapManager::EnsureTextures(bool needDoubleBuffer)
+{
+	return EnsureWindow(nearWindow, kNearSize, needDoubleBuffer, "Near") &&
+	       EnsureWindow(farWindow, kFarSize, needDoubleBuffer, "Far");
 }
 
 void MidCloudMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 {
 	valid = false;
-	output = nullptr;
-	a_shaders.Add(shader, L"Data\\Shaders\\PhysicalSky\\MidCloudGenerate.cs.hlsl");
+	generation.reset();
+	outputs = {};
+	for (auto& res : outputResources)
+		res = nullptr;
+	weatherKey.clear();
+	constexpr auto path = L"Data\\Shaders\\PhysicalSky\\MidCloudGenerate.cs.hlsl";
+	a_shaders.Add(nearShader, path);
+	a_shaders.Add(farShader, path, {}, "generateFar");
 }
 
-bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager& textures, const CloudWeatherManager& weatherMap)
+MidCloudTextureSet MidCloudMapManager::GetTextures() const
 {
-	if (!shader || !parameters || !sampler || !maps[0] || !maps[1] ||
-		std::ranges::any_of(weatherMap.GetNoiseInputs(), [](auto* source) { return !source; })) {
+	return valid ? outputs : MidCloudTextureSet{};
+}
+
+void MidCloudMapManager::DispatchWindow(WindowPair& window, uint32_t size, bool areaFilter, float2 originMeters, float2 spanMeters,
+	const MidCloudSettings& settings, const std::vector<std::pair<MidCloudLayout, float>>& states,
+	TextureManager& textures, float continuousPhase, const RegionalWeatherParameters& region,
+	std::array<int32_t, 2> shift, uint32_t firstRow, uint32_t rowCount)
+{
+	auto* context = globals::d3d::context;
+	ID3D11ShaderResourceView* prevGeo = nullptr;
+	ID3D11ShaderResourceView* prevMat = nullptr;
+	ID3D11ShaderResourceView* prevVirga = nullptr;
+	std::array<ID3D11ShaderResourceView*, 6> nullSrvs{};
+	std::array<ID3D11UnorderedAccessView*, 3> nullUavs{};
+	std::array<std::array<uint32_t, 4>, 2> regions{ { { 0u, firstRow, size, rowCount ? rowCount : size }, {} } };
+	const bool scroll = shift[0] != 0 || shift[1] != 0;
+	const uint32_t firstTarget = scroll ? (window.activeIndex ^ uint32_t(states.size() & 1u)) : 0u;
+	uint32_t target = firstTarget;
+	if (scroll) {
+		const uint32_t dx = static_cast<uint32_t>(std::abs(shift[0]));
+		const uint32_t dy = static_cast<uint32_t>(std::abs(shift[1]));
+		const uint32_t srcX = shift[0] > 0 ? dx : 0u;
+		const uint32_t srcY = shift[1] > 0 ? dy : 0u;
+		const uint32_t dstX = dx - srcX;
+		const uint32_t dstY = dy - srcY;
+		const uint32_t width = size - dx;
+		const uint32_t height = size - dy;
+		const D3D11_BOX overlap{ srcX, srcY, 0u, srcX + width, srcY + height, 1u };
+		// All endpoints write only the exposed strips. Publish the old overlap
+		// in the final buffer, including when multiple endpoints blend in place.
+		const uint32_t published = window.activeIndex ^ 1u;
+		for (const auto* channel : { &window.geo, &window.mat, &window.virga })
+			context->CopySubresourceRegion((*channel)[published]->resource.get(), 0, dstX, dstY, 0,
+				(*channel)[window.activeIndex]->resource.get(), 0, &overlap);
+		regions = { { { shift[0] > 0 ? width : 0u, 0u, dx, size },
+			{ dstX, shift[1] > 0 ? height : 0u, width, dy } } };
+	}
+
+	std::array<ID3D11SamplerState*, 2> samplers = { wrapSampler.get(), clampSampler.get() };
+	context->CSSetSamplers(0, 2, samplers.data());
+	auto* cb = parameters->CB();
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShader(areaFilter ? farShader.get() : nearShader.get(), nullptr, 0);
+	const uint32_t texelsPerGroup = areaFilter ? 4u : 8u;
+
+	for (const auto& [layout, weight] : states) {
+		ID3D11ShaderResourceView* paintGeo = textures.Query(layout.paintedMap);
+		if (!CloudWeatherManager::IsLinearTexture(paintGeo, 4))
+			paintGeo = nullptr;
+
+		ID3D11ShaderResourceView* paintMat = nullptr;
+		ID3D11ShaderResourceView* paintVirga = nullptr;
+		uint32_t paintedMapMode = 0u;
+		float2 paintOrigin{};
+		float2 paintSpan{ kNearSpanMeters, kNearSpanMeters };
+		bool paintFinite = false;
+		if (paintGeo) {
+			const auto regIt = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
+			if (regIt != textures.registrations.end()) {
+				paintSpan = regIt->second.span;
+				paintOrigin = regIt->second.origin;
+				paintFinite = regIt->second.finiteOrdinary;
+				const auto materialPath = regIt->second.materialMap;
+				const auto virgaPath = regIt->second.virgaDepthMap;
+				if (!materialPath.empty()) {
+					textures.EnsureLoaded(materialPath);
+					paintMat = textures.Query(materialPath);
+					if (!CloudWeatherManager::IsLinearTexture(paintMat, 4))
+						paintMat = nullptr;
+				}
+				if (!virgaPath.empty()) {
+					textures.EnsureLoaded(virgaPath);
+					paintVirga = textures.Query(virgaPath);
+					if (!CloudWeatherManager::IsLinearTexture(paintVirga, 1))
+						paintVirga = nullptr;
+					paintedMapMode = paintVirga ? 1u : 2u;
+				}
+			}
+		}
+
+		const float virgaStrength = FiniteClamp(layout.virgaDensity, 0.f, 1.f, 0.f);
+		const float virgaDepth = FiniteClamp(layout.virgaDepthMeters, 0.f, MidCloudSettings::kVirgaScaleMeters, 0.f);
+		GenerationParameters data{
+			.window = { originMeters.x, originMeters.y, spanMeters.x, spanMeters.y },
+			.weather = { FiniteClamp(settings.coverage, 0.f, 1.f, 0.58f), FiniteClamp(settings.cloudForm, 0.f, 1.f, 0.62f),
+				FiniteClamp(settings.thicknessScale, 0.25f, 2.5f, 1.f), std::clamp(weight, 0.f, 1.f) },
+			.synoptic = { FiniteClamp(layout.systemWavelengthMeters, 6000.f, 160000.f, 48000.f),
+				FiniteClamp(layout.patchWavelengthMeters, 2000.f, 60000.f, 14000.f),
+				FiniteClamp(layout.regionalContrast, 0.f, 1.f, 0.45f),
+				FiniteClamp(layout.edgeSoftness, 0.02f, 1.f, 0.22f) },
+			.cells = { FiniteClamp(layout.cellSpacingMeters, 150.f, 6000.f, 540.f),
+				FiniteClamp(layout.cellStrength, 0.f, 1.f, 0.54f),
+				FiniteClamp(layout.bandDirection, -360.f, 360.f, 0.f) * (std::numbers::pi_v<float> / 180.f),
+				FiniteClamp(layout.bandWavelengthMeters, 300.f, 24000.f, 1500.f) },
+			.bands = { FiniteClamp(layout.bandBend, 0.f, 1.f, 0.42f),
+				FiniteClamp(layout.bandStrength, 0.f, 1.f, 0.22f),
+				FiniteClamp(layout.bandUndulation, 0.f, 0.5f, 0.12f),
+				FiniteClamp(layout.crossWaveStrength, 0.f, 1.f, 0.f) },
+			.lenticular = { FiniteClamp(layout.lenticularStrength, 0.f, 1.f, 0.f),
+				FiniteClamp(layout.lenticularLengthMeters, 1500.f, 20000.f, 8200.f),
+				FiniteClamp(layout.lenticularAspect, 1.4f, 6.f, 3.6f),
+				FiniteClamp(layout.laminarStacking, 0.f, 1.f, 0.f) },
+			.turrets = { FiniteClamp(layout.turretStrength, 0.f, 1.f, 0.f),
+				FiniteClamp(layout.turretSpacingMeters, 280.f, 8000.f, 520.f),
+				FiniteClamp(layout.turretHeightMeters, 0.f, 2800.f, 760.f),
+				FiniteClamp(layout.baseThicknessMeters, 60.f, 3800.f, 320.f) },
+			.microphysics = { FiniteClamp(layout.opticalDensity, 0.02f, 2.5f, 0.55f),
+				FiniteClamp(layout.erosion, 0.f, 1.f, 0.42f),
+				virgaStrength,
+				FiniteClamp(layout.glaciation, 0.f, 1.f, 0.18f) },
+			.paintRect = { paintOrigin.x, paintOrigin.y, 1.f / std::max(paintSpan.x, 1.f), 1.f / std::max(paintSpan.y, 1.f) },
+			.paintControl = { paintGeo ? FiniteClamp(layout.paintedWeight, 0.f, 1.f, 1.f) : 0.f,
+				continuousPhase, paintFinite ? 1.f : 0.f, paintMat ? 1.f : 0.f },
+			.seed = layout.seed,
+			.cellPattern = std::min(layout.cellPattern, 2u),
+			.hasPrevious = prevGeo ? 1u : 0u,
+			.virgaDepth = virgaStrength > 0.f ? virgaDepth / MidCloudSettings::kVirgaScaleMeters : 0.f,
+			.paintedMapMode = paintedMapMode,
+			.stabilityBias = FiniteClamp(layout.stabilityBias, -1.f, 1.f, 0.f),
+			.region = region,
+		};
+
+		const std::array<ID3D11ShaderResourceView*, 6> srvs = { paintGeo, paintMat, prevGeo, prevMat, paintVirga, prevVirga };
+		const std::array<ID3D11UnorderedAccessView*, 3> uavs = { window.geo[target]->uav.get(), window.mat[target]->uav.get(), window.virga[target]->uav.get() };
+		context->CSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+		context->CSSetUnorderedAccessViews(0, static_cast<UINT>(uavs.size()), uavs.data(), nullptr);
+		for (const auto& [x, y, width, height] : regions) {
+			if (width == 0 || height == 0)
+				continue;
+			data.pixelOffsetX = x;
+			data.pixelOffsetY = y;
+			parameters->Update(data);
+			context->Dispatch((width + texelsPerGroup - 1u) / texelsPerGroup,
+				(height + texelsPerGroup - 1u) / texelsPerGroup, 1);
+		}
+		context->CSSetUnorderedAccessViews(0, static_cast<UINT>(nullUavs.size()), nullUavs.data(), nullptr);
+		context->CSSetShaderResources(0, static_cast<UINT>(nullSrvs.size()), nullSrvs.data());
+
+		prevGeo = window.geo[target]->srv.get();
+		prevMat = window.mat[target]->srv.get();
+		prevVirga = window.virga[target]->srv.get();
+		window.activeIndex = target;
+		target ^= 1u;
+	}
+
+	if (!prevGeo) {
+		const float zero[4] = {};
+		context->ClearUnorderedAccessViewFloat(window.geo[0]->uav.get(), zero);
+		context->ClearUnorderedAccessViewFloat(window.mat[0]->uav.get(), zero);
+		context->ClearUnorderedAccessViewFloat(window.virga[0]->uav.get(), zero);
+		window.activeIndex = 0u;
+	}
+
+	ID3D11SamplerState* nullSamplers[2] = {};
+	context->CSSetSamplers(0, 2, nullSamplers);
+	cb = nullptr;
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShader(nullptr, nullptr, 0);
+}
+
+void MidCloudMapManager::UpdateLayoutFlags(const std::vector<std::pair<MidCloudLayout, float>>& states, const TextureManager& textures)
+{
+	finitePaint = false;
+	hasVirga = false;
+	for (const auto& [layout, weight] : states) {
+		hasVirga |= layout.virgaDepthMeters > 0.f && layout.virgaDensity > 0.f;
+		if (!layout.paintedMap.empty() && layout.paintedWeight > 0.f) {
+			const auto it = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
+			if (it != textures.registrations.end()) {
+				finitePaint |= it->second.finiteOrdinary;
+				hasVirga |= !it->second.materialMap.empty();
+			}
+		}
+	}
+}
+
+void MidCloudMapManager::PublishWindows()
+{
+	outputs = {
+		.nearGeo = nearWindow.geo[nearWindow.activeIndex]->srv.get(),
+		.nearMat = nearWindow.mat[nearWindow.activeIndex]->srv.get(),
+		.farGeo = farWindow.geo[farWindow.activeIndex]->srv.get(),
+		.farMat = farWindow.mat[farWindow.activeIndex]->srv.get(),
+		.nearVirga = nearWindow.virga[nearWindow.activeIndex]->srv.get(),
+		.farVirga = farWindow.virga[farWindow.activeIndex]->srv.get()
+	};
+	outputResources[0].copy_from(outputs.nearGeo);
+	outputResources[1].copy_from(outputs.nearMat);
+	outputResources[2].copy_from(outputs.farGeo);
+	outputResources[3].copy_from(outputs.farMat);
+	outputResources[4].copy_from(outputs.nearVirga);
+	outputResources[5].copy_from(outputs.farVirga);
+	valid = true;
+}
+
+bool MidCloudMapManager::AdvanceGeneration(TextureManager& textures)
+{
+	static_assert(kNearSize % (kGenerationStrips * 8u) == 0 && kFarSize % (kGenerationStrips * 4u) == 0);
+	auto& pending = *generation;
+	constexpr uint32_t nearRows = kNearSize / kGenerationStrips;
+	constexpr uint32_t farRows = kFarSize / kGenerationStrips;
+	const uint32_t stripIndex = pending.strip / 2u;
+	const bool doFar = (pending.strip & 1u) != 0u;
+	globals::profiler->BeginPass("PhysicalSky::MidCloudWeather");
+	if (!doFar) {
+		DispatchWindow(buildingNear, kNearSize, false, pending.nearOrigin, { kNearSpanMeters, kNearSpanMeters },
+			pending.settings, pending.states, textures, pending.phase, pending.region, {}, stripIndex * nearRows, nearRows);
+	} else {
+		DispatchWindow(buildingFar, kFarSize, true, pending.farOrigin, { kFarSpanMeters, kFarSpanMeters },
+			pending.settings, pending.states, textures, pending.phase, pending.region, {}, stripIndex * farRows, farRows);
+	}
+	globals::profiler->EndPass();
+	// Any texture loaded by DispatchWindow was also used in this strip.
+	pending.textureRevision = textures.revision;
+	if (++pending.strip < 2u * kGenerationStrips)
+		return false;
+
+	// Publish both windows after their final strip. Shadows, bounds and
+	// reprojection continue reading the prior complete maps during the build.
+	std::swap(nearWindow, buildingNear);
+	std::swap(farWindow, buildingFar);
+	nearOrigin = pending.nearOrigin;
+	farOrigin = pending.farOrigin;
+	generatedPhase = pending.phase;
+	textureRevision = pending.textureRevision;
+	weatherKey = std::move(pending.key);
+	UpdateLayoutFlags(pending.states, textures);
+	PublishWindows();
+	generation.reset();
+	return true;
+}
+
+bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager& textures, double phase, float2 airPositionMeters,
+	const RegionalWeatherSettings& regionSettings, float2 layerWindDelta)
+{
+	if (!settings.enabled || !nearShader || !farShader || !parameters || !wrapSampler || !clampSampler) {
+		valid = false;
+		generation.reset();
+		return false;
+	}
+
+	auto states = ExtractWeightedStates<MidCloudLayout>(settings.weather.states, textures,
+		[](const MidCloudLayout& s) -> const std::string& { return s.paintedMap; });
+	if (FiniteClamp(settings.coverage, 0.f, 1.f, 0.58f) == 0.f) {
+		const bool hasPaint = std::ranges::any_of(states, [&](const auto& state) {
+			const auto& layout = state.first;
+			return FiniteClamp(layout.paintedWeight, 0.f, 1.f, 1.f) > 0.f &&
+			       CloudWeatherManager::IsLinearTexture(textures.Query(layout.paintedMap), 4);
+		});
+		// Regional modulation preserves zero coverage. Use the absent middle
+		// layer so neither its generation nor its transport needs to run.
+		if (!hasPaint) {
+			generation.reset();
+			return std::exchange(valid, false);
+		}
+	}
+
+	// Quantize continuous evolution phase gently so clouds breathe smoothly without regenerating every frame.
+	constexpr double kPhaseStep = 0.025;
+	const float quantizedPhase = static_cast<float>(std::floor(phase / kPhaseStep) * kPhaseStep);
+
+	// Snap rolling window origins to exact integer world-grid multiples (zero boiling on camera motion).
+	const float2 nextNearOrigin = {
+		std::round(airPositionMeters.x / kNearSnapMeters) * kNearSnapMeters,
+		std::round(airPositionMeters.y / kNearSnapMeters) * kNearSnapMeters
+	};
+	const float2 nextFarOrigin = {
+		std::round(airPositionMeters.x / kFarSnapMeters) * kFarSnapMeters,
+		std::round(airPositionMeters.y / kFarSnapMeters) * kFarSnapMeters
+	};
+
+	const bool fullyPainted = !states.empty() && std::ranges::all_of(states, [&](const auto& state) {
+		return state.first.paintedWeight >= 1.f && CloudWeatherManager::IsLinearTexture(textures.Query(state.first.paintedMap), 4);
+	});
+	const auto region = fullyPainted ? RegionalWeatherParameters{} : MakeRegionalWeather(regionSettings, layerWindDelta);
+	auto sharedWeatherKey = nlohmann::json{
+		settings.weather,
+		FiniteClamp(settings.coverage, 0.f, 1.f, 0.58f),
+		FiniteClamp(settings.cloudForm, 0.f, 1.f, 0.62f),
+		FiniteClamp(settings.thicknessScale, 0.25f, 2.5f, 1.f),
+		fullyPainted ? 0.f : quantizedPhase, region.strength, region.fronts, region.normal.x, region.normal.y, region.displacement,
+		region.inverseScale, region.windDelta.x, region.windDelta.y, region.seed
+	}
+	                            .dump();
+
+	const bool texChanged = textureRevision != textures.revision;
+	const bool weatherChanged = !valid || texChanged || weatherKey != sharedWeatherKey;
+	if (generation) {
+		if (generation->textureRevision == textures.revision)
+			return AdvanceGeneration(textures);
+		generation.reset();
+	}
+	if (weatherChanged && !fullyPainted && !states.empty() && !generationBuffersUnavailable) {
+		const bool blend = states.size() > 1;
+		try {
+			generationBuffersUnavailable = !EnsureWindow(buildingNear, kNearSize, blend, "NearBuild") ||
+			                               !EnsureWindow(buildingFar, kFarSize, blend, "FarBuild");
+		} catch (const std::exception& e) {
+			generationBuffersUnavailable = true;
+			logger::warn("Physical Sky middle cloud staging allocation failed: {}", e.what());
+		}
+		if (!generationBuffersUnavailable) {
+			generation.emplace(Generation{ settings, std::move(states), std::move(sharedWeatherKey), region,
+				nextNearOrigin, nextFarOrigin, quantizedPhase, textures.revision });
+			return AdvanceGeneration(textures);
+		}
+		buildingNear = {};
+		buildingFar = {};
+	}
+
+	const bool rebuildNear = weatherChanged || nearOrigin != nextNearOrigin;
+	const bool rebuildFar = weatherChanged || farOrigin != nextFarOrigin;
+	if (!rebuildNear && !rebuildFar)
+		return false;
+	auto getShift = [&](float2 previous, float2 next, uint32_t size, float span, uint32_t tile) -> std::array<int32_t, 2> {
+		// A fully painted window is already a cheap texture resample.
+		if (weatherChanged || states.empty() || fullyPainted)
+			return {};
+		const float2 delta = (next - previous) * (static_cast<float>(size) / span);
+		const float limit = static_cast<float>(size);
+		if (!(std::abs(delta.x) < limit && std::abs(delta.y) < limit))
+			return {};
+		const auto dx = static_cast<int32_t>(std::round(delta.x));
+		const auto dy = static_cast<int32_t>(std::round(delta.y));
+		if (std::abs(dx) >= static_cast<int32_t>(size) || std::abs(dy) >= static_cast<int32_t>(size) ||
+			dx % static_cast<int32_t>(tile) != 0 || dy % static_cast<int32_t>(tile) != 0)
+			return {};
+		// Verify the offset in metres, where the snapped origins are exact.
+		const float metres = span / static_cast<float>(size);
+		if (float(dx) * metres != next.x - previous.x || float(dy) * metres != next.y - previous.y)
+			return {};
+		return { dx, dy };
+	};
+	auto nearShift = getShift(nearOrigin, nextNearOrigin, kNearSize, kNearSpanMeters, 8u);
+	auto farShift = getShift(farOrigin, nextFarOrigin, kFarSize, kFarSpanMeters, 4u);
+	const std::array<int32_t, 2> noShift{};
+	const bool scroll = nearShift != noShift || farShift != noShift;
+	const bool blendStates = states.size() > 1;
+	if (scroll && !blendStates && !scrollBuffersUnavailable) {
+		try {
+			scrollBuffersUnavailable = !EnsureTextures(true);
+		} catch (const std::exception& e) {
+			scrollBuffersUnavailable = true;
+			logger::warn("Physical Sky rolling middle cloud map allocation failed: {}", e.what());
+		}
+	}
+	if (scrollBuffersUnavailable && !blendStates) {
+		nearShift = {};
+		farShift = {};
+	}
+	if (!EnsureTextures(blendStates)) {
 		valid = false;
 		return false;
 	}
-	std::vector<std::pair<MidCloudWeatherState, float>> states;
-	for (const auto& endpoint : settings.weather.states) {
-		try {
-			const float weight = endpoint.at("weight").get<float>();
-			if (!std::isfinite(weight) || weight <= 0.f)
-				continue;
-			auto state = endpoint.at("value").get<MidCloudWeatherState>();
-			textures.EnsureLoaded(state.localMap);
-			states.emplace_back(std::move(state), weight);
-		} catch (const nlohmann::json::exception&) {}
+
+	globals::profiler->BeginPass("PhysicalSky::MidCloudWeather");
+	if (rebuildNear) {
+		DispatchWindow(nearWindow, kNearSize, false, nextNearOrigin, { kNearSpanMeters, kNearSpanMeters },
+			settings, states, textures, quantizedPhase, region, nearShift);
+		nearOrigin = nextNearOrigin;
+		nearSpan = { kNearSpanMeters, kNearSpanMeters };
 	}
-	const auto nextKey = nlohmann::json{ settings.weather, settings.heightPower, settings.bands.displacement }.dump();
-	if (valid && key == nextKey && textureRevision == textures.revision && noiseRevision == weatherMap.GetWeatherNoiseRevision())
-		return false;
-	auto* context = globals::d3d::context;
-	winrt::com_ptr<ID3D11SamplerState> previousSampler;
-	context->CSGetSamplers(0, 1, previousSampler.put());
-	auto* cb = parameters->CB();
-	auto* sampling = sampler.get();
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &sampling);
-	context->CSSetShader(shader.get(), nullptr, 0);
-	ID3D11ShaderResourceView* previous = nullptr;
-	ID3D11ShaderResourceView* nullSources[6] = {};
-	uint32_t target = 0;
-	for (const auto& [state, weight] : states) {
-		auto* local = textures.Query(state.localMap);
-		if (!CloudWeatherManager::IsLinearTexture(local, 3))
-			local = nullptr;
-		Parameters data{
-			.weather = { state.layers[0], state.layers[1], state.secondaryCoverage, state.coverageGain, state.thicknessVariation },
-			.localWeight = local ? FiniteClamp(state.localWeight, 0.f, 1.f, 0.f) : 0.f,
-			.localBlendMode = std::min(state.localBlendMode, 1u),
-			.weight = std::clamp(weight, 0.f, 1.f),
-			.hasPrevious = previous ? 1u : 0u,
-			.shape = { FiniteClamp(settings.heightPower, 0.25f, 4.f, 1.f), FiniteClamp(settings.bands.displacement, 0.f, .5f, 0.f), 0.f, 0.f }
-		};
-		for (auto& layer : data.weather) {
-			layer.noise = std::min(layer.noise, 4u);
-			layer.frequency = FiniteClamp(layer.frequency, 0.f, 64.f, 1.f);
-			layer.offset.x = FiniteClamp(layer.offset.x, -10000.f, 10000.f, 0.f);
-			layer.offset.y = FiniteClamp(layer.offset.y, -10000.f, 10000.f, 0.f);
-			SanitizeRange(layer.range, false);
-		}
-		parameters->Update(data);
-		std::array<ID3D11ShaderResourceView*, 6> sources{};
-		std::copy(weatherMap.GetNoiseInputs().begin(), weatherMap.GetNoiseInputs().end(), sources.begin());
-		sources[4] = local;
-		sources[5] = previous;
-		auto* uav = maps[target]->uav.get();
-		context->CSSetShaderResources(0, 6, sources.data());
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->Dispatch(64, 64, 1);
-		uav = nullptr;
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->CSSetShaderResources(0, 6, nullSources);
-		previous = maps[target]->srv.get();
-		target ^= 1u;
+	if (rebuildFar) {
+		DispatchWindow(farWindow, kFarSize, true, nextFarOrigin, { kFarSpanMeters, kFarSpanMeters },
+			settings, states, textures, quantizedPhase, region, farShift);
+		farOrigin = nextFarOrigin;
+		farSpan = { kFarSpanMeters, kFarSpanMeters };
 	}
-	if (!previous) {
-		const float empty[4] = {};
-		context->ClearUnorderedAccessViewFloat(maps[0]->uav.get(), empty);
-		previous = maps[0]->srv.get();
-	}
-	cb = nullptr;
-	sampling = previousSampler.get();
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &sampling);
-	context->CSSetShader(nullptr, nullptr, 0);
-	output.copy_from(previous);
-	key = nextKey;
+	globals::profiler->EndPass();
+
+	generatedPhase = quantizedPhase;
 	textureRevision = textures.revision;
-	noiseRevision = weatherMap.GetWeatherNoiseRevision();
-	valid = true;
+	weatherKey = std::move(sharedWeatherKey);
+	UpdateLayoutFlags(states, textures);
+	PublishWindows();
 	return true;
+}
+
+bool MidCloudMapManager::SaveSnapshot(const std::array<double, 2>& windOffsetMeters, float baseAltitudeMeters) const
+{
+	if (!valid || !outputs)
+		return false;
+
+	auto captureTexture = [](ID3D11ShaderResourceView* srv, DirectX::ScratchImage& out) {
+		winrt::com_ptr<ID3D11Resource> resource;
+		srv->GetResource(resource.put());
+		return SUCCEEDED(DirectX::CaptureTexture(globals::d3d::device, globals::d3d::context, resource.get(), out));
+	};
+
+	DirectX::ScratchImage geoImg, matImg, virgaImg;
+	if (!captureTexture(outputs.nearGeo, geoImg) || !captureTexture(outputs.nearMat, matImg) || !captureTexture(outputs.nearVirga, virgaImg))
+		return false;
+
+	const auto path = std::filesystem::path(kWeatherMapDirectory) /
+	                  std::format("MidSnapshot {}", std::chrono::system_clock::now().time_since_epoch().count());
+	std::error_code ec;
+	if (!std::filesystem::create_directories(path, ec))
+		return false;
+
+	const auto geoFile = path / "MidWeather.dds";
+	const auto matFile = path / "MidWeatherMaterial.dds";
+	const auto virgaFile = path / "MidWeatherVirga.dds";
+	const auto regFile = path / "MidWeather.json";
+	const json metadata = {
+		{ "encoding", "mid-column-v2" },
+		{ "spanMeters", { nearSpan.x, nearSpan.y } },
+		{ "originMeters", { nearOrigin.x, nearOrigin.y } },
+		{ "address", "finite" },
+		{ "baseAltitudeMeters", baseAltitudeMeters },
+		{ "windOffsetMeters", windOffsetMeters },
+		{ "generatorPhase", generatedPhase },
+		{ "materialMap", "MidWeatherMaterial.dds" },
+		{ "virgaDepthMap", "MidWeatherVirga.dds" }
+	};
+	std::ofstream output(regFile);
+	output << metadata.dump(2);
+	output.close();
+
+	const bool okGeo = SUCCEEDED(DirectX::SaveToDDSFile(*geoImg.GetImage(0, 0, 0), DirectX::DDS_FLAGS_FORCE_DX10_EXT, geoFile.c_str()));
+	const bool okMat = SUCCEEDED(DirectX::SaveToDDSFile(*matImg.GetImage(0, 0, 0), DirectX::DDS_FLAGS_FORCE_DX10_EXT, matFile.c_str()));
+	const bool okVirga = SUCCEEDED(DirectX::SaveToDDSFile(*virgaImg.GetImage(0, 0, 0), DirectX::DDS_FLAGS_FORCE_DX10_EXT, virgaFile.c_str()));
+	if (output && okGeo && okMat && okVirga)
+		return true;
+
+	std::filesystem::remove(geoFile, ec);
+	std::filesystem::remove(matFile, ec);
+	std::filesystem::remove(virgaFile, ec);
+	std::filesystem::remove(regFile, ec);
+	std::filesystem::remove(path, ec);
+	return false;
 }
 
 void CirrusMapManager::SetupResources()
@@ -659,17 +1758,7 @@ void CirrusMapManager::SetupResources()
 	generationCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GenerationParameters>());
 	for (auto& texture : texWeather)
 		texture = CreateWeatherTexture(kDimension, DXGI_FORMAT_R16G16_FLOAT, "PhysicalSky::CirrusWeather", true);
-	D3D11_SAMPLER_DESC desc{
-		.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-		.AddressU = D3D11_TEXTURE_ADDRESS_WRAP,
-		.AddressV = D3D11_TEXTURE_ADDRESS_WRAP,
-		.AddressW = D3D11_TEXTURE_ADDRESS_WRAP,
-		.ComparisonFunc = D3D11_COMPARISON_NEVER,
-		.MinLOD = 0.f,
-		.MaxLOD = D3D11_FLOAT32_MAX
-	};
-	sampler = nullptr;
-	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
+	sampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_WRAP, "PhysicalSky::CirrusWeatherSampler");
 }
 
 void CirrusMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
@@ -678,12 +1767,14 @@ void CirrusMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 	outputs = {};
 	for (auto& resource : outputResources)
 		resource = nullptr;
+	patternSource = nullptr;
+	a_shaders.Add(patternProgram, L"Data\\Shaders\\PhysicalSky\\CirrusGenerate.cs.hlsl", {}, "generatePatternMoments");
 	a_shaders.Add(weatherProgram, L"Data\\Shaders\\PhysicalSky\\CirrusGenerate.cs.hlsl", {}, "generateWeather");
 }
 
 bool CirrusMapManager::ShadersReady(const CirrusSettings&) const
 {
-	return weatherProgram && generationCb && sampler && texWeather[0] && texWeather[1];
+	return weatherProgram && patternProgram && generationCb && sampler && texWeather[0] && texWeather[1];
 }
 
 CirrusTextureSet CirrusMapManager::GetTextures() const
@@ -697,20 +1788,8 @@ bool CirrusMapManager::Update(const CirrusSettings& settings, TextureManager& te
 		return false;
 	const std::string patternPath = "Data/Textures/PhysicalSky/cirrus.dds";
 	textures.EnsureLoaded(patternPath);
-	std::vector<CirrusWeatherState> states;
-	std::vector<float> weights;
-	for (const auto& endpoint : settings.weather.states) {
-		try {
-			const float weight = endpoint.at("weight").get<float>();
-			if (!std::isfinite(weight) || weight <= 0.f)
-				continue;
-			auto state = endpoint.at("value").get<CirrusWeatherState>();
-			textures.EnsureLoaded(state.localMap);
-			states.push_back(std::move(state));
-			weights.push_back(weight);
-		} catch (const nlohmann::json::exception&) {
-		}
-	}
+	const auto states = ExtractWeightedStates<CirrusWeatherState>(settings.weather.states, textures,
+		[](const CirrusWeatherState& s) -> const std::string& { return s.localMap; });
 	const float uvSize = settings.GetUvSize();
 	const auto key = nlohmann::json{ { "weather", settings.weather.states }, { "uvSize", uvSize } }.dump();
 	if (generatedValid && generatedKey == key && generatedRevision == textures.revision && noiseRevision == weatherMap.GetWeatherNoiseRevision())
@@ -729,64 +1808,69 @@ bool CirrusMapManager::Update(const CirrusSettings& settings, TextureManager& te
 		return hadOutputs;
 	}
 	auto* context = globals::d3d::context;
-	auto* cb = generationCb->CB();
-	auto* samp = sampler.get();
-	winrt::com_ptr<ID3D11SamplerState> previousSampler;
-	context->CSGetSamplers(0, 1, previousSampler.put());
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &samp);
-	context->CSSetShader(weatherProgram.get(), nullptr, 0);
+	if (patternSource.get() != patterns) {
+		const auto [width, height] = GetSrvDimensions2D(patterns);
+		patternMoments = CreateWeatherTexture(width, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CirrusPatternMoments", true, height);
+		auto* target = patternMoments->uav.get();
+		context->CSSetShaderResources(4, 1, &patterns);
+		context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
+		context->CSSetShader(patternProgram.get(), nullptr, 0);
+		context->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
+		ID3D11ShaderResourceView* noSource = nullptr;
+		target = nullptr;
+		context->CSSetShaderResources(4, 1, &noSource);
+		context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
+		context->GenerateMips(patternMoments->srv.get());
+		patternSource.copy_from(patterns);
+	}
 	ID3D11ShaderResourceView* previous = nullptr;
-	ID3D11ShaderResourceView* nullSrvs[6] = {};
-	uint32_t target = 0;
-	for (size_t i = 0; i < states.size(); ++i) {
-		const auto& state = states[i];
-		auto* local = textures.Query(state.localMap);
-		if (!CloudWeatherManager::IsLinearTexture(local, 3))
-			local = nullptr;
-		GenerationParameters data{
-			.weather = state.layers,
-			.windOffset = {},
-			.localWeight = local ? FiniteClamp(state.localWeight, 0.f, 1.f, 0.f) : 0.f,
-			.localWindScale = FiniteClamp(state.localWindScale, 0.f, 16.f, 1.f),
-			.localBlendMode = std::min(state.localBlendMode, 1u),
-			.weight = weights[i],
-			.hasPrevious = previous ? 1u : 0u
-		};
-		for (auto& layer : data.weather) {
-			layer.noise = std::min(layer.noise, 4u);
-			layer.frequency = FiniteClamp(layer.frequency, 0.f, 64.f, 1.f);
-			layer.offset.x = FiniteClamp(layer.offset.x, -10000.f, 10000.f, 0.f);
-			layer.offset.y = FiniteClamp(layer.offset.y, -10000.f, 10000.f, 0.f);
-			SanitizeRange(layer.range);
+	{
+		ScopedCSSampler0 scopedSampler(context, sampler.get());
+		auto* cb = generationCb->CB();
+		context->CSSetConstantBuffers(1, 1, &cb);
+		context->CSSetShader(weatherProgram.get(), nullptr, 0);
+		ID3D11ShaderResourceView* nullSrvs[6] = {};
+		uint32_t target = 0;
+		for (const auto& [state, weight] : states) {
+			auto* local = textures.Query(state.localMap);
+			if (!CloudWeatherManager::IsLinearTexture(local, 3))
+				local = nullptr;
+			GenerationParameters data{
+				.weather = state.layers,
+				.windOffset = {},
+				.localWeight = local ? FiniteClamp(state.localWeight, 0.f, 1.f, 0.f) : 0.f,
+				.localWindScale = FiniteClamp(state.localWindScale, 0.f, 16.f, 1.f),
+				.localBlendMode = std::min(state.localBlendMode, 1u),
+				.weight = weight,
+				.hasPrevious = previous ? 1u : 0u
+			};
+			SanitizeCirrusNoiseLayers(data.weather, true);
+			generationCb->Update(data);
+			std::array<ID3D11ShaderResourceView*, 6> sources = {};
+			std::copy(weatherMap.GetNoiseInputs().begin(), weatherMap.GetNoiseInputs().end(), sources.begin());
+			sources[4] = local;
+			sources[5] = previous;
+			context->CSSetShaderResources(0, 6, sources.data());
+			auto* uav = texWeather[target]->uav.get();
+			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			context->Dispatch((kDimension + 7u) >> 3, (kDimension + 7u) >> 3, 1);
+			uav = nullptr;
+			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			context->CSSetShaderResources(0, 6, nullSrvs);
+			previous = texWeather[target]->srv.get();
+			target ^= 1u;
 		}
-		generationCb->Update(data);
-		std::array<ID3D11ShaderResourceView*, 6> sources = {};
-		std::copy(weatherMap.GetNoiseInputs().begin(), weatherMap.GetNoiseInputs().end(), sources.begin());
-		sources[4] = local;
-		sources[5] = previous;
-		context->CSSetShaderResources(0, 6, sources.data());
-		auto* uav = texWeather[target]->uav.get();
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->Dispatch((kDimension + 7u) >> 3, (kDimension + 7u) >> 3, 1);
-		uav = nullptr;
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->CSSetShaderResources(0, 6, nullSrvs);
-		previous = texWeather[target]->srv.get();
-		target ^= 1u;
+		if (!previous) {
+			const float empty[4] = {};
+			context->ClearUnorderedAccessViewFloat(texWeather[0]->uav.get(), empty);
+			previous = texWeather[0]->srv.get();
+		}
+		context->GenerateMips(previous);
+		cb = nullptr;
+		context->CSSetConstantBuffers(1, 1, &cb);
+		context->CSSetShader(nullptr, nullptr, 0);
 	}
-	if (!previous) {
-		const float empty[4] = {};
-		context->ClearUnorderedAccessViewFloat(texWeather[0]->uav.get(), empty);
-		previous = texWeather[0]->srv.get();
-	}
-	context->GenerateMips(previous);
-	cb = nullptr;
-	samp = previousSampler.get();
-	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetSamplers(0, 1, &samp);
-	context->CSSetShader(nullptr, nullptr, 0);
-	outputs = { previous, patterns };
+	outputs = { previous, patternMoments->srv.get() };
 	outputResources[0].copy_from(outputs.weather);
 	outputResources[1].copy_from(outputs.patterns);
 	generatedKey = key;
@@ -818,135 +1902,151 @@ static bool DrawWeatherNoise(const char* label, CirrusNoiseLayer& layer, bool no
 }
 
 template <class WeatherState, class DrawState>
-static void DrawSceneWeatherState(SceneBlend& weather, const SceneSettingsManager::SettingIdentity& identity, const char* overrideLabel, DrawState draw)
+static void DrawSceneWeatherState(const char* sectionLabel, SceneBlend& weather, DrawState draw)
 {
-	const auto* armed = SceneWidgetInterceptor::GetArmedContext();
-	const bool scene = armed && !armed->baseline;
-	auto* manager = SceneSettingsManager::GetSingleton();
-	std::optional<size_t> entryIndex;
-	nlohmann::json value = weather;
-	bool editable = true;
-	if (scene) {
-		entryIndex = manager->FindContextUserEntry(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-		const auto entries = manager->GetContextEntries(armed->contextId);
-		const bool active = entryIndex && *entryIndex < entries.size() && !entries[*entryIndex].deleted;
-		if (active) {
-			value = entries[*entryIndex].value;
-			editable = !entries[*entryIndex].paused;
-		} else {
-			if (Util::Button(overrideLabel)) {
-				if (entryIndex)
-					manager->ClearContextTombstone(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
-				manager->AddContextSetting(armed->contextId, identity.featureShortName, identity.settingPath, identity.settingKey);
+	SceneWidgetInterceptor::InterceptBlendSection(sectionLabel, weather, [&](SceneBlend& bound) -> bool {
+		WeatherState state;
+		if (bound.states.is_array() && !bound.states.empty()) {
+			const auto endpoint = std::max_element(bound.states.begin(), bound.states.end(), [](const auto& lhs, const auto& rhs) {
+				return lhs["weight"].template get<float>() < rhs["weight"].template get<float>();
+			});
+			try {
+				state = (*endpoint)["value"].template get<WeatherState>();
+			} catch (const nlohmann::json::exception&) {
 			}
-			return;
+			if (bound.states.size() > 1)
+				ImGui::TextWrapped("%s", T(TKEY("cirrus_edit_mixed"), "A transition is active. Editing captures the strongest endpoint as a single weather state."));
 		}
-		if (Util::Button(T(TKEY("local_ndf_scene_inherit"), "Remove override / inherit"))) {
-			manager->RemoveContextSetting(armed->contextId, *entryIndex);
-			return;
-		}
-	}
-	WeatherState state;
-	if (SceneBlend::IsValid(value) && !value["states"].empty()) {
-		const auto endpoint = std::max_element(value["states"].begin(), value["states"].end(), [](const auto& lhs, const auto& rhs) {
-			return lhs["weight"].template get<float>() < rhs["weight"].template get<float>();
-		});
-		try {
-			state = (*endpoint)["value"].template get<WeatherState>();
-		} catch (const nlohmann::json::exception&) {
-		}
-		if (value["states"].size() > 1)
-			ImGui::TextWrapped("%s", T(TKEY("cirrus_edit_mixed"), "A transition is active. Editing captures the strongest endpoint as a single weather state."));
-	}
-	ImGui::BeginDisabled(!editable);
-	const bool changed = draw(state);
-	ImGui::EndDisabled();
-	if (changed && editable) {
+		if (!draw(state))
+			return false;
 		SceneBlend selection;
 		selection.states.push_back({ { "value", state }, { "weight", 1.f } });
-		if (scene && entryIndex) {
-			const SceneSettingsManager::EntryValueUpdate update{ *entryIndex, selection };
-			manager->UpdateContextEntryValues(armed->contextId, { &update, 1 }, true);
-		} else {
-			weather = selection;
-			manager->RecordBaselineEdit(identity, selection);
-		}
-	}
+		bound = std::move(selection);
+		return true;
+	});
 }
 
 void CloudWeatherManager::DrawLayout(CloudWeatherSettings& settings, TextureManager& textures)
 {
-	if (!ImGui::TreeNode(T(TKEY("weather_cloud_layout"), "Cloud distribution")))
-		return;
-	const SceneSettingsManager::SettingIdentity identity{ "PhysicalSky", { "cloudWeather" }, "layout" };
-	DrawSceneWeatherState<CloudWeatherLayout>(settings.layout, identity, T(TKEY("weather_cloud_layout_override"), "Override cloud distribution in this scene"),
+	DrawSceneWeatherState<CloudWeatherLayout>(T(TKEY("weather_cloud_layout"), "Cloud distribution"), settings.layout,
 		[&](CloudWeatherLayout& layout) {
 			bool changed = ImGui::InputScalar(T(TKEY("weather_cloud_base_seed"), "Low cloud pattern seed"), ImGuiDataType_U32, &layout.baseSeed);
-			changed |= ImGui::SliderInt2(T(TKEY("weather_cloud_base_cells"), "Low cloud cells across map (X / Y)"), layout.baseCells.data(), 1, 64);
+			changed |= ImGui::InputFloat2(T(TKEY("weather_cloud_spacing"), "Ordinary cell spacing X / Y (m)"), layout.cellSpacingMeters.data(), "%.0f");
 			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_base_edge"), "Low cloud coverage transition"), &layout.baseEdge, .01f, 1.f);
-			if (ImGui::TreeNode(T(TKEY("weather_cloud_coverage_mix"), "Low cloud noise weights"))) {
-				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_system_weight"), "Weather systems"), &layout.coverageWeights[0], 0.f, 1.f);
-				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_cluster_weight"), "Cloud clusters"), &layout.coverageWeights[1], 0.f, 1.f);
-				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_fragment_weight"), "Small fragments"), &layout.coverageWeights[2], 0.f, 1.f);
-				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_secondary_coverage"), "Secondary cloud patches"), &layout.secondaryCoverage, 0.f, 1.f);
-				Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_coverage_mix_hint"), "Relative weights for procedural noise inputs 0, 1 and 3. Secondary patches can fill gaps in the primary coverage."));
-				ImGui::TreePop();
+			if (layout.mixedColumns) {
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_thermal_supply"), "Thermal moisture supply"), &layout.peakCoverage, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_lifted_layer_depth"), "Depth from widespread ascent (m)"), &layout.liftedLayerDepthMeters, 0.f, 5700.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				Util::AddTooltip(T(TKEY("weather_cloud_lifted_layer_depth_hint"), "Deepens and connects moist regions. Regional instability still controls where towers grow. Zero leaves only the boundary layer and local updrafts."));
+				Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_column_controls"), "Cloud Type Index sets regional instability. Cloud Type Variation sets its spatial contrast. Cell spacing controls the width available to rising thermals."));
+			} else {
+				if (layout.cellSpacingMeters[0] <= 0.f || layout.cellSpacingMeters[1] <= 0.f)
+					changed |= ImGui::SliderInt2(T(TKEY("weather_cloud_base_cells"), "Low cloud cells across map (X / Y)"), layout.baseCells.data(), 1, 64);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_tower_growth"), "Congestus tower development"), &layout.towerGrowth, 0.f, 1.f);
+				if (layout.towerGrowth > 0.f) {
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_crown_diameter"), "Main turret diameter (m)"), &layout.crownDiameter, 500.f, 4000.f, "%.0f");
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_secondary_diameter"), "Secondary turret diameter (m)"), &layout.secondaryDiameter, 200.f, 2000.f, "%.0f");
+				}
+				if (ImGui::TreeNode(T(TKEY("weather_cloud_coverage_mix"), "Low cloud noise weights"))) {
+					changed |= ImGui::InputFloat3(T(TKEY("weather_cloud_wavelengths"), "System / cluster / fragment wavelength (m)"), layout.noiseWavelengthMeters.data(), "%.0f");
+					const char* roles[] = { T(TKEY("weather_cloud_system_weight"), "Weather systems"), T(TKEY("weather_cloud_cluster_weight"), "Cloud clusters"), T(TKEY("weather_cloud_fragment_weight"), "Small fragments"), T(TKEY("weather_cloud_storm_noise"), "Storm organization noise") };
+					const char* algorithms[] = { T(TKEY("weather_cloud_shared_noise"), "Shared noise input"), T(TKEY("ndf_noise_alligator"), "Alligator"), T(TKEY("ndf_noise_perlin_fbm"), "Perlin fBm"), T(TKEY("ndf_noise_perlin_worley"), "Perlin-Worley") };
+					changed |= ImGui::InputFloat(T(TKEY("weather_cloud_storm_wavelength"), "Storm noise wavelength (m)"), &layout.stormNoiseWavelengthMeters, 0.f, 0.f, "%.0f");
+					for (int i = 0; i < IM_ARRAYSIZE(roles); ++i) {
+						auto& noiseType = i == 3 ? layout.stormNoiseType : layout.noiseTypes[i];
+						int algorithm = std::clamp(noiseType, -1, 2) + 1;
+						ImGui::PushID(i);
+						if (ImGui::Combo(roles[i], &algorithm, algorithms, IM_ARRAYSIZE(algorithms))) {
+							noiseType = algorithm - 1;
+							changed = true;
+						}
+						ImGui::PopID();
+					}
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_system_weight"), "Weather systems"), &layout.coverageWeights[0], 0.f, 1.f);
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_cluster_weight"), "Cloud clusters"), &layout.coverageWeights[1], 0.f, 1.f);
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_fragment_weight"), "Small fragments"), &layout.coverageWeights[2], 0.f, 1.f);
+					changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_secondary_coverage"), "Secondary cloud patches"), &layout.secondaryCoverage, 0.f, 1.f);
+					Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_coverage_mix_hint"), "Relative weights for procedural noise inputs 0, 1 and 3. Secondary patches can fill gaps in the primary coverage."));
+					ImGui::TreePop();
+				}
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_peak_coverage"), "Peak generated coverage (R)"), &layout.peakCoverage, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_fragment_shear"), "Wind-shaped fragments"), &layout.fragmentShear, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_regional_coverage"), "Regional coverage contrast"), &layout.regionalCoverageStrength, 0.f, 1.f);
+				if (auto tooltip = Util::HoverTooltipWrapper())
+					ImGui::TextUnformatted(T(TKEY("weather_cloud_regional_coverage_desc"), "Multiplies the generated low cloud coverage by a broad field. Clear regions lose cover and cloudy regions gain cover."));
+				changed |= ImGui::SliderInt(T(TKEY("weather_cloud_regional_cells"), "Cloud regions across map"), &layout.regionalCells, 2, 8);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_updraft"), "Concentrate growth in updrafts"), &layout.updraftOrganization, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_cellular"), "Stratocumulus organization"), &layout.cellular, 0.f, 1.f);
+				if (layout.cellular > 0.f) {
+					const char* patterns[]{ T(TKEY("weather_cloud_closed_cells"), "Closed cells"),
+						T(TKEY("weather_cloud_open_cells"), "Open cells"), T(TKEY("weather_cloud_rolls"), "Wave rolls") };
+					int pattern = static_cast<int>(std::min(layout.stratocumulusPattern, 2u));
+					if (ImGui::Combo(T(TKEY("weather_cloud_stratocumulus_pattern"), "Stratocumulus pattern"), &pattern, patterns, IM_ARRAYSIZE(patterns))) {
+						layout.stratocumulusPattern = static_cast<uint32_t>(pattern);
+						changed = true;
+					}
+				}
 			}
-			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_regional_coverage"), "Regional coverage contrast"), &layout.regionalCoverageStrength, 0.f, 1.f);
-			if (auto tooltip = Util::HoverTooltipWrapper())
-				ImGui::TextUnformatted(T(TKEY("weather_cloud_regional_coverage_desc"), "Multiplies the generated low cloud coverage by a broad field. Clear regions lose cover and cloudy regions gain cover."));
-			changed |= ImGui::SliderInt(T(TKEY("weather_cloud_regional_cells"), "Cloud regions across map"), &layout.regionalCells, 2, 8);
-			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_updraft"), "Concentrate growth in updrafts"), &layout.updraftOrganization, 0.f, 1.f);
-			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_cellular"), "Stratocumulus organization"), &layout.cellular, 0.f, 1.f);
 			changed |= ImGui::InputScalar(T(TKEY("weather_cloud_storm_seed"), "Cumulonimbus pattern seed"), ImGuiDataType_U32, &layout.stormSeed);
 			changed |= ImGui::SliderInt2(T(TKEY("weather_cloud_storm_cells"), "Cumulonimbus cells across map (X / Y)"), layout.stormCells.data(), 1, 64);
 			if (auto tooltip = Util::HoverTooltipWrapper())
 				ImGui::TextUnformatted(T(TKEY("weather_cloud_storm_cells_desc"), "1 × 1 generates one main cell and lower clouds around it. Larger grids distribute storm candidates within the same finite weather region."));
 			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_storm_edge"), "Cumulonimbus coverage transition"), &layout.stormEdge, .01f, 1.f);
+			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_storm_width"), "Parent storm diameter (m)"), &layout.stormWidthMeters, 1000.f, 30000.f, "%.0f");
+			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_anvil_length"), "Downwind anvil length (m)"), &layout.anvilLengthMeters, 1000.f, 60000.f, "%.0f");
 			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_core_fraction"), "Cumulonimbus core width"), &layout.coreFraction, 0.f, 1.f);
 			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_storm_outflow"), "Anvil outflow reach"), &layout.stormOutflow, 0.f, 1.f);
 			if (auto tooltip = Util::HoverTooltipWrapper())
 				ImGui::TextUnformatted(T(TKEY("weather_cloud_storm_outflow_desc"), "Spreads the anvil along the upper wind relative to the low wind. Equal winds produce an outflow around the core."));
-			changed |= ImGui::InputText(T(TKEY("weather_cloud_painted_map"), "Painted weather map (DDS)"), &layout.paintedMap);
+			const auto selected = std::filesystem::u8path(layout.paintedMap);
+			const auto selectedKey = TextureManager::Key(selected);
+			const auto* none = T(TKEY("ndf_none"), "None");
+			const auto label = TextureManager::Key(selected.parent_path().parent_path()) == TextureManager::Key(kWeatherMapDirectory) ?
+			                       Util::PathHelpers::ToUtf8(selected.parent_path().filename()) :
+			                       layout.paintedMap;
+			if (ImGui::BeginCombo(T(TKEY("weather_cloud_painted_map"), "Painted weather map"), label.empty() ? none : label.c_str())) {
+				static std::vector<std::filesystem::path> assets;
+				if (ImGui::IsWindowAppearing())
+					assets = ScanPaintedWeather();
+				if (ImGui::Selectable(none, selected.empty()) && !selected.empty()) {
+					layout.paintedMap.clear();
+					changed = true;
+				}
+				for (const auto& file : assets) {
+					const auto name = Util::PathHelpers::ToUtf8(file.parent_path().filename());
+					const auto key = TextureManager::Key(file);
+					ImGui::PushID(key.c_str());
+					if (ImGui::Selectable(name.c_str(), selectedKey == key)) {
+						layout.paintedMap = Util::PathHelpers::ToUtf8(file);
+						textures.LoadTexture(file);
+						if (layout.paintedWeight <= 0.f)
+							layout.paintedWeight = 1.f;
+						changed = true;
+					}
+					ImGui::PopID();
+				}
+				ImGui::EndCombo();
+			}
 			changed |= ImGui::SliderFloat(T(TKEY("weather_cloud_painted_weight"), "Painted map influence"), &layout.paintedWeight, 0.f, 1.f);
-			Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_painted_map_hint"), "Linear RGBA DDS. Red and green are low cloud coverage and type. Use a floating-point DDS to paint negative green values for nimbostratus. Blue and alpha are cumulonimbus coverage and type. At full influence, the texture defines the entire map."));
+			Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_painted_map_hint"), "Install a linear Weather.dds in Data/Textures/PhysicalSky/WeatherMaps/<name>/. Legacy maps use R/G for low cloud coverage/type and B/A for cumulonimbus. Column maps use a Weather.json sidecar to select their encoding."));
 			textures.EnsureLoaded(layout.paintedMap);
 			if (!layout.paintedMap.empty() && !IsLinearTexture(textures.Query(layout.paintedMap), 4))
 				Util::Text::WrappedWarning("%s", T(TKEY("weather_cloud_painted_map_missing"), "Missing or incompatible RGBA DDS. Using procedural coverage and cloud types."));
 			return changed;
 		});
-	ImGui::TreePop();
 }
 
-template <bool middle>
-static void DrawLayerWeatherState(SceneBlend& weather, TextureManager& textures)
+static void DrawCirrusWeatherState(SceneBlend& weather, TextureManager& textures)
 {
-	using WeatherState = std::conditional_t<middle, MidCloudWeatherState, CirrusWeatherState>;
-	if (!ImGui::TreeNode(middle ? T(TKEY("middle_weather"), "Middle cloud weather") : T(TKEY("cirrus_weather_settings"), "Cirrus weather")))
-		return;
-	if constexpr (middle)
-		globals::features::physicalSky.DrawCloudWeatherPreview(true);
-	if constexpr (!middle) {
-		ImGui::TextWrapped("%s", T(TKEY("cirrus_scene_hint"), "Each scene stores coverage, type and an optional local map. Weather and time transitions blend the generated maps, including changes of noise input or local texture."));
-		ImGui::TextWrapped("%s", T(TKEY("cirrus_shared_noise"), "Uses the four inputs under Shared Noise & Textures > Weather Noise."));
-	}
-	const SceneSettingsManager::SettingIdentity identity{ "PhysicalSky", { "cloudLayer", middle ? "middle" : "cirrus" }, "weather" };
-	DrawSceneWeatherState<WeatherState>(weather, identity,
-		middle ? T(TKEY("middle_scene_override"), "Override middle cloud weather in this scene") : T(TKEY("cirrus_scene_override"), "Override cirrus weather in this scene"),
-		[&](WeatherState& state) {
-			bool changed = DrawWeatherNoise(middle ? T(TKEY("ndf_primary_coverage"), "Primary coverage") : T(TKEY("cirrus_coverage"), "Cirrus Coverage"), state.layers[0], !middle);
-			if constexpr (middle) {
-				changed |= DrawWeatherNoise(T(TKEY("ndf_secondary_coverage"), "Secondary coverage"), state.secondaryCoverage, false);
-				changed |= DrawWeatherNoise(T(TKEY("ndf_coverage_gain"), "Coverage gain"), state.coverageGain, false);
-				changed |= DrawWeatherNoise(T(TKEY("middle_thickness_variation"), "Thickness variation (fraction of layer height)"), state.thicknessVariation, false);
-			}
-			changed |= DrawWeatherNoise(middle ? T(TKEY("middle_type"), "Cloud Type (As to Ac)") : T(TKEY("cirrus_type"), "Cirrus Type"), state.layers[1]);
+	DrawSceneWeatherState<CirrusWeatherState>(T(TKEY("cirrus_weather_settings"), "Cirrus weather"), weather,
+		[&](CirrusWeatherState& state) {
+			ImGui::TextWrapped("%s", T(TKEY("cirrus_scene_hint"), "Each scene stores coverage, type and an optional local map. Weather and time transitions blend the generated maps, including changes of noise input or local texture."));
+			ImGui::TextWrapped("%s", T(TKEY("cirrus_shared_noise"), "Uses the four inputs under Shared Noise & Textures > Weather Noise."));
+			bool changed = DrawWeatherNoise(T(TKEY("cirrus_coverage"), "Cirrus Coverage"), state.layers[0], true);
+			changed |= DrawWeatherNoise(T(TKEY("cirrus_type"), "Cirrus Type"), state.layers[1]);
 			changed |= ImGui::InputText(T(TKEY("cirrus_local_map"), "Local coverage / type / mask RGB"), &state.localMap);
-			if constexpr (!middle)
-				ImGui::TextWrapped("%s", T(TKEY("cirrus_local_hint"), "Optional linear RGB DDS: R coverage, G type, B blend mask. Repeats every 16384 m multiplied by Cirrus UV Size. Leave the path empty to use no local map."));
+			ImGui::TextWrapped("%s", T(TKEY("cirrus_local_hint"), "Optional linear RGB DDS: R coverage, G type, B blend mask. Repeats every 16384 m multiplied by Cirrus UV Size. Leave the path empty to use no local map."));
 			changed |= ImGui::SliderFloat(T(TKEY("cirrus_local_weight"), "Local map influence"), &state.localWeight, 0.f, 1.f);
-			if (!middle)
-				changed |= ImGui::SliderFloat(T(TKEY("cirrus_local_wind"), "Local map wind scale"), &state.localWindScale, 0.f, 16.f);
+			changed |= ImGui::SliderFloat(T(TKEY("cirrus_local_wind"), "Local map wind scale"), &state.localWindScale, 0.f, 16.f);
 			const char* modes[] = { T(TKEY("local_ndf_interpolate"), "Interpolate"), T(TKEY("local_ndf_maximum"), "Maximum") };
 			int mode = static_cast<int>(std::min(state.localBlendMode, 1u));
 			if (ImGui::Combo(T(TKEY("cirrus_local_blend"), "Local map blend"), &mode, modes, 2)) {
@@ -958,7 +2058,104 @@ static void DrawLayerWeatherState(SceneBlend& weather, TextureManager& textures)
 				Util::Text::WrappedWarning("%s", T(TKEY("cirrus_local_missing"), "Missing or incompatible local map; using the generated coverage and type."));
 			return changed;
 		});
-	ImGui::TreePop();
+}
+
+static void DrawMiddleCloudLayout(SceneBlend& weather, TextureManager& textures)
+{
+	DrawSceneWeatherState<MidCloudLayout>(T(TKEY("middle_cloud_layout"), "Middle cloud distribution"), weather,
+		[&](MidCloudLayout& layout) {
+			bool changed = ImGui::InputScalar(T(TKEY("middle_seed"), "Middle cloud pattern seed"), ImGuiDataType_U32, &layout.seed);
+			if (ImGui::TreeNode(T(TKEY("middle_synoptic_section"), "Synoptic systems & thickness"))) {
+				changed |= ImGui::SliderFloat(T(TKEY("middle_system_wl"), "System wavelength (m)"), &layout.systemWavelengthMeters, 12000.f, 140000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_patch_wl"), "Patch wavelength (m)"), &layout.patchWavelengthMeters, 3000.f, 50000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_regional_contrast"), "Regional coverage contrast"), &layout.regionalContrast, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_edge_softness"), "Coverage transition width"), &layout.edgeSoftness, 0.02f, 0.8f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_base_thickness"), "Generating layer thickness (m)"), &layout.baseThicknessMeters, 100.f, 3500.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_stability_bias"), "Layer stability (unstable to stable)"), &layout.stabilityBias, -1.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_optical_density"), "Optical density factor"), &layout.opticalDensity, 0.05f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				ImGui::TreePop();
+			}
+			if (ImGui::TreeNode(T(TKEY("middle_cells_section"), "Cellular Ac / Lacunosus / Floccus"))) {
+				const char* patterns[] = {
+					T(TKEY("middle_cell_closed"), "Closed cells (Stratiformis / Mackerel)"),
+					T(TKEY("middle_cell_lacunosus"), "Perforated holes (Lacunosus)"),
+					T(TKEY("middle_cell_floccus"), "Isolated tufts (Floccus)")
+				};
+				int pattern = static_cast<int>(std::min(layout.cellPattern, 2u));
+				if (ImGui::Combo(T(TKEY("middle_cell_pattern"), "Cellular pattern"), &pattern, patterns, IM_ARRAYSIZE(patterns))) {
+					layout.cellPattern = static_cast<uint32_t>(pattern);
+					changed = true;
+				}
+				changed |= ImGui::SliderFloat(T(TKEY("middle_cell_strength"), "Cellular organization"), &layout.cellStrength, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_cell_spacing"), "Element spacing (m)"), &layout.cellSpacingMeters, 180.f, 4000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				ImGui::TreePop();
+			}
+			if (ImGui::TreeNode(T(TKEY("middle_waves_section"), "Gravity waves & Lenticularis"))) {
+				changed |= ImGui::SliderFloat(T(TKEY("middle_band_direction"), "Wavefront normal"), &layout.bandDirection, 0.f, 180.f, "%.0f deg");
+				changed |= ImGui::SliderFloat(T(TKEY("middle_band_wavelength"), "Crest-to-crest spacing (m)"), &layout.bandWavelengthMeters, 300.f, 24000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_band_bend"), "Wavefront bend"), &layout.bandBend, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_band_coverage"), "Wave band organization"), &layout.bandStrength, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_band_displacement"), "Vertical wave undulation"), &layout.bandUndulation, 0.f, 0.5f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_cross_wave"), "Cross-wave interference"), &layout.crossWaveStrength, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_lenticular_strength"), "Lenticularis standing wave"), &layout.lenticularStrength, 0.f, 1.f);
+				if (layout.lenticularStrength > 0.f) {
+					changed |= ImGui::SliderFloat(T(TKEY("middle_lenticular_length"), "Lens length (m)"), &layout.lenticularLengthMeters, 1500.f, 16000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+					changed |= ImGui::SliderFloat(T(TKEY("middle_lenticular_aspect"), "Lens elongation ratio"), &layout.lenticularAspect, 1.4f, 6.f, "%.1f");
+					changed |= ImGui::SliderFloat(T(TKEY("middle_laminar_stacking"), "Laminar stacking (duplicatus)"), &layout.laminarStacking, 0.f, 1.f);
+				}
+				ImGui::TreePop();
+			}
+			if (ImGui::TreeNode(T(TKEY("middle_convection_virga_section"), "Turrets, Virga & Mixed-Phase"))) {
+				changed |= ImGui::SliderFloat(T(TKEY("middle_turret_strength"), "Castellanus turret emergence"), &layout.turretStrength, 0.f, 1.f);
+				if (layout.turretStrength > 0.f) {
+					changed |= ImGui::SliderFloat(T(TKEY("middle_turret_spacing"), "Turret spacing (m)"), &layout.turretSpacingMeters, 300.f, 6000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+					changed |= ImGui::SliderFloat(T(TKEY("middle_turret_height"), "Turret height above base (m)"), &layout.turretHeightMeters, 200.f, 2800.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				}
+				changed |= ImGui::SliderFloat(T(TKEY("middle_erosion"), "Turbulence / 3D erosion"), &layout.erosion, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_virga_depth"), "Sub-cloud ice virga depth (m)"), &layout.virgaDepthMeters, 0.f, 2000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_virga_density"), "Ice virga intensity"), &layout.virgaDensity, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_glaciation"), "Main-layer glaciation (liquid to ice)"), &layout.glaciation, 0.f, 1.f);
+				changed |= ImGui::SliderFloat(T(TKEY("middle_wind_advection"), "Wind advection (0 = stationary lee wave)"), &layout.windAdvectionScale, 0.f, 1.f);
+				ImGui::TreePop();
+			}
+
+			// Painted middle weather map selector (mirrors low-cloud WeatherMaps workflow).
+			const auto selected = std::filesystem::u8path(layout.paintedMap);
+			const auto selectedKey = TextureManager::Key(selected);
+			const auto* none = T(TKEY("ndf_none"), "None");
+			const auto label = TextureManager::Key(selected.parent_path().parent_path()) == TextureManager::Key(kWeatherMapDirectory) ?
+			                       Util::PathHelpers::ToUtf8(selected.parent_path().filename()) :
+			                       layout.paintedMap;
+			if (ImGui::BeginCombo(T(TKEY("middle_painted_map"), "Painted middle weather map"), label.empty() ? none : label.c_str())) {
+				static std::vector<std::filesystem::path> assets;
+				if (ImGui::IsWindowAppearing())
+					assets = ScanPaintedMidWeather();
+				if (ImGui::Selectable(none, selected.empty()) && !selected.empty()) {
+					layout.paintedMap.clear();
+					changed = true;
+				}
+				for (const auto& file : assets) {
+					const auto name = Util::PathHelpers::ToUtf8(file.parent_path().filename());
+					const auto key = TextureManager::Key(file);
+					ImGui::PushID(key.c_str());
+					if (ImGui::Selectable(name.c_str(), selectedKey == key)) {
+						layout.paintedMap = Util::PathHelpers::ToUtf8(file);
+						textures.LoadTexture(file);
+						if (layout.paintedWeight <= 0.f)
+							layout.paintedWeight = 1.f;
+						changed = true;
+					}
+					ImGui::PopID();
+				}
+				ImGui::EndCombo();
+			}
+			changed |= ImGui::SliderFloat(T(TKEY("middle_painted_weight"), "Painted map influence"), &layout.paintedWeight, 0.f, 1.f);
+			Util::Text::WrappedSecondary("%s", T(TKEY("middle_painted_map_hint"), "Install a linear MidWeather.dds (and optional MidWeatherMaterial.dds + MidWeather.json) in Data/Textures/PhysicalSky/WeatherMaps/<name>/."));
+			textures.EnsureLoaded(layout.paintedMap);
+			if (!layout.paintedMap.empty() && !CloudWeatherManager::IsLinearTexture(textures.Query(layout.paintedMap), 4))
+				Util::Text::WrappedWarning("%s", T(TKEY("middle_painted_map_missing"), "Missing or incompatible RGBA DDS. Using procedural middle cloud field."));
+			return changed;
+		});
 }
 
 void CirrusMapManager::DrawSettings(CirrusSettings& cirrus, CloudLightingSettings& lighting, TextureManager& textures)
@@ -975,8 +2172,11 @@ void CirrusMapManager::DrawSettings(CirrusSettings& cirrus, CloudLightingSetting
 		if (!CloudWeatherManager::IsLinearTexture(textures.Query("Data/Textures/PhysicalSky/cirrus.dds"), 3))
 			Util::Text::WrappedWarning("%s", T(TKEY("cirrus_patterns_missing"), "Cirrus requires a linear RGB cirrus.dds. If it is missing or incompatible, only cirrus is disabled."));
 	}
-	DrawLayerWeatherState<false>(cirrus.weather, textures);
+	DrawCirrusWeatherState(cirrus.weather, textures);
 	if (ImGui::TreeNode(T(TKEY("cloud_cirrus_phase"), "Cirrus Phase and Scattering"))) {
+		ImGui::SliderFloat(T(TKEY("cloud_corona_diameter"), "Corona particle diameter (µm)"), &cirrus.coronaDiameter, 0.f, 60.f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextWrapped("%s", T(TKEY("cloud_corona_diameter_hint"), "Effective particle diameter for diffraction around the sun and moons. Smaller particles produce wider rings. Set to zero to disable the corona for this layer."));
 		ImGui::TextWrapped("%s", T(TKEY("cloud_cirrus_phase_desc"), "Cirrus uses an equally weighted, normalized dual-HG phase approximation. Positive G favors forward scattering; negative G favors backward scattering. These parameters affect only cirrus."));
 		ImGui::SliderFloat(T(TKEY("cloud_phase_forward"), "Cirrus Forward Phase G"), &lighting.phaseForwardG, 0.f, 0.95f, "%.3f");
 		ImGui::SliderFloat(T(TKEY("cloud_phase_backward"), "Cirrus Backward Phase G"), &lighting.phaseBackwardG, -0.95f, 0.f, "%.3f");
@@ -996,38 +2196,20 @@ void CirrusMapManager::DrawSettings(CirrusSettings& cirrus, CloudLightingSetting
 void MidCloudMapManager::DrawSettings(MidCloudSettings& settings, TextureManager& textures)
 {
 	ImGui::Checkbox(T(TKEY("middle_enabled"), "Enable middle clouds"), &settings.enabled);
-	ImGui::SliderFloat(T(TKEY("middle_density"), "Middle cloud density"), &settings.densityScale, 0.f, 0.1f, "%.4f");
+	globals::features::physicalSky.DrawMiddleCloudSpeciesPresets();
+	ImGui::SliderFloat(T(TKEY("middle_coverage"), "Middle cloud coverage"), &settings.coverage, 0.f, 1.f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("middle_cloud_form"), "Cloud form (As to Ac)"), &settings.cloudForm, 0.f, 1.f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("middle_thickness_scale"), "Thickness scale"), &settings.thicknessScale, 0.25f, 2.5f, "%.2f x");
+	ImGui::SliderFloat(T(TKEY("middle_density"), "Middle cloud extinction (1/m)"), &settings.densityScale, 0.f, 0.12f, "%.4f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextWrapped("%s", T(TKEY("cloud_layer_fade_hint"), "Set density to zero to hide this layer in a scene. Density blends smoothly between weathers; keep the layer enabled in the global settings."));
-	ImGui::SliderFloat(T(TKEY("middle_altitude"), "Middle cloud base"), &settings.altitude, 100.f, 16000.f, "%.0f m");
-	ImGui::SliderFloat(T(TKEY("middle_thickness"), "Middle cloud height range"), &settings.thickness, 100.f, 4000.f, "%.0f m");
-	ImGui::SliderFloat(T(TKEY("middle_size"), "Weather Size"), &settings.uvSize, 0.1f, 8.f, "%.2f x");
-	DrawLayerWeatherState<true>(settings.weather, textures);
-	if (ImGui::TreeNode(T(TKEY("middle_shape_detail"), "Shape & Detail"))) {
-		ImGui::SliderFloat(T(TKEY("middle_softness"), "Top and bottom softness"), &settings.edgeSoftness, 0.01f, 0.5f);
-		ImGui::SliderFloat(T(TKEY("middle_cell_frequency"), "Cloud cell frequency"), &settings.cellFrequency, 0.25f, 16.f);
-		ImGui::SliderFloat(T(TKEY("middle_ac_cells"), "Ac cloud cell strength"), &settings.cellStrength, 0.f, 1.f);
-		ImGui::SliderFloat(T(TKEY("middle_as_cells"), "As cloud cell strength"), &settings.stratusCellStrength, 0.f, 1.f);
-		ImGui::SliderFloat(T(TKEY("middle_warp"), "Cloud cell distortion"), &settings.warpStrength, 0.f, 0.5f);
-		const char* detailModes[] = { T(TKEY("middle_detail_2d"), "2D surface"), T(TKEY("middle_detail_3d"), "3D volume") };
-		int detailMode = static_cast<int>(std::min(settings.detailMode, 1u));
-		if (ImGui::Combo(T(TKEY("middle_detail_mode"), "Detail representation"), &detailMode, detailModes, IM_ARRAYSIZE(detailModes)))
-			settings.detailMode = static_cast<uint32_t>(detailMode);
-		ImGui::SliderFloat(T(TKEY("middle_detail_scale"), "Detail texture size"), &settings.detailScale, 200.f, 4000.f, "%.0f m");
-		Util::Text::WrappedSecondary("%s", T(TKEY("middle_detail_hint"), "Final density uses the shared Billow and Wisp noises: As selects Wisp, Ac selects Billow. 3D shapes the volume; 2D uses a horizontal noise slice. Detail size is independent of Weather Size. Both modes follow the upper-cloud wind."));
-		ImGui::SliderFloat(T(TKEY("middle_height_power"), "Coverage to thickness response"), &settings.heightPower, 0.25f, 4.f);
-		ImGui::TreePop();
-	}
-	if (ImGui::TreeNode("Bands", T(TKEY("middle_bands"), "Cloud bands"))) {  // i18n-ignore: ImGui ID
-		ImGui::SliderFloat(T(TKEY("middle_band_direction"), "Band direction"), &settings.bands.direction, 0.f, 180.f, "%.0f deg");
-		ImGui::SliderFloat(T(TKEY("middle_band_wavelength"), "Band spacing"), &settings.bands.wavelength, 500.f, 16000.f, "%.0f m");
-		ImGui::SliderFloat(T(TKEY("middle_band_warp"), "Band bend (wavelengths)"), &settings.bands.warp, 0.f, 1.f);
-		ImGui::SliderFloat(T(TKEY("middle_band_coverage"), "Band organization"), &settings.bands.coverage, 0.f, 1.f);
-		ImGui::SliderFloat(T(TKEY("middle_band_thickness"), "Thickness contrast"), &settings.bands.thickness, 0.f, 1.f);
-		ImGui::SliderFloat(T(TKEY("middle_band_displacement"), "Layer undulation"), &settings.bands.displacement, 0.f, .5f);
-		Util::Text::WrappedSecondary("%s", T(TKEY("middle_band_hint"), "Spacing is the nominal world distance between bands, independent of Weather Size. Local weather and cloud cells vary band width and allow breaks or merged regions. Bend smoothly shifts neighboring wavefronts in world space, measured in wavelengths. Billow and Wisp shape the final volume. Thickness contrast and layer undulation also work without coverage gaps; undulation is a fraction of layer thickness."));
-		ImGui::TreePop();
-	}
+	ImGui::SliderFloat(T(TKEY("middle_altitude"), "Middle cloud base"), &settings.altitude, 1000.f, 12000.f, "%.0f m");
+	ImGui::SliderFloat(T(TKEY("middle_nvdf_detail"), "Surface detail (NVDF)"), &settings.nvdfDetail, 0.f, 1.f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("cloud_corona_diameter"), "Corona particle diameter (µm)"), &settings.coronaDiameter, 0.f, 60.f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("cloud_corona_diameter_hint"), "Effective particle diameter for diffraction around the sun and moons. Smaller particles produce wider rings. Set to zero to disable the corona for this layer."));
+	globals::features::physicalSky.DrawCloudWeatherPreview(true);
+	DrawMiddleCloudLayout(settings.weather, textures);
 }
 
 #undef I18N_KEY_PREFIX

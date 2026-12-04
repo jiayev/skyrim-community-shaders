@@ -6,6 +6,7 @@
 #include "SceneSettingsManager.h"
 
 struct Feature;
+struct SceneBlend;
 
 /// Intercepts ImGui widget calls so a Scene Manager replica of a feature's DrawSettings can bind
 /// each control to a scene entry. Detours are installed once and stay inert until a Scope is alive.
@@ -83,6 +84,14 @@ namespace SceneWidgetInterceptor
 
 	/** @brief Binds a custom colour control as the ColorEdit3 detour does, palette drops included. Draw it inside one group. */
 	bool InterceptColor3(const char* a_label, float* a_value, const std::function<bool(float*)>& a_draw);
+
+	/**
+	 * @brief Binds a SceneBlend compound section (TreeNode or CollapsingHeader) to the standard Scene Manager
+	 *        gutter (override/pause/delete/transition/baseline-jump) without requiring a manual override button.
+	 *        Controls inside remain visible showing inherited values and auto-override on edit.
+	 */
+	bool InterceptBlendSection(const char* a_label, SceneBlend& a_value,
+		const std::function<bool(SceneBlend&)>& a_drawBody, bool a_collapsingHeader = false);
 
 	/// The armed context, or nullptr when unarmed. For SceneWidgetBinding and CustomSceneControls.
 	const Context* GetArmedContext();

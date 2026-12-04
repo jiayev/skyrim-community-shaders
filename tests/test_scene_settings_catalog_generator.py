@@ -131,8 +131,8 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             ("cloudWeather", "cloudType", "weather_cloud_type", -1.0, 1.0),
             ("cloudWeather", "typeVariation", "weather_cloud_type_variation", 0.0, 1.0),
             ("cloudWeather", "convection", "weather_cloud_convection", 0.0, 1.0),
-            ("cloudLayer/low", "baseDepthScale", "weather_cloud_base_depth", 0.15, 1.65),
-            ("cloudLayer/low", "curvatureRadius", "cloud_curvature_radius", 25.0, 10000.0),
+            ("cloudLayer/low", "baseAltitude", "weather_cloud_base_altitude", 0.0, 20000.0),
+            ("cloudLayer/low", "stormBaseAltitude", "weather_cloud_storm_base_altitude", 0.0, 20000.0),
             ("cloudLayer/wind", "disturbance", "cloud_disturbance", 0.0, 1.0),
         ]
         for path, key, label, minimum, maximum in fields:
@@ -146,7 +146,7 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
                 self.assertEqual(entry["serializedComponent"], -1)
                 self.assertEqual(entry["access"], f"settings.{path.replace('/', '.')}.{key}")
                 self.assertTrue(entry["addressable"])
-                self.assertEqual(entry["sourceWidget"], "SliderFloat")
+                self.assertEqual(entry["sourceWidget"], "DragFloat" if path == "cloudLayer/low" else "SliderFloat")
                 self.assertEqual(entry["numericTransform"], "Identity")
                 self.assertEqual(entry["displayNameKey"], f"feature.physical_sky.{label}")
                 self.assertEqual((entry["minimum"], entry["maximum"]), (minimum, maximum))

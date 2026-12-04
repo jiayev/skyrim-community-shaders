@@ -128,11 +128,12 @@ namespace ViewAtmosphere
 		return result;
 	}
 
-	Medium Sample(float2 uv, float distance, SamplerState samp)
+	// Keep the completed cascades when sampling nondecreasing distances on one ray.
+	Medium SampleIncreasing(float2 uv, float distance, SamplerState samp, inout Medium prefix, inout uint nextLevel)
 	{
-		Medium result = Identity();
+		Medium result = prefix;
 		// Not unrolled: callers inline this several times and unrolling triples each copy.
-		[loop] for (uint level = 0; level < 3; ++level)
+		[loop] for (uint level = nextLevel; level < 3; ++level)
 		{
 			const Grid grid = Data[0].grids[level];
 			if (distance <= grid.depth.x)
@@ -141,6 +142,8 @@ namespace ViewAtmosphere
 				const float3 uvw = AtlasUv(grid, uv, grid.size.z);
 				result.luminance += result.transmittance * Luminance.SampleLevel(samp, uvw, 0).rgb;
 				result.transmittance *= Transmittance.SampleLevel(samp, uvw, 0).rgb;
+				nextLevel = level + 1u;
+				prefix = result;
 				continue;
 			}
 			const float end = min(distance, grid.depth.y);
@@ -164,8 +167,16 @@ namespace ViewAtmosphere
 			const float3 tr = nearT * partialT;
 			result.luminance += result.transmittance * light;
 			result.transmittance *= tr;
+			break;
 		}
 		return result;
+	}
+
+	Medium Sample(float2 uv, float distance, SamplerState samp)
+	{
+		Medium prefix = Identity();
+		uint nextLevel = 0u;
+		return SampleIncreasing(uv, distance, samp, prefix, nextLevel);
 	}
 }
 #endif

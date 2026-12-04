@@ -4,6 +4,8 @@
 #include "Utils/SceneBlend.h"
 #include "Utils/Serialize.h"
 
+#include <optional>
+
 namespace Util
 {
 	class AsyncShaderSet;
@@ -13,6 +15,21 @@ struct TextureManager
 {
 	std::string name;
 	uint64_t revision = 0;
+	struct WeatherRegistration
+	{
+		float2 span;
+		bool finiteOrdinary = false;
+		bool columns = false;
+		float2 origin{};
+		bool convectiveDepth = false;
+		uint32_t columnResolution = 512;
+		bool midColumns = false;
+		std::string materialMap;
+		std::string virgaDepthMap;
+		bool worldProfile = false;
+		float viewKm = 0.f;
+	};
+	ankerl::unordered_dense::map<std::string, WeatherRegistration> registrations;
 	ankerl::unordered_dense::map<std::string, winrt::com_ptr<ID3D11ShaderResourceView>> texList;
 	ankerl::unordered_dense::map<std::string, HRESULT> loadResults;
 
@@ -70,42 +87,69 @@ struct WeatherNoiseInput
 	std::string texturePath;
 };
 
-struct WeatherNoiseLayer
-{
-	uint32_t noise = 2;
-	float frequency = 1.f;
-	float exponent = 1.f;
-	float padding0 = 0.f;
-	float2 offset = {};
-	float2 padding1 = {};
-	float4 range = { -1.f, 1.f, 0.f, 1.f };
-};
-static_assert(sizeof(WeatherNoiseLayer) == 48);
-
 struct CloudWeatherLayout
 {
 	uint32_t baseSeed = 1763;
 	uint32_t stormSeed = 15373;
 	std::array<int, 2> baseCells = { 6, 6 };
 	std::array<int, 2> stormCells = { 4, 4 };
+	// Zero spacing preserves the cell counts in an existing layout.
+	std::array<float, 2> cellSpacingMeters{};
+	std::array<float, 3> noiseWavelengthMeters{};
+	std::array<int, 3> noiseTypes{ -1, -1, -1 };
+	float stormNoiseWavelengthMeters = 18000.f;
+	int stormNoiseType = -1;
+	float towerGrowth = 0.f;
+	float crownDiameter = 2000.f, secondaryDiameter = 900.f;
+	float stormWidthMeters = 8000.f;
+	float anvilLengthMeters = 16000.f;
 	float baseEdge = .18f;
 	float stormEdge = .24f;
 	float coreFraction = .35f;
 	float cellular = 0.f;
+	uint32_t stratocumulusPattern = 0;
 	float updraftOrganization = .65f;
 	float stormOutflow = .65f;
 	std::array<float, 3> coverageWeights = { .45f, .35f, .20f };
 	float secondaryCoverage = 0.f;
+	float peakCoverage = 1.f;
+	float fragmentShear = 0.f;
 	float regionalCoverageStrength = 0.f;
 	int regionalCells = 3;
 	std::string paintedMap;
 	float paintedWeight = 1.f;
+	bool mixedColumns = false;
+	float liftedLayerDepthMeters = 0.f;
 };
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CloudWeatherLayout,
-	baseSeed, stormSeed, baseCells, stormCells, baseEdge, stormEdge, coreFraction, cellular, stormOutflow,
-	coverageWeights, secondaryCoverage, regionalCoverageStrength, regionalCells, updraftOrganization, paintedMap, paintedWeight)
+	baseSeed, stormSeed, baseCells, stormCells, baseEdge, stormEdge, coreFraction, cellular, stratocumulusPattern, stormOutflow,
+	coverageWeights, secondaryCoverage, peakCoverage, fragmentShear, regionalCoverageStrength, regionalCells, updraftOrganization, paintedMap, paintedWeight,
+	cellSpacingMeters, noiseWavelengthMeters, noiseTypes, stormNoiseWavelengthMeters, stormNoiseType, towerGrowth, crownDiameter, secondaryDiameter, stormWidthMeters, anvilLengthMeters, mixedColumns, liftedLayerDepthMeters)
+
+struct RegionalWeatherSettings
+{
+	float strength = 0.f;
+	float frontality = 0.85f;
+	float directionDegrees = 20.f;
+	float scaleKm = 120.f;
+	float offsetKm = 0.f;
+	uint32_t seed = 3191;
+};
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(RegionalWeatherSettings, strength, frontality, directionDegrees, scaleKm, offsetKm, seed)
+
+struct RegionalWeatherParameters
+{
+	float strength{}, fronts{};
+	float2 normal{};
+	float inverseScale{}, displacement{};
+	float2 windDelta{};
+	uint32_t seed{};
+	float padding[3]{};
+};
+static_assert(sizeof(RegionalWeatherParameters) == 48);
 
 struct CloudWeatherSettings
 {
@@ -114,6 +158,7 @@ struct CloudWeatherSettings
 	float cloudType = 0.24f;
 	float typeVariation = 0.30f;
 	float convection = 0.f;
+	RegionalWeatherSettings region;
 	SceneBlend layout;
 	std::array<WeatherNoiseInput, 4> noise = { { { { .type = 1, .seed = 1763, .frequency = 3, .octaves = 4 } },
 		{ { .type = 1, .seed = 2137, .frequency = 7, .octaves = 4, .persistence = 0.6f } },
@@ -131,19 +176,34 @@ struct NdfTextureSet
 struct CloudWeatherManager
 {
 	static constexpr uint32_t kMapSize = 512;
-	winrt::com_ptr<ID3D11ComputeShader> generatorProgram, noiseProgram;
+	winrt::com_ptr<ID3D11ComputeShader> generatorProgram, noiseProgram, stormParentProgram, regionalParentProgram, columnProgram, bodyProgram;
 
 	void SetupResources();
 	void CompileShaders(Util::AsyncShaderSet& shaders);
-	bool Update(const CloudWeatherSettings& settings, TextureManager& textures, double phase, float2 flow);
+	bool Update(const CloudWeatherSettings& settings, TextureManager& textures, double phase, float2 shear, float2 spanKm, float2 airPosition, float traceRangeKm);
+	/// Advect the published column moments into the low-cloud volume at the current air phase.
+	bool UpdateBody(ID3D11ShaderResourceView* transport, float phase);
 	static void DrawNoise(CloudWeatherSettings& settings, TextureManager& textures);
 	static void DrawLayout(CloudWeatherSettings& settings, TextureManager& textures);
-	bool Ready() const { return generatorProgram && noiseProgram && maps[0] && maps[1]; }
+	bool Ready() const { return generatorProgram && noiseProgram && stormParentProgram && regionalParentProgram && columnProgram && bodyProgram && maps[0] && maps[1] && stormParents; }
 	ID3D11ShaderResourceView* Weather() const { return generatedValid ? maps[outputIndex]->srv.get() : nullptr; }
-	ID3D11ShaderResourceView* FiniteWeather() const { return generatedValid && hasFiniteWeather ? finiteMaps[outputIndex]->srv.get() : nullptr; }
-	bool HasConvection() const { return generatedValid && hasConvection; }
-	bool HasProceduralConvection() const { return generatedValid && hasProceduralLayout && generatedWeather.w > 0.f; }
-	float GetProceduralWeight() const { return generatedValid ? proceduralWeight : 0.f; }
+	ID3D11ShaderResourceView* Columns() const { return generatedValid && hasColumns ? columnMaps[columnIndex]->srv.get() : nullptr; }
+	/// Build the view interpolation cache using the bound column map (t86) and clamp sampler (s3).
+	ID3D11ShaderResourceView* PrepareColumnViewFilter();
+	ID3D11ShaderResourceView* Body() const { return generatedValid && bodyValid ? bodyAtlas->srv.get() : nullptr; }
+	ID3D11ShaderResourceView* Preview() const { return columnsOnly ? Columns() : Weather(); }
+	bool ColumnsOnly() const { return columnsOnly; }
+	float2 ProfileOriginUV() const { return { profileOrigin.x / outputSpan.x, profileOrigin.y / outputSpan.y }; }
+	float RegionalViewKm() const { return regionalViewKm; }
+	float2 SpanMeters() const { return outputSpan; }
+	float2 ColumnFrequency() const { return { 1.f / columnSpan.x, 1.f / columnSpan.y }; }
+	float2 ColumnOriginUV() const { return { columnOrigin.x / columnSpan.x, columnOrigin.y / columnSpan.y }; }
+	uint32_t AddressFlags() const
+	{
+		return 1u | (finiteOrdinary ? 2u : 0u) | (hasColumns ? 4u : 0u) | (Body() ? 8u : 0u) |
+		       (columnsOnly ? 16u : 0u);
+	}
+	bool SaveSnapshot(const std::array<double, 2>& windOffset, float2 layerBases, float transportPhase) const;
 
 	const std::array<ID3D11ShaderResourceView*, 4>& GetNoiseInputs() const { return noiseInputs; }
 	uint64_t GetNoiseRevision() const { return noiseRevision; }
@@ -154,6 +214,19 @@ struct CloudWeatherManager
 	static bool IsTexturePair(NdfTextureSet maps);
 
 private:
+	winrt::com_ptr<ID3D11ComputeShader> columnFilterProgram;
+	eastl::unique_ptr<Texture2D> columnViewFilter;
+	uint32_t failedColumnFilterWidth = 0;
+	bool columnViewFilterValid = false;
+
+	struct BodyParameters
+	{
+		float2 span, origin;
+		float phase;
+		uint32_t rowOffset = 0;
+		float padding[2]{};
+	};
+	static_assert(sizeof(BodyParameters) == 32);
 	struct GenerationParameters
 	{
 		float4 weather;
@@ -162,16 +235,31 @@ private:
 		std::array<uint32_t, 4> storm;
 		float phase;
 		float weight;
-		uint32_t hasPrevious;
-		uint32_t resolve;
+		uint32_t fieldFlags;
+		float shearSpeed;
 		float4 organization;  // upper flow in map space, cellular organization, outflow reach
 		float4 coverageMix;
 		float updraftOrganization;
 		float regionalCoverageStrength;
 		uint32_t regionalCells;
-		uint32_t writeFiniteWeather;
+		uint32_t generateStorm;
+		float2 spanMeters, paintScale;
+		float stormWidth, anvilLength, towerGrowth, crownDiameter;
+		float secondaryDiameter;
+		uint32_t finitePaint;
+		float coverageReduction, fragmentShear;
+		float2 columnSpacing;
+		float2 columnOrigin;
+		float2 paintOrigin;
+		float2 paddingBeforeLift{};
+		float liftedLayerDepthMeters;
+		float padding[3]{};
+		RegionalWeatherParameters region;
+		float2 profileSpan, profileOrigin;
 	};
-	static_assert(sizeof(GenerationParameters) == 128);
+	static_assert(offsetof(GenerationParameters, columnSpacing) == 176);
+	static_assert(offsetof(GenerationParameters, liftedLayerDepthMeters) == 208);
+	static_assert(sizeof(GenerationParameters) == 288);
 	struct NoiseField
 	{
 		eastl::unique_ptr<Texture2D> texture;
@@ -179,23 +267,63 @@ private:
 		bool valid = false;
 	};
 	static constexpr size_t kWeatherNoiseFields = 4;
+	struct RollingColumnWindow
+	{
+		float2 span;
+		float2 origin;
+		uint32_t width;
+	};
 	bool UpdateNoise(NoiseField& field, const WeatherNoiseParameters& parameters);
+	void UpdateSharedNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures);
+	static RollingColumnWindow ComputeRollingColumnWindow(float2 configuredSpan, float2 airPosition, float traceRangeKm);
+	void UpdateLayoutNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures,
+		const std::vector<std::pair<CloudWeatherLayout, float>>& layouts, float2 span, float4 weather,
+		std::vector<std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>>& outSources);
+	void DispatchWeatherEndpoint(const CloudWeatherLayout& layout, float weight, float4 weather, float2 span,
+		uint32_t columnWidth, bool rebuildProfiles, float2 flow, float shearSpeed, float continuousPhase, float fieldPhase, TextureManager& textures,
+		const std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>& noiseSources,
+		ID3D11ShaderResourceView*& previous, ID3D11ShaderResourceView*& previousColumns, uint32_t& target);
 
 	std::array<eastl::unique_ptr<Texture2D>, 2> maps;
-	std::array<eastl::unique_ptr<Texture2D>, 2> finiteMaps;
-	eastl::unique_ptr<ConstantBuffer> generatorCb, noiseCb;
-	winrt::com_ptr<ID3D11SamplerState> sampler;
+	std::array<eastl::unique_ptr<Texture2D>, 2> columnMaps;
+	static constexpr uint32_t kBodyStrips = 4u;
+	static constexpr float kBodyPhaseStep = 0.004f;
+	eastl::unique_ptr<Texture2D> bodyAtlas, bodyBuildAtlas;
+	eastl::unique_ptr<Texture2D> stormParents;
+	eastl::unique_ptr<ConstantBuffer> generatorCb, noiseCb, bodyCb;
+	winrt::com_ptr<ID3D11SamplerState> sampler, bodyBorderSampler;
+	winrt::com_ptr<ID3D11ShaderResourceView> bodyTransport;
+	float bodyPhase = -1.f;
+	float bodyBuildPhase = -1.f;
+	uint32_t bodyBuildStrip = 0;
+	bool bodyBuilding = false;
+	bool bodyBuildUnavailable = false;
+	bool bodyValid = false;
 	std::array<NoiseField, 4> sharedNoise;
 	std::vector<std::array<NoiseField, kWeatherNoiseFields>> layoutNoise;
 	float4 generatedWeather = {};
-	nlohmann::json generatedLayout;
-	float generatedPhase = 0.f;
-	float2 generatedFlow = {};
+	nlohmann::json generatedLayout, generatedPaint;
+	float generatedPhase = 0.f, generatedProfilePhase = 0.f;
+	float2 generatedShear = {};
 	uint32_t outputIndex = 0;
-	bool hasConvection = false;
-	bool hasFiniteWeather = false;
+	uint32_t columnIndex = 0;
+	float2 generatedSpanKm = {};
+	bool finiteOrdinary = false;
+	bool hasColumns = false;
+	bool hasConvectiveDepth = false;
+	bool columnsOnly = false;
+	RegionalWeatherParameters region{};
+	float2 profileOrigin{}, profileSpan{};
+	float regionalViewKm{};
+	float paintedViewKm{};
+	bool rollingProfiles = false;
+	uint32_t profileWidth = kMapSize;
+	float2 outputSpan = { 24000.f, 24000.f };
 	bool hasProceduralLayout = true;
-	float proceduralWeight = 0.f;
+	bool hasProceduralColumns = false;
+	bool rollingColumns = false;
+	float2 columnOrigin{};
+	float2 columnSpan{ 24000.f, 24000.f };
 	uint64_t noiseRevision = 0;
 	uint64_t weatherNoiseRevision = 0;
 	uint64_t generatedNoiseRevision = 0;
@@ -207,24 +335,24 @@ private:
 
 struct LowCloudSettings
 {
-	static constexpr float defaultScale = .4f;
-	static constexpr float sourceStratus = .0015f, sourceCumulus = .012f, sourceCore = .002f;
-	float baseAltitude = 700.f;
-	float worldScale = defaultScale;
-	float curvatureRadius = 1000.f;
+	// Horizontal weather-map values are independent of layer placement.
+	static constexpr float referenceBase = 1750.f;
+	// Visible extinction at full condensate, beta = 3 LWC / (2 rho_water r_eff).
+	// Liquid-water equivalents (g/m^3, micrometres): (.30,10), (.84,12), (.72,18).
+	static constexpr float defaultStratusExtinction = .045f, defaultCumulusExtinction = .105f, defaultStormExtinction = .060f;
+	float baseAltitude = referenceBase;
+	float stormBaseAltitude = referenceBase;
 	float2 weatherSize = { 24.f, 24.f };
-	float baseDepthScale = 1.f;
-	float stratusExtinction = sourceStratus / defaultScale;
-	float cumulusExtinction = sourceCumulus / defaultScale;
-	float stormExtinction = sourceCore / defaultScale;
+	float stratusExtinction = defaultStratusExtinction;
+	float cumulusExtinction = defaultCumulusExtinction;
+	float stormExtinction = defaultStormExtinction;
 	float baseFadeMeters = 160.f;
 	float baseHeightVariation = 0.f;
 	float nvdfDetail = 0.65f;
 
-	float GetWorldScale() const;
-	float2 GetAltitudeRangeKm(bool convection) const;
-	float GetCurvatureRadiusKm() const;
-	float GetShadowBottomKm(float bottomKm, float rangeKm, uint32_t resolution, float2 cameraXY) const;
+	float2 GetLayerRangeKm(bool storm) const;
+	float2 GetAltitudeRangeKm() const;
+	float GetShadowBottomKm(float bottomKm, float rangeKm, uint32_t resolution, float2 cameraXY, float radiusKm) const;
 };
 
 struct CirrusNoiseLayer
@@ -253,24 +381,66 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CirrusWeatherState,
 	layers, localMap, localWeight, localWindScale, localBlendMode)
 
-struct MidCloudWeatherState
+struct MidCloudLayout
 {
-	// Retain the old coverage/type keys. Missing new fields are neutral so
-	// existing scene endpoints and RGB maps keep their authored appearance.
-	std::array<CirrusNoiseLayer, 2> layers = { { { .noise = 1, .range = { -0.7f, 0.7f, 0.f, 0.6f } },
-		{ .range = { -1.f, 1.f, 0.65f, 0.65f } } } };
-	CirrusNoiseLayer secondaryCoverage{ .noise = 3, .range = { -1.f, 1.f, 0.f, 0.f } };
-	CirrusNoiseLayer coverageGain{ .range = { -1.f, 1.f, 1.f, 1.f } };
-	CirrusNoiseLayer thicknessVariation{ .noise = 0, .range = { -1.f, 1.f, 0.f, 0.f } };
-	std::string localMap;
-	float localWeight = 0.f;
-	float localWindScale = 1.f;
-	uint32_t localBlendMode = 0;
+	uint32_t seed = 3191;
+
+	// Synoptic moisture & regional envelope (metres)
+	float systemWavelengthMeters = 48000.f;
+	float patchWavelengthMeters = 14000.f;
+	float regionalContrast = 0.45f;
+	float edgeSoftness = 0.22f;
+	float stabilityBias = 0.f;  // -1 = uncapped, +1 = stable
+
+	// Cellular Ac / Lacunosus / Floccus organization
+	float cellSpacingMeters = 540.f;
+	float cellStrength = 0.54f;
+	uint32_t cellPattern = 0;  // 0 = closed Ac cells, 1 = lacunosus holes, 2 = floccus tufts
+
+	// Gravity-wave / Undulatus / Radiatus organization
+	float bandDirection = 0.f;
+	float bandWavelengthMeters = 1500.f;
+	float bandBend = 0.42f;
+	float bandStrength = 0.22f;
+	float bandUndulation = 0.12f;
+	float crossWaveStrength = 0.f;
+
+	// Standing lee-wave lenticularis organization
+	float lenticularStrength = 0.f;
+	float lenticularLengthMeters = 8200.f;
+	float lenticularAspect = 3.6f;
+	float laminarStacking = 0.f;
+
+	// Elevated convective castellanus turrets
+	float turretStrength = 0.f;
+	float turretSpacingMeters = 520.f;
+	float turretHeightMeters = 760.f;
+
+	// Vertical geometry & microphysics
+	float baseThicknessMeters = 320.f;
+	float opticalDensity = 0.55f;
+	float erosion = 0.42f;
+	float virgaDepthMeters = 250.f;
+	float virgaDensity = 0.15f;
+	float glaciation = 0.18f;
+
+	// Wind advection (0 = stationary mountain lee wave, 1 = full high-altitude wind)
+	float windAdvectionScale = 1.f;
+
+	// Optional painted / imported map (Data/Textures/PhysicalSky/WeatherMaps/<name>/MidWeather.dds)
+	std::string paintedMap;
+	float paintedWeight = 1.f;
 };
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-	MidCloudWeatherState,
-	layers, secondaryCoverage, coverageGain, thicknessVariation, localMap, localWeight, localWindScale, localBlendMode)
+	MidCloudLayout,
+	seed, systemWavelengthMeters, patchWavelengthMeters, regionalContrast, edgeSoftness, stabilityBias,
+	cellSpacingMeters, cellStrength, cellPattern,
+	bandDirection, bandWavelengthMeters, bandBend, bandStrength, bandUndulation, crossWaveStrength,
+	lenticularStrength, lenticularLengthMeters, lenticularAspect, laminarStacking,
+	turretStrength, turretSpacingMeters, turretHeightMeters,
+	baseThicknessMeters, opticalDensity, erosion, virgaDepthMeters, virgaDensity, glaciation,
+	windAdvectionScale, paintedMap, paintedWeight)
 
 struct CirrusSettings
 {
@@ -279,6 +449,7 @@ struct CirrusSettings
 	float altitude = 8000.f;
 	float uvSize = 1.f;
 	float densityScale = 1.f;
+	float coronaDiameter = 25.f;
 	SceneBlend weather;
 
 	float GetAltitudeKm() const;
@@ -309,79 +480,159 @@ struct CloudWindSettings
 	float development = 0.25f;
 	float disturbance = 0.2f;
 
-	float2 UpperFlowDirection() const;
+	float2 VelocityShear() const;
 	static CloudWindSettings Interpolate(const CloudWindSettings& from, const CloudWindSettings& to, float weight);
 };
-
-struct MidCloudBands
-{
-	float direction = 0.f;
-	float wavelength = 2000.f;
-	float warp = 0.25f;
-	float coverage = 0.f;
-	float thickness = 0.f;
-	float displacement = 0.f;
-};
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MidCloudBands, direction, wavelength, warp, coverage, thickness, displacement)
 
 struct MidCloudSettings
 {
 	MidCloudSettings();
+	static constexpr float defaultExtinction = 0.040f;
+	static constexpr float kHeightScaleMeters = 4000.f;
+	static constexpr float kVirgaScaleMeters = 2000.f;
+
 	bool enabled = false;
-	float altitude = 3500.f;
-	float thickness = 800.f;
-	float densityScale = 0.02f;
-	float uvSize = 1.f;
-	float edgeSoftness = 0.1f;
-	float cellFrequency = 2.f;
-	float cellStrength = 0.9f;
-	float stratusCellStrength = 0.1f;
-	float warpStrength = 0.1f;
-	float detailScale = 256.f;
-	uint32_t detailMode = 1;
-	float heightPower = 1.f;
-	MidCloudBands bands;
+	float densityScale = defaultExtinction;
+	float altitude = 3800.f;
+	float coverage = 0.58f;
+	float cloudForm = 0.62f;
+	float thicknessScale = 1.f;
+	float coronaDiameter = 14.f;
+	float nvdfDetail = 0.70f;
 	SceneBlend weather;
-	/// Conservative curved-layer support, in metres above the atmosphere base.
-	float2 GetAltitudeRange() const;
+
+	/// Conservative curved-layer vertical support in metres above the atmosphere base,
+	/// including sub-cloud virga below and turrets/undulation above.
+	float2 GetAltitudeRange(float regionalStrength) const;
+	float GetWindAdvectionScale() const;
+	float GetLaminarStacking() const;
+};
+
+struct MidCloudTextureSet
+{
+	ID3D11ShaderResourceView* nearGeo = nullptr;
+	ID3D11ShaderResourceView* nearMat = nullptr;
+	ID3D11ShaderResourceView* farGeo = nullptr;
+	ID3D11ShaderResourceView* farMat = nullptr;
+	ID3D11ShaderResourceView* nearVirga = nullptr;
+	ID3D11ShaderResourceView* farVirga = nullptr;
+	explicit operator bool() const { return nearGeo && nearMat && farGeo && farMat && nearVirga && farVirga; }
 };
 
 struct MidCloudMapManager
 {
-	/// Allocate the weather-map accumulation pair and generation constants.
+	static constexpr uint32_t kNearSize = 1024;
+	static constexpr uint32_t kFarSize = 512;
+	static constexpr float kNearSpanMeters = 48000.f;
+	static constexpr float kFarSpanMeters = 256000.f;
+	static constexpr float kNearSnapMeters = 3000.f;  // Exact 64 near texels
+	static constexpr float kFarSnapMeters = 16000.f;  // Exact 32 far texels
+
+	/// Allocate lightweight generation constants and samplers (textures are lazy-allocated on first use).
 	void SetupResources();
-	/// Queue the generation shader and invalidate the cached output.
+	/// Queue the generation shaders and invalidate cached outputs.
 	void CompileShaders(Util::AsyncShaderSet& a_shaders);
-	/// Regenerate changed scene/noise inputs; returns true when the map changes.
-	bool Update(const MidCloudSettings& settings, TextureManager& textures, const CloudWeatherManager& weatherMap);
+	/// Regenerate changed weather, phase, or rolling windows; returns true when any map changed.
+	bool Update(const MidCloudSettings& settings, TextureManager& textures, double phase, float2 airPositionMeters,
+		const RegionalWeatherSettings& region, float2 layerWindDelta);
 	/// Draw middle-layer and scene weather controls.
 	static void DrawSettings(MidCloudSettings& settings, TextureManager& textures);
-	/// Return the generated map, or null when generation is unavailable.
-	ID3D11ShaderResourceView* Weather() const { return valid ? output.get() : nullptr; }
+	/// Return the published geometry, material and virga depth SRVs for both windows.
+	MidCloudTextureSet GetTextures() const;
+	float2 NearOriginMeters() const { return nearOrigin; }
+	float2 NearSpanMeters() const { return nearSpan; }
+	float2 FarOriginMeters() const { return farOrigin; }
+	float2 FarSpanMeters() const { return farSpan; }
+	bool IsBuilding() const { return generation.has_value(); }
+	uint32_t AddressFlags() const
+	{
+		return valid ? (1u | (finitePaint ? 2u : 0u) | (hasVirga ? 4u : 0u)) : 0u;
+	}
+	bool SaveSnapshot(const std::array<double, 2>& windOffsetMeters, float baseAltitudeMeters) const;
 
 private:
-	struct Parameters
+	struct GenerationParameters
 	{
-		std::array<CirrusNoiseLayer, 5> weather;
-		float localWeight;
-		uint32_t localBlendMode;
-		float weight;
+		float4 window;        // originX, originY, spanX, spanY (metres)
+		float4 weather;       // coverage, cloudForm, thicknessScale, weight
+		float4 synoptic;      // systemWavelength, patchWavelength, regionalContrast, edgeSoftness
+		float4 cells;         // cellSpacing, cellStrength, bandDirectionRad, bandWavelength
+		float4 bands;         // bandBend, bandStrength, bandUndulation, crossWaveStrength
+		float4 lenticular;    // lenticularStrength, lenticularLength, lenticularAspect, laminarStacking
+		float4 turrets;       // turretStrength, turretSpacing, turretHeight, baseThickness
+		float4 microphysics;  // opticalDensity, erosion, virgaStrength, glaciation
+		float4 paintRect;     // paintOriginX, paintOriginY, invPaintSpanX, invPaintSpanY (metres)
+		float4 paintControl;  // paintedWeight, phase, finitePaint, hasPaintedMaterial
+		uint32_t seed;
+		uint32_t cellPattern;
 		uint32_t hasPrevious;
-		float4 shape;
+		uint32_t pixelOffsetX;
+		float virgaDepth;
+		uint32_t paintedMapMode;
+		float stabilityBias;
+		uint32_t pixelOffsetY;
+		RegionalWeatherParameters region;
 	};
-	static_assert(sizeof(Parameters) == 192);
-	std::array<eastl::unique_ptr<Texture2D>, 2> maps;
+	static_assert(sizeof(GenerationParameters) == 240);
+
+	struct WindowPair
+	{
+		std::array<eastl::unique_ptr<Texture2D>, 2> geo;
+		std::array<eastl::unique_ptr<Texture2D>, 2> mat;
+		std::array<eastl::unique_ptr<Texture2D>, 2> virga;
+		uint32_t activeIndex = 0;
+	};
+
+	struct Generation
+	{
+		MidCloudSettings settings;
+		std::vector<std::pair<MidCloudLayout, float>> states;
+		std::string key;
+		RegionalWeatherParameters region;
+		float2 nearOrigin, farOrigin;
+		float phase;
+		uint64_t textureRevision;
+		uint32_t strip = 0;
+	};
+
+	static constexpr uint32_t kGenerationStrips = 16u;
+	static bool EnsureWindow(WindowPair& window, uint32_t size, bool doubleBuffer, const char* tag);
+	bool EnsureTextures(bool needDoubleBuffer);
+	void DispatchWindow(WindowPair& window, uint32_t size, bool areaFilter, float2 originMeters, float2 spanMeters,
+		const MidCloudSettings& settings, const std::vector<std::pair<MidCloudLayout, float>>& states,
+		TextureManager& textures, float continuousPhase, const RegionalWeatherParameters& region,
+		std::array<int32_t, 2> shift, uint32_t firstRow = 0, uint32_t rowCount = 0);
+	bool AdvanceGeneration(TextureManager& textures);
+	void PublishWindows();
+	void UpdateLayoutFlags(const std::vector<std::pair<MidCloudLayout, float>>& states, const TextureManager& textures);
+
+	WindowPair nearWindow;
+	WindowPair farWindow;
+	WindowPair buildingNear, buildingFar;
+	std::optional<Generation> generation;
 	eastl::unique_ptr<ConstantBuffer> parameters;
-	winrt::com_ptr<ID3D11ComputeShader> shader;
-	winrt::com_ptr<ID3D11SamplerState> sampler;
-	winrt::com_ptr<ID3D11ShaderResourceView> output;
-	std::string key;
-	uint64_t textureRevision = 0, noiseRevision = 0;
+	winrt::com_ptr<ID3D11ComputeShader> nearShader;
+	winrt::com_ptr<ID3D11ComputeShader> farShader;
+	winrt::com_ptr<ID3D11SamplerState> wrapSampler;
+	winrt::com_ptr<ID3D11SamplerState> clampSampler;
+	MidCloudTextureSet outputs{};
+	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 6> outputResources;
+	std::string weatherKey;
+	float2 nearOrigin{}, farOrigin{};
+	float2 nearSpan{ kNearSpanMeters, kNearSpanMeters };
+	float2 farSpan{ kFarSpanMeters, kFarSpanMeters };
+	float generatedPhase = 0.f;
+	uint64_t textureRevision = 0;
+	bool finitePaint = false;
+	bool hasVirga = false;
+	bool scrollBuffersUnavailable = false;
+	bool generationBuffersUnavailable = false;
 	bool valid = false;
 };
 
 struct CloudLayer
 {
+	float curvatureRadius = 6360.f;  // Physical shell radius in kilometres.
 	LowCloudSettings low;
 	MidCloudSettings middle;
 	CirrusSettings cirrus;
@@ -422,6 +673,9 @@ private:
 	std::array<eastl::unique_ptr<Texture2D>, 2> texWeather;
 	eastl::unique_ptr<ConstantBuffer> generationCb;
 	winrt::com_ptr<ID3D11ComputeShader> weatherProgram;
+	winrt::com_ptr<ID3D11ComputeShader> patternProgram;
+	winrt::com_ptr<ID3D11ShaderResourceView> patternSource;
+	eastl::unique_ptr<Texture2D> patternMoments;
 	winrt::com_ptr<ID3D11SamplerState> sampler;
 	std::string generatedKey;
 	uint64_t generatedRevision = 0;

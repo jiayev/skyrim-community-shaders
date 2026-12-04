@@ -6,7 +6,6 @@ Texture2D<float4> TexCloudResultLum : register(t30);
 Texture2D<float4> TexCloudResultAux : register(t31);
 RWTexture2D<float> RWTexFilteredTr : register(u3);
 RWTexture2D<float4> RWTexFilteredLum : register(u4);
-RWTexture2D<float4> RWTexFilteredAux : register(u5);
 
 void AccumulateCloudBlur(float sampleTr, float4 sampleColor, float centerTr, float4 centerColor,
 	float spatialWeight, inout float transmittance, inout float4 color)
@@ -19,7 +18,8 @@ void AccumulateCloudBlur(float sampleTr, float4 sampleColor, float centerTr, flo
 	const float similarity = saturate(2.0 - 0.5 * (high / low));
 	const float sampleWeight = spatialWeight * similarity;
 	const float centerWeight = spatialWeight - sampleWeight;
-	transmittance += sampleTr * sampleWeight + centerTr * centerWeight;
+	// Accumulate a deviation so an entirely clear or opaque footprint stays exact in R16.
+	transmittance += (sampleTr - centerTr) * sampleWeight;
 	color += sampleColor * sampleWeight + centerColor * centerWeight;
 }
 
@@ -35,7 +35,7 @@ void AccumulateCloudBlur(float sampleTr, float4 sampleColor, float centerTr, flo
 	const float falloff = 1.0 - saturate(abs(metadata.x - 1.0) / 6.0);
 	const float radius = (pow(falloff, 4.0) * 0.67 + 0.33) * 2.0;
 	float4 color = 0.0;
-	float transmittance = 0.0;
+	precise float transmittance = 0.0;
 	float weight = 0.0;
 	[unroll] for (uint i = 0u; i < 4u; ++i)
 	{
@@ -68,9 +68,8 @@ void AccumulateCloudBlur(float sampleTr, float4 sampleColor, float centerTr, flo
 			}
 		}
 	}
-	RWTexFilteredTr[pixel] = weight > 0.0 ? saturate(transmittance / weight) : centerTr;
+	RWTexFilteredTr[pixel] = weight > 0.0 ? saturate(centerTr + transmittance / weight) : centerTr;
 	RWTexFilteredLum[pixel] = weight > 0.0 ? color / weight : centerColor;
-	RWTexFilteredAux[pixel] = metadata;
 }
 
 #ifndef CLOUD_BLUR_RADIUS
@@ -106,7 +105,7 @@ groupshared float4 CloudFilterAux[CloudFilterCount];
 	const float falloff = 1.0 - saturate(abs(metadata.x - 1.0) / 6.0);
 	const float radius = (pow(falloff, 4.0) * 0.67 + 0.33) * CLOUD_BLUR_RADIUS;
 	float4 color = 0.0;
-	float transmittance = 0.0;
+	precise float transmittance = 0.0;
 	float weightSum = 0.0;
 	[unroll] for (int y = -CLOUD_BLUR_RADIUS; y <= CLOUD_BLUR_RADIUS; ++y)
 	{
@@ -129,9 +128,8 @@ groupshared float4 CloudFilterAux[CloudFilterCount];
 			weightSum += weight;
 		}
 	}
-	RWTexFilteredTr[pixel] = weightSum > 0.0 ? saturate(transmittance / weightSum) : centerTr;
+	RWTexFilteredTr[pixel] = weightSum > 0.0 ? saturate(centerTr + transmittance / weightSum) : centerTr;
 	RWTexFilteredLum[pixel] = weightSum > 0.0 ? color / weightSum : centerColor;
-	RWTexFilteredAux[pixel] = metadata;
 }
 
 #endif

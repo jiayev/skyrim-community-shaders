@@ -78,7 +78,8 @@ void TexturePreview::Draw(ID3D11ShaderResourceView* srv, const char* id, const c
 	ImGui::PopID();
 }
 
-ID3D11ShaderResourceView* TexturePreview::Render(ID3D11ShaderResourceView* srv, View& view, const Parameters& data, uint32_t width, uint32_t height)
+ID3D11ShaderResourceView* TexturePreview::Render(ID3D11ShaderResourceView* srv, View& view, const Parameters& data,
+	uint32_t width, uint32_t height, ID3D11ShaderResourceView* weights)
 {
 	if (!requested) {
 		requested = true;
@@ -106,24 +107,24 @@ ID3D11ShaderResourceView* TexturePreview::Render(ID3D11ShaderResourceView* srv, 
 	winrt::com_ptr<ID3D11ComputeShader> oldShader;
 	winrt::com_ptr<ID3D11Buffer> oldCb;
 	winrt::com_ptr<ID3D11UnorderedAccessView> oldUav;
-	ID3D11ShaderResourceView* oldSrvs[2] = {};
+	ID3D11ShaderResourceView* oldSrvs[3] = {};
 	context->CSGetShader(oldShader.put(), nullptr, nullptr);
 	context->CSGetConstantBuffers(1, 1, oldCb.put());
-	context->CSGetShaderResources(0, 2, oldSrvs);
+	context->CSGetShaderResources(0, ARRAYSIZE(oldSrvs), oldSrvs);
 	context->CSGetUnorderedAccessViews(0, 1, oldUav.put());
-	ID3D11ShaderResourceView* inputs[2] = { data.volume ? nullptr : srv, data.volume ? srv : nullptr };
+	ID3D11ShaderResourceView* inputs[] = { data.volume ? nullptr : srv, data.volume ? srv : nullptr, weights };
 	auto* cb = constants->CB();
 	auto* output = view.texture->uav.get();
 	ID3D11UnorderedAccessView* nullUav = nullptr;
 	context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
 	context->CSSetConstantBuffers(1, 1, &cb);
-	context->CSSetShaderResources(0, 2, inputs);
+	context->CSSetShaderResources(0, ARRAYSIZE(inputs), inputs);
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	context->CSSetShader(shader.get(), nullptr, 0);
 	context->Dispatch((width + 7u) >> 3, (height + 7u) >> 3, 1);
 	output = nullptr;
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-	context->CSSetShaderResources(0, 2, oldSrvs);
+	context->CSSetShaderResources(0, ARRAYSIZE(oldSrvs), oldSrvs);
 	output = oldUav.get();
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	cb = oldCb.get();
@@ -135,7 +136,8 @@ ID3D11ShaderResourceView* TexturePreview::Render(ID3D11ShaderResourceView* srv, 
 	return view.texture->srv.get();
 }
 
-void TexturePreview::DrawMap(ID3D11ShaderResourceView* srv, const char* id, uint32_t channel, bool densityWeighted, float width)
+void TexturePreview::DrawMap(ID3D11ShaderResourceView* srv, const char* id, uint32_t channel, uint32_t weightChannel,
+	float width, float2 displayRange, ID3D11ShaderResourceView* weights)
 {
 	if (!srv) {
 		Util::Text::WrappedSecondary("%s", T(TKEY("debug_texture_unavailable"), "Not loaded or not generated yet."));
@@ -160,8 +162,8 @@ void TexturePreview::DrawMap(ID3D11ShaderResourceView* srv, const char* id, uint
 	const float scale = std::min(512.f / std::max(sourceWidth, sourceHeight), 1.f);
 	const uint32_t targetWidth = std::max(static_cast<uint32_t>(sourceWidth * scale), 1u);
 	const uint32_t targetHeight = std::max(static_cast<uint32_t>(sourceHeight * scale), 1u);
-	const Parameters data{ 0u, 0u, std::clamp(channel, 1u, 4u), 0u, { 0.f, 1.f }, densityWeighted ? 1u : 0u };
-	if (auto* image = Render(srv, views[id], data, targetWidth, targetHeight))
+	const Parameters data{ 0u, 0u, std::clamp(channel, 1u, 4u), 0u, displayRange, std::min(weightChannel, 4u), weights ? 1u : 0u };
+	if (auto* image = Render(srv, views[id], data, targetWidth, targetHeight, weights))
 		ImGui::Image(image, size);
 }
 

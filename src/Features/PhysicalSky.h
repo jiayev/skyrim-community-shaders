@@ -7,8 +7,10 @@
 #include "PhysicalSky/CloudNoiseGenerator.h"
 #include "PhysicalSky/CloudWeather.h"
 #include "PhysicalSky/Lightning.h"
+#include "PhysicalSky/MiddleTransport.h"
 #include "PhysicalSky/Storm.h"
 #include "PhysicalSky/VoxelCloud.h"
+#include "PhysicalSky/WeatherTransport.h"
 
 struct PhysicalSky final : public Feature
 {
@@ -69,6 +71,7 @@ struct PhysicalSky final : public Feature
 	void DrawLowCloudSection();
 	/// Applies an editable low-cloud species to the baseline or the selected scene.
 	void DrawCloudSpeciesPresets();
+	void DrawMiddleCloudSpeciesPresets();
 	void DrawCloudMotionSection();
 	void DrawCloudStormSection();
 	void DrawCloudLightingSection();
@@ -121,13 +124,12 @@ struct PhysicalSky final : public Feature
 		float shadowVolumeRange;  // km
 		float marchStepScale;
 		int cloudBlurRadius;  // px
-		bool cloudHalfResTrace;
 		bool cloudFastReconstruction;
 		bool cloudCascadeShadows;
 	};
-	constexpr static CloudQualityPreset kCloudQualityLow = { 5.f, 4.f, 1.5f, 0, true, true, false };
-	constexpr static CloudQualityPreset kCloudQualityMedium = { 10.f, 8.f, 0.8f, 1, false, true, true };
-	constexpr static CloudQualityPreset kCloudQualityHigh = { 32.f, 8.f, 0.5f, 1, false, false, true };
+	constexpr static CloudQualityPreset kCloudQualityLow = { 5.f, 4.f, 1.5f, 0, true, false };
+	constexpr static CloudQualityPreset kCloudQualityMedium = { 10.f, 8.f, 0.8f, 1, true, true };
+	constexpr static CloudQualityPreset kCloudQualityHigh = { 32.f, 8.f, 0.5f, 1, false, true };
 
 	struct Settings
 	{
@@ -222,7 +224,6 @@ struct PhysicalSky final : public Feature
 		float marchStepScale = kCloudQualityMedium.marchStepScale;
 		bool usePerformanceCloudSteps = false;
 		int cloudBlurRadius = kCloudQualityMedium.cloudBlurRadius;
-		bool cloudHalfResTrace = kCloudQualityMedium.cloudHalfResTrace;
 		bool cloudFastReconstruction = kCloudQualityMedium.cloudFastReconstruction;
 		bool cloudCascadeShadows = kCloudQualityMedium.cloudCascadeShadows;
 		CloudWeatherSettings cloudWeather = {};
@@ -335,9 +336,11 @@ struct PhysicalSky final : public Feature
 
 	eastl::unique_ptr<Texture2D> texTrLut = nullptr;  // transmittance
 	constexpr static uint32_t kDiskPhaseLutSize = 2048;
+	constexpr static uint32_t kCloudCoronaLutSize = 1024;
+	constexpr static uint32_t kDiskPhaseLutRows = 12;  // three discs, six corona rows, three multiple-scatter rows
 	eastl::unique_ptr<Texture2D> texDiskPhaseLut;
 	eastl::unique_ptr<ConstantBuffer> diskPhaseCb;
-	std::array<float, 12> diskPhaseParameters = {};
+	std::array<float, 16> diskPhaseParameters = {};
 	bool diskPhaseValid = false;
 	/** @brief Rebuilds normalized finite-disc scattering responses when angular radii or particle optics change. */
 	void UpdateDiskPhaseLut();
@@ -365,7 +368,6 @@ struct PhysicalSky final : public Feature
 	eastl::unique_ptr<Texture2D> texVolLowAux = nullptr;       // quarter-resolution trace depth/metadata
 	eastl::unique_ptr<Texture2D> texVolFilteredTr = nullptr;   // blurred transmittance for compositing
 	eastl::unique_ptr<Texture2D> texVolFilteredLum = nullptr;  // blurred luminance for compositing
-	eastl::unique_ptr<Texture2D> texVolFilteredAux = nullptr;
 	eastl::unique_ptr<Texture2D> texVolHistoryTr = nullptr;
 	eastl::unique_ptr<Texture2D> texVolHistoryLum = nullptr;
 	eastl::unique_ptr<Texture2D> texVolHistoryAux = nullptr;
@@ -386,10 +388,38 @@ struct PhysicalSky final : public Feature
 	eastl::unique_ptr<Texture3D> texShadowVolume = nullptr;  // cloud shadow volume 3D
 	eastl::unique_ptr<Texture3D> texShadowVolumeRaw = nullptr;
 	eastl::unique_ptr<Texture3D> weatherLightVolume, weatherLightHistory;
-	winrt::com_ptr<ID3D11UnorderedAccessView> weatherAmbientUav, weatherAmbientHistoryUav;
+	struct WeatherSunColumnData
+	{
+		float4 across, up, direction;  // basis vectors and first texel centres in metres
+		float weight = 0.f;
+		uint32_t rowPhase = 0;
+		uint32_t rowStride = 0;
+		uint32_t padding = 0;
+		float2 fineOrigin{};
+		float2 finePadding{};
+	};
+	static_assert(offsetof(WeatherSunColumnData, fineOrigin) == 64);
+	static_assert(sizeof(WeatherSunColumnData) == 80);
+	struct WeatherSunColumnView
+	{
+		WeatherSunColumnData current;
+		float4 previousAcross{}, previousUp{}, previousDirection{}, previousFineAndWeight{};
+	};
+	static_assert(sizeof(WeatherSunColumnView) == 144);
+	eastl::unique_ptr<Texture3D> weatherSunColumns, weatherSunColumnsNext, weatherSunColumnsPrevious;
+	eastl::unique_ptr<ConstantBuffer> weatherSunColumnCB;
+	winrt::com_ptr<ID3D11ComputeShader> csWeatherSunColumns, csWeatherSunColumnsOnly;
+	WeatherSunColumnData weatherSunColumnPending{}, weatherSunColumnPublished{}, weatherSunColumnPrior{};
+	float3 weatherSunColumnShape{};
+	uint32_t weatherSunColumnPhase = 0;
+	uint32_t weatherSunColumnFlags = 0;
+	uint32_t weatherSunColumnBlendFrames = 0;
+	WeatherTransport weatherTransport;
+	MiddleTransport middleTransport;
+	eastl::unique_ptr<Texture3D> weatherAmbientResponse, weatherAmbientHistory, weatherAmbientBoundary, weatherAmbientRadiance;
 	uint32_t weatherAmbientUpdates = 0;
 	bool weatherAmbientValid = false;
-	winrt::com_ptr<ID3D11ComputeShader> csWeatherAmbientSlices = nullptr;
+	winrt::com_ptr<ID3D11ComputeShader> csWeatherAmbientSlices, csWeatherAmbientBoundary, csWeatherAmbientResolve;
 	winrt::com_ptr<ID3D11ComputeShader> csWeatherLightSlices, csWeatherLightReproject;
 	static constexpr uint32_t kWeatherSunSlices = 32;
 	static constexpr uint32_t kWeatherSlicesPerFrame = kWeatherSunSlices / 12;
@@ -402,7 +432,6 @@ struct PhysicalSky final : public Feature
 	std::string weatherLightWorldspace;
 	eastl::unique_ptr<Texture2D> texCloudShadowMean = nullptr;
 	eastl::unique_ptr<Texture3D> texProjectedAPShadow;
-	winrt::com_ptr<ID3D11ComputeShader> csIntegrateProjectedAPShadow;
 	uint32_t projectedAPShadowFrame = UINT32_MAX;
 
 	// ImGui::Image cannot sample a cubemap or a volume texture, so those are shown
@@ -413,6 +442,9 @@ struct PhysicalSky final : public Feature
 	TexturePreview texturePreview;
 	std::array<bool, 2> showCloudWeatherPreview{};
 	std::array<int, 2> cloudWeatherPreviewChannel{};
+	bool previewCloudColumns = true;
+	bool previewMiddleMaterial = false;
+	bool previewMiddleFar = false;
 	void DrawDebugCloudTexture(ID3D11ShaderResourceView* srv, const char* id, const char* label, float scale, bool scalar = false);
 	ID3D11ShaderResourceView* GetDebugCubeFaceSrv(Texture2D* a_texture);
 	ID3D11ShaderResourceView* GetDebugVolumeSliceSrv(ID3D11ShaderResourceView* a_srv, eastl::unique_ptr<Texture2D>& a_target);
@@ -424,10 +456,28 @@ struct PhysicalSky final : public Feature
 	winrt::com_ptr<ID3D11ShaderResourceView> cloudAdjustmentLutSrv = nullptr;
 	winrt::com_ptr<ID3D11ShaderResourceView> importedShapeNoiseSrv = nullptr;
 	winrt::com_ptr<ID3D11ShaderResourceView> weatherWorleySrv, weatherProfilesSrv, weatherCurlSrv;
+	winrt::com_ptr<ID3D11ShaderResourceView> convectiveTransportSrv;
 	winrt::com_ptr<ID3D11ShaderResourceView> importedAdjustmentLutSrv = nullptr;
 	CloudNoiseGenerator cloudNoiseGenerator;
 	TextureManager cloudTextures{ "Cloud Map" };
 	CloudWeatherManager weatherMap;
+	// Preserve the visible generation recipe when Skyrim forces a new weather
+	// without its ordinary transition, including a second switch during a fade.
+	struct WeatherScene
+	{
+		CloudWeatherSettings low;
+		MidCloudSettings middle;
+		LowCloudSettings layer;
+	};
+	WeatherScene shownWeather, weatherFadeSource;
+	bool weatherSceneValid = false;
+	double weatherFadeStart = -1.0;
+	uint32_t weatherSceneId{};
+	float weatherSceneProgress{};
+	void UpdateWeatherScene(bool settingsChanged);
+	const MidCloudSettings& VisibleMiddle() const { return weatherFadeStart >= 0.0 ? shownWeather.middle : settings.cloudLayer.middle; }
+	const LowCloudSettings& VisibleLow() const { return weatherFadeStart >= 0.0 ? shownWeather.layer : settings.cloudLayer.low; }
+	const CloudWeatherSettings& VisibleWeather() const { return weatherFadeStart >= 0.0 ? shownWeather.low : settings.cloudWeather; }
 	CirrusMapManager cirrusMapManager;
 	MidCloudMapManager midCloudMapManager;
 
@@ -459,7 +509,7 @@ struct PhysicalSky final : public Feature
 		float weatherBaseTopAltitude;
 		float weatherStormTopAltitude;
 		float cloudCurvatureRadius;
-		float weatherWorldScale;
+		float weatherBaseDeltaMeters;
 
 		float shadowVolumeBottom;
 		float shadowVolumeTop;
@@ -508,15 +558,15 @@ struct PhysicalSky final : public Feature
 		uint32_t voxelCount;
 		float2 voxelAltitude;
 		uint32_t skipShapeNoise;
-		uint32_t useVoxelNoise;
-		float2 noisePadding;  // Previous curvature radius, weather-history refresh weight.
+		uint32_t useVoxelNoise;  // Bitflags: MidFlagValid/FinitePaint/HasVirga/HasVoxelNoise
+		float2 noisePadding;     // Previous curvature radius, weather-history refresh weight.
 		float4 middleLayer;
-		float4 middleShape;
+		float4 middleNearWindow;
 		std::array<float4, kCloudMsCalibrationSize> msCalibration;
-		float4 middleCells;
-		float4 middleBands;
-		float4 middleBandShape;
-		uint32_t cloudTraceScale;
+		float4 middleFarWindow;
+		float4 middleWindAndFlags;
+		float4 middleOptics;
+		uint32_t weatherLightingPadding{};
 		uint32_t updateAmbientMip;
 		float stormExtinction;
 		float stratusExtinction;
@@ -527,17 +577,25 @@ struct PhysicalSky final : public Feature
 		float4 weatherLightGrid;
 		float4 weatherPreviousLightGrid;
 		float baseHeightVariation;
-		float weatherProceduralWeight;
+		float transportPhase;
 		uint32_t finiteCloudWeather;
 		uint32_t cloudCascadeShadows;
+		float2 upperCloudCorona;
+		float2 middleFilamentAxis;
+		float2 columnOriginUV;
+		float2 columnFrequency;
+		float2 profileOriginUV;
+		float regionalViewRange, padding{};
 	};
 	static_assert(offsetof(VolumetricCloudCB, usePerformanceCloudSteps) == 1264);
 	static_assert(offsetof(VolumetricCloudCB, weatherLightGrid) == 1280);
 	static_assert(offsetof(VolumetricCloudCB, baseHeightVariation) == 1312);
-	static_assert(offsetof(VolumetricCloudCB, weatherProceduralWeight) == 1316);
+	static_assert(offsetof(VolumetricCloudCB, transportPhase) == 1316);
 	static_assert(offsetof(VolumetricCloudCB, finiteCloudWeather) == 1320);
 	static_assert(offsetof(VolumetricCloudCB, cloudCascadeShadows) == 1324);
-	static_assert(sizeof(VolumetricCloudCB) == 1328);
+	static_assert(offsetof(VolumetricCloudCB, upperCloudCorona) == 1328);
+	static_assert(offsetof(VolumetricCloudCB, columnOriginUV) == 1344);
+	static_assert(sizeof(VolumetricCloudCB) == 1376);
 	static_assert(offsetof(VolumetricCloudCB, dirlightDir) == 48);
 	static_assert(offsetof(VolumetricCloudCB, previousCamera) == 64);
 	static_assert(offsetof(VolumetricCloudCB, weatherFrequency) == 128);
@@ -547,12 +605,13 @@ struct PhysicalSky final : public Feature
 	static_assert(offsetof(VolumetricCloudCB, previousViewProj) == 272);
 	static_assert(offsetof(VolumetricCloudCB, lowCloudPhase) == 336);
 	static_assert(offsetof(VolumetricCloudCB, stormCount) == 352);
+	static_assert(offsetof(VolumetricCloudCB, skipShapeNoise) == 368);
 	static_assert(offsetof(VolumetricCloudCB, middleLayer) == 384);
 	static_assert(offsetof(VolumetricCloudCB, msCalibration) == 416);
-	static_assert(offsetof(VolumetricCloudCB, middleCells) == 1200);
-	static_assert(offsetof(VolumetricCloudCB, middleBands) == 1216);
-	static_assert(offsetof(VolumetricCloudCB, middleBandShape) == 1232);
-	static_assert(offsetof(VolumetricCloudCB, cloudTraceScale) == 1248);
+	static_assert(offsetof(VolumetricCloudCB, middleFarWindow) == 1200);
+	static_assert(offsetof(VolumetricCloudCB, middleWindAndFlags) == 1216);
+	static_assert(offsetof(VolumetricCloudCB, middleOptics) == 1232);
+	static_assert(offsetof(VolumetricCloudCB, updateAmbientMip) == 1252);
 	eastl::unique_ptr<ConstantBuffer> volCloudCb = nullptr;
 	eastl::unique_ptr<ConstantBuffer> cloudDispatchCb;
 	eastl::unique_ptr<Texture2D> texVolStormMotion, texVolCubeStormMotion;
@@ -568,7 +627,10 @@ struct PhysicalSky final : public Feature
 	eastl::unique_ptr<ConstantBuffer> cloudAmbientVolumeCB = nullptr;
 	uint32_t volFrameIndex = 0;
 	bool volMainHistoryValid = false;
-	bool cloudWeatherChanged = false;
+	bool volLightningMaskDirty = false;
+	bool cloudSettingsChanged = false;
+	uint64_t lowTransportMapRevision = 0;
+	uint64_t middleTransportMapRevision = 0;
 	bool volHistoryUnifiedMedium = false;
 	float2 volHistoryFrameDim = {};
 	float volHistoryCurvatureRadius = 0.f;
@@ -576,12 +638,14 @@ struct PhysicalSky final : public Feature
 	{
 		std::array<double, 2> lowOffset = {};
 		std::array<double, 2> highOffset = {};
+		std::array<double, 2> middleOffset = {};
 		double phase = 0.0;
 		float disturbance = 0.f;
 		double stormTime = 0.0;
 	};
 	CloudWindState volWind;
 	CloudWindState volHistoryWind;
+	float TransportPhase() const { return convectiveTransportSrv ? static_cast<float>(std::fmod(volWind.phase, 1.0)) : -1.f; }
 	float4x4 volHistoryViewProj = {};
 	float3 volHistoryCamera = {};
 	std::string volCloudSettingsKey;
@@ -601,19 +665,21 @@ struct PhysicalSky final : public Feature
 	{
 		float4 field;       // frequency X/Y, base altitude (m), top altitude (m)
 		float4 cameraSpan;  // camera X/Y (m), weather span X/Y (m)
-		float4 shape;       // base and storm tops (m), world scale
+		float4 shape;       // ordinary and storm bases (m), convective transport phase, base fade (m)
 		float4 extinction;  // stratus, cumulus, and cumulonimbus peak extinction per metre
 		float4 wind;        // wind offset in metres, NVDF erosion, base height variation in metres
-		float proceduralWeight;
+		uint32_t skipShapeNoise;
 		uint32_t finiteCloudWeather;
-		float padding[2]{};
+		float2 columnOriginUV;
+		float2 columnFrequency;
+		float2 profileOriginUV;
 	};
-	static_assert(sizeof(CloudCrossSectionCB) == 96);
+	static_assert(sizeof(CloudCrossSectionCB) == 112);
 
 	winrt::com_ptr<ID3D11ComputeShader> csVolMainView = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> csUpperView = nullptr, csUpperSunDepth = nullptr;
 	eastl::unique_ptr<Texture2D> texUpperSunDepth;
-	static constexpr uint32_t kMiddleBoundsSize = 32, kMiddleBoundsLevels = 6;
+	static constexpr uint32_t kMiddleBoundsSize = 64, kMiddleBoundsLevels = 7;
 	eastl::unique_ptr<Texture2D> texMiddleBounds;
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, kMiddleBoundsLevels> middleBoundsSrvs;
 	std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, kMiddleBoundsLevels> middleBoundsUavs;
@@ -623,13 +689,17 @@ struct PhysicalSky final : public Feature
 	bool middleBoundsDirty = true;
 	struct WeatherViewShaders
 	{
-		winrt::com_ptr<ID3D11ComputeShader> general, baseOnly, bounds;
-		winrt::com_ptr<ID3D11ComputeShader> baseOnlyQuality, boundsQuality;
+		winrt::com_ptr<ID3D11ComputeShader> general, bounds, columns, columnsSelected, columnsCached, profiles, unlit;
+		winrt::com_ptr<ID3D11ComputeShader> columnsGuided, buildGuide, dilateGuide;
+		winrt::com_ptr<ID3D11ComputeShader> mixedGuided, buildMixedGuide;
 	};
 	WeatherViewShaders weatherViewShaders;
+	winrt::com_ptr<ID3D11ComputeShader> csWeatherViewArguments;
+	std::unique_ptr<Buffer> weatherViewArguments;
+	eastl::unique_ptr<Texture3D> weatherViewGuideRaw, weatherViewGuide;
 	winrt::com_ptr<ID3D11ComputeShader> csWeatherProfileBounds, csWeatherCloudBounds;
 	eastl::unique_ptr<Texture2D> texWeatherProfileBounds, texWeatherCloudBounds;
-	std::array<float, 6> cloudWeatherBoundsKey{};
+	std::array<float, 7> cloudWeatherBoundsKey{};
 	bool weatherProfileBoundsValid = false;
 	bool cloudWeatherBoundsValid = false;
 	winrt::com_ptr<ID3D11ComputeShader> csStormTiles = nullptr;
@@ -637,6 +707,7 @@ struct PhysicalSky final : public Feature
 	winrt::com_ptr<ID3D11ComputeShader> csVolMainSingleVolcanic;
 	winrt::com_ptr<ID3D11ComputeShader> csVoxelView, csVoxelViewSingle, csVolCubemapVoxel, csVolShadowVoxel, csVoxelLighting;
 	winrt::com_ptr<ID3D11ComputeShader> csVolFilter, csVolFilterWide, csVolFilterWideFast;
+	winrt::com_ptr<ID3D11ComputeShader> csVolReprojectClear, csVolReprojectFastClear;
 	winrt::com_ptr<ID3D11ComputeShader> csVolReproject, csVolReprojectFast;
 	winrt::com_ptr<ID3D11ComputeShader> csVolCubeReproject = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> csVolShadowVolume = nullptr;
@@ -648,6 +719,7 @@ struct PhysicalSky final : public Feature
 	winrt::com_ptr<ID3D11ComputeShader> csCloudAmbientReduce;
 
 	winrt::com_ptr<ID3D11SamplerState> sampTileable = nullptr;
+	winrt::com_ptr<ID3D11SamplerState> sampCirrus = nullptr;
 
 	// Volumetric cloud methods
 	enum class VolumetricCloudPass
@@ -666,6 +738,7 @@ struct PhysicalSky final : public Feature
 	void CompileVolumetricShaders();
 	/// Rebuild the conservative view bounds for the current weather map and layer altitudes.
 	bool UpdateWeatherCloudBounds(const VolumetricCloudCB& a_cloudData);
+	/// Creates transient view records on demand. The fused trace remains available on failure.
 	Util::AsyncShaderSet shaders;  ///< Every Physical Sky shader; compiled off the render thread.
 	bool baseShadersQueued = false;
 	bool volumetricShadersQueued = false;
@@ -679,6 +752,28 @@ struct PhysicalSky final : public Feature
 	CloudStormManager cloudStormManager;
 	VoxelCloudManager voxelCloudManager;
 	void RenderVolumetricClouds(VolumetricCloudPass a_pass);
+	float3 ResolveCloudLightDirection() const;
+	VolumetricCloudCB BuildVolumetricCloudCB(const float3& a_cloudLightDir, const float2& a_frameDim, uint32_t a_lowW, uint32_t a_lowH,
+		const MidCloudTextureSet& a_middleTextures, bool a_renderCirrus, ID3D11ShaderResourceView* a_voxelNoise,
+		float4& a_outAmbientPhase);
+	struct WeatherLightPlan
+	{
+		bool rebuildSun = false;
+		bool reprojectSun = false;
+		bool rebuildAmbient = false;
+	};
+	WeatherLightPlan PlanWeatherLightUpdate(VolumetricCloudCB& a_cloudData, const float3& a_cloudLightDir, bool a_mainView, bool a_updateAmbient);
+	void UpdateWeatherLightVolumes(const VolumetricCloudCB& a_cloudData, const float3& a_cloudLightDir, const WeatherLightPlan& a_plan, bool a_updateAmbient);
+	void InvalidateWeatherSunColumns();
+	std::array<ID3D11ShaderResourceView*, 2> UpdateWeatherSunColumns(const VolumetricCloudCB& a_cloudData, bool a_enable);
+	void UpdateCloudAmbientVolumes(const std::array<ID3D11ShaderResourceView*, 12>& a_srvs, ID3D11ShaderResourceView* a_ambientShSrv, bool a_updateAmbient);
+	void RenderCloudShadowPass(const VolumetricCloudCB& a_cloudData, const float3& a_cloudLightDir, bool a_voxelActive);
+	void RenderMainCloudView(const VolumetricCloudCB& a_cloudData, const float3& a_cloudLightDir, uint32_t a_renderW, uint32_t a_renderH,
+		uint32_t a_lowW, uint32_t a_lowH, bool a_stormActive, bool a_renderCirrus, int a_blurRadius,
+		const float4& a_ambientPhase, const std::array<ID3D11ShaderResourceView*, 12>& a_srvs, ID3D11ShaderResourceView* a_ambientShSrv,
+		ID3D11ShaderResourceView* a_columns, ID3D11ShaderResourceView* a_cloudBody, std::array<ID3D11ShaderResourceView*, 3>& a_outputSrvs);
+	void RenderCloudCubemap(bool a_voxelActive);
+	void UnbindVolumetricCloudPass(const std::array<ID3D11ShaderResourceView*, 3>& a_outputSrvs);
 	/// Rebuilds the low-cloud slab preview used by DrawCloudLayerProfile().
 	void RenderCloudCrossSection();
 	void GenerateSkyTail();

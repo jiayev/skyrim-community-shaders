@@ -1,0 +1,98 @@
+#ifndef PHYSICAL_SKY_CLOUD_BODY_HLSLI
+#define PHYSICAL_SKY_CLOUD_BODY_HLSLI
+
+// The cubic spline reaches up to two adjacent texels across a bounds-tile face.
+static const uint CloudColumnFilterPadding = 2u;
+
+struct CloudColumnFilter
+{
+	float2 lowUV;
+	float2 highUV;
+	float2 highWeight;
+};
+
+CloudColumnFilter MakeCloudColumnFilter(float2 uv, uint2 size)
+{
+	const float2 inverseSize = rcp(max(float2(size), 1.0));
+	const float2 texel = uv * size - 0.5;
+	const float2 f = frac(texel);
+	const float2 t = 1.0 - f;
+	const float2 outerLow = t * t * t * (1.0 / 6.0);
+	const float2 outerHigh = f * f * f * (1.0 / 6.0);
+	const float2 innerLow = 2.0 / 3.0 - f * f * (1.0 - 0.5 * f);
+	const float2 lowWeight = outerLow + innerLow;
+	const float2 highWeight = 1.0 - lowWeight;
+
+	// Pair adjacent spline weights so four hardware bilinear samples
+	// reconstruct the sixteen texels. Clamp the pairs at finite map edges.
+	const float2 center = floor(texel) + 0.5;
+	const float2 first = 0.5 * inverseSize;
+	CloudColumnFilter filter;
+	filter.lowUV = clamp((center - outerLow / lowWeight) * inverseSize, first, 1.0 - first);
+	filter.highUV = clamp((center + 1.0 + outerHigh / highWeight) * inverseSize, first, 1.0 - first);
+	filter.highWeight = highWeight;
+	return filter;
+}
+
+float4 SampleCloudColumnMoments(Texture2D<float4> field, SamplerState state, CloudColumnFilter filter)
+{
+	const float4 low = lerp(field.SampleLevel(state, filter.lowUV, 0),
+		field.SampleLevel(state, float2(filter.highUV.x, filter.lowUV.y), 0), filter.highWeight.x);
+	const float4 high = lerp(field.SampleLevel(state, float2(filter.lowUV.x, filter.highUV.y), 0),
+		field.SampleLevel(state, filter.highUV, 0), filter.highWeight.x);
+	return lerp(low, high, filter.highWeight.y);
+}
+
+// Sixty-three samples of retained updraft air and a conservative height bound.
+static const uint BodyLevels = 63u;
+static const float BodyHeight = 5700.0;
+static const float BodyMaxLift = 520.0;
+static const uint WeatherHasBody = 8u;
+
+uint2 BodyTile(uint level, uint width) { return uint2(level & 7u, level >> 3u) * width; }
+
+// Concentrate vertical samples near the condensation level, where shallow
+// clouds can occupy just a few hundred metres.
+float BodySampleHeight(float index)
+{
+	const float u = index / BodyLevels;
+	return 0.5 * BodyHeight * u * (1.0 + u);
+}
+
+float BodySampleIndex(float z)
+{
+	return 0.5 * BodyLevels * (sqrt(1.0 + 8.0 * max(z, 0.0) / BodyHeight) - 1.0) - 0.5;
+}
+
+float CloudBodyResolution(float2 span, uint width)
+{
+	return 1.0 - smoothstep(320.0, 700.0, max(span.x, span.y) / width);
+}
+
+// Zero extension across the half-texel rim of the published inlet.
+float4 ReadCloudSource(Texture2D<float4> field, SamplerState state, float2 uv)
+{
+	uint2 size;
+	field.GetDimensions(size.x, size.y);
+	const float2 fade = saturate(min(uv, 1.0 - uv) * (2.0 * size));
+	return SampleCloudColumnMoments(field, state, MakeCloudColumnFilter(uv, size)) * (fade.x * fade.y);
+}
+
+float CloudSourceActivity(float4 column, float invFootprint, float depth)
+{
+	const float billow = column.z * invFootprint;
+	const float headroom = BodyHeight * column.w * invFootprint;
+	return smoothstep(0.30, 0.60, billow) * smoothstep(0.0, max(8.0, 0.08 * depth), headroom);
+}
+
+// RGB encodes upstream displacement in units of the periodic simulation
+// domain. Interpolate time separately from the 32 vertical slices per frame.
+float4 ReadConvectiveAir(Texture3D<float4> air, SamplerState wrapSampler, float2 xy, float level, float phase)
+{
+	const float frame = 24.0 * frac(phase);
+	const float4 a = air.SampleLevel(wrapSampler, float3(xy, (floor(frame) + level) / 24.0), 0);
+	const float4 b = air.SampleLevel(wrapSampler, float3(xy, (fmod(floor(frame) + 1.0, 24.0) + level) / 24.0), 0);
+	return lerp(a, b, frac(frame));
+}
+
+#endif

@@ -6,14 +6,14 @@ cbuffer VoxelViewDispatch : register(b3) { uint4 VoxelScreenRect; };
 
 // Both integrals represent the same full-resolution checkerboard pixel.
 // Composite before the shared temporal reconstruction, without spatial upsampling.
-void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
+void StoreVoxelCloudSample(uint2 tid, float3 voxelRadiance, float voxelTransmission, float voxelDepth)
 {
-	const float voxelTransmission = 1.0 - saturate(voxelColor.a);
+	const float voxelOpacity = 1.0 - voxelTransmission;
 	const float ndfTransmission = TexVolLowTr[tid];
 	const float4 ndfColor = TexVolLowLum[tid];
 	float4 metadata = TexVolLowAux[tid];
 	float voxelFront = 1.0;
-	[branch] if (voxelColor.a > 0.0 && ndfTransmission < 1.0)
+	[branch] if (voxelOpacity > 0.0 && ndfTransmission < 1.0)
 	{
 		// These are integral centroids, not surfaces. Blend the two layer orders
 		// near equal depths; do not switch the entire cloud on a depth comparison.
@@ -24,7 +24,7 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 	}
 	const float voxelVisibility = lerp(ndfTransmission, 1.0, voxelFront);
 	const float ndfVisibility = lerp(1.0, voxelTransmission, voxelFront);
-	const float voxelWeight = voxelColor.a * voxelVisibility;
+	const float voxelWeight = voxelOpacity * voxelVisibility;
 	const float ndfWeight = (1.0 - ndfTransmission) * ndfVisibility;
 	precise float depthWeight = voxelWeight + ndfWeight;
 	metadata.x = depthWeight > 0.0 ?
@@ -33,7 +33,7 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 	metadata.zw *= ndfVisibility;
 	const float transmission = ndfTransmission * voxelTransmission;
 	RWTexTr[tid] = transmission;
-	RWTexLum[tid] = float4(min(voxelVisibility * voxelColor.rgb + ndfVisibility * ndfColor.rgb, 65504.0), 1.0 - transmission);
+	RWTexLum[tid] = float4(min(voxelVisibility * voxelRadiance + ndfVisibility * ndfColor.rgb, 65504.0), 1.0 - transmission);
 	RWTexAux[tid] = metadata;
 	// The local-motion channel also owns static NVDF: zero displacement, with
 	// its opacity preventing NDF wind, shear and curvature motion from moving it.
@@ -48,14 +48,14 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 	if (any(tid >= uint2(info.lowFrameDim)))
 		return;
 	if (any(tid < VoxelScreenRect.xy) || any(tid >= VoxelScreenRect.zw)) {
-		StoreVoxelCloudSample(tid, 0.0, 0.0);
+		StoreVoxelCloudSample(tid, 0.0, 1.0, 0.0);
 		return;
 	}
 	const uint2 pixel = CloudTracePixel(tid);
 	const float3 direction = CloudScreenRay(pixel);
 	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
 	// Depth belongs to this phase's ray, not a min/max neighbour in the tile.
-	const float deviceDepth = CloudSceneDeviceDepth(pixel, 1u);
+	const float deviceDepth = TexDepth[pixel];
 	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? info.rayMarchRange :
 	                                                        SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
 	const float rangeEnd = sceneDistance;
@@ -63,10 +63,10 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 	float2 interval = CloudVoxelInterval(eye, direction, cursor, true);
 	[branch] if (min(interval.y, rangeEnd) <= interval.x)
 	{
-		StoreVoxelCloudSample(tid, 0.0, 0.0);
+		StoreVoxelCloudSample(tid, 0.0, 1.0, 0.0);
 		return;
 	}
-	const float phase = ApplyCloudForwardPeakOcclusion(CloudLowPhase(direction));
+	const float phase = CloudLowPhase(direction);
 #	ifdef CLOUD_VOXEL_SINGLE
 	// A single placement's reference width/material are constant along the ray.
 	// Fetch the existing calibration once; height, density and attenuation are
@@ -86,7 +86,7 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 	float3 radiance = 0.0;
 	float transmission = 1.0, depthSum = 0.0, weightSum = 0.0;
 	// Selecting the next box also skips gaps between independent placements.
-	CLOUD_VOXEL_INSTANCE_LOOP for (uint region = 0u; region < CloudVoxelCount() && transmission > CloudViewTransmissionCutoff; ++region)
+	CLOUD_VOXEL_INSTANCE_LOOP for (uint region = 0u; region < CloudVoxelCount() && transmission > CloudStoredTransmissionCutoff; ++region)
 	{
 		if (region != 0u)
 			interval = CloudVoxelInterval(eye, direction, cursor, true);
@@ -94,7 +94,7 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 		if (end <= interval.x)
 			break;
 		float distance = interval.x;
-		[loop] while (distance < end && transmission > CloudViewTransmissionCutoff)
+		[loop] while (distance < end && transmission > CloudStoredTransmissionCutoff)
 		{
 			uint2 occupied;
 			const float step = min(CloudVoxelStep(eye + direction * distance, distance, 0.0, occupied), end - distance);
@@ -107,6 +107,11 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 					context.ndf.voxelBlend = 1.0;
 					const float opticalDepth = step * GAME_UNIT_TO_M * density;
 					const float stepTransmission = exp(-opticalDepth);
+					if (transmission <= CloudScatteringCutoff) {
+						transmission *= stepTransmission;
+						distance += step;
+						continue;
+					}
 					const float opacity = CloudOpacity(opticalDepth);
 					const float depthWeight = transmission * opacity;
 					depthSum += depthWeight * (distance + 0.5 * step);
@@ -133,8 +138,7 @@ void StoreVoxelCloudSample(uint2 tid, float4 voxelColor, float voxelDepth)
 		}
 		cursor = interval.y;
 	}
-	const float opacity = 1.0 - transmission;
-	StoreVoxelCloudSample(tid, float4(min(radiance, 65504.0), opacity),
+	StoreVoxelCloudSample(tid, min(radiance, 65504.0), transmission,
 		weightSum > 0.0 ? EncodeCloudDepth(depthSum / weightSum) : 0.0);
 }
 #endif

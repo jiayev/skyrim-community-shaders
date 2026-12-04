@@ -473,13 +473,19 @@ SceneWidgetBinding::Guard::Guard(const char* a_label, const Value& a_value, Gutt
 	label(a_label), value(a_value), policy(a_policy)
 {
 	assert(value.data && "intercepted widget bound a null address");
-	valueSize = ValueSize(value);
-	assert(valueSize <= sizeof(ValueStorage::bytes));
-	if (!value.data || valueSize == 0 || valueSize > sizeof(ValueStorage::bytes))
-		return;
-
-	// Captured before any early return, so entry creation always has the base value to restore.
-	std::memcpy(preCall.bytes, value.data, valueSize);
+	const bool isBlend = value.kind == Kind::Blend;
+	if (isBlend) {
+		if (!value.data)
+			return;
+		blendPreCall = *static_cast<const SceneBlend*>(value.data);
+	} else {
+		valueSize = ValueSize(value);
+		assert(valueSize <= sizeof(ValueStorage::bytes));
+		if (!value.data || valueSize == 0 || valueSize > sizeof(ValueStorage::bytes))
+			return;
+		// Captured before any early return, so entry creation always has the base value to restore.
+		std::memcpy(preCall.bytes, value.data, valueSize);
+	}
 
 	const auto* context = SceneWidgetInterceptor::GetArmedContext();
 	if (!context)
@@ -511,7 +517,8 @@ SceneWidgetBinding::Guard::Guard(const char* a_label, const Value& a_value, Gutt
 		state = State::Unbound;
 		identity.featureShortName = std::string{ metadata->featureShortName };
 		metadata = nullptr;
-		OpenDisabled();
+		if (!isBlend)
+			OpenDisabled();
 		return;
 	}
 
@@ -526,7 +533,8 @@ SceneWidgetBinding::Guard::Guard(const char* a_label, const Value& a_value, Gutt
 	if (components.empty()) {
 		// A scene setting this context cannot hold, e.g. a non-transitionable one under time of day.
 		state = State::Unavailable;
-		OpenDisabled();
+		if (!isBlend)
+			OpenDisabled();
 		return;
 	}
 
@@ -543,9 +551,10 @@ SceneWidgetBinding::Guard::Guard(const char* a_label, const Value& a_value, Gutt
 			BindDisplayValue();
 		}
 	}
-	PushCompensatedItemWidth();
+	if (!isBlend)
+		PushCompensatedItemWidth();
 
-	if (state == State::Paused)
+	if (!isBlend && state == State::Paused)
 		OpenDisabled();
 	if (mixedAcrossPeriods && value.kind == Kind::Bool) {
 		// Only Checkbox honours the flag; every other kind gets the tinted gutter instead.
@@ -572,6 +581,8 @@ void* SceneWidgetBinding::Guard::Raw()
 
 const void* SceneWidgetBinding::Guard::BoundData() const
 {
+	if (value.kind == Kind::Blend)
+		return boundToHolding ? static_cast<const void*>(&blendHolding) : value.data;
 	return boundToHolding ? static_cast<const void*>(holding.bytes) : value.data;
 }
 
@@ -588,6 +599,11 @@ int* SceneWidgetBinding::Guard::Int()
 float* SceneWidgetBinding::Guard::Float()
 {
 	return static_cast<float*>(Raw());
+}
+
+SceneBlend* SceneWidgetBinding::Guard::Blend()
+{
+	return static_cast<SceneBlend*>(Raw());
 }
 
 void SceneWidgetBinding::Guard::ResolveComponents()
@@ -645,7 +661,8 @@ void SceneWidgetBinding::Guard::BindBaseline()
 		CaptureNextItemWidth();
 		DrawBaselineGutter();
 	}
-	PushCompensatedItemWidth();
+	if (value.kind != Kind::Blend)
+		PushCompensatedItemWidth();
 }
 
 SceneWidgetBinding::BaselineLayer SceneWidgetBinding::Guard::ResolveBaselineLayer() const
@@ -913,9 +930,15 @@ bool SceneWidgetBinding::Guard::EnsureEntries(bool a_deferSave)
 	// AddContextSetting may snapshot the feature as its base, so an edit an unbound widget already wrote
 	// into the member is undone for the call. A holding-bound widget never touched it.
 	ValueStorage live;
+	SceneBlend liveBlend;
 	if (!boundToHolding) {
-		std::memcpy(live.bytes, value.data, valueSize);
-		std::memcpy(value.data, preCall.bytes, valueSize);
+		if (value.kind == Kind::Blend) {
+			liveBlend = *static_cast<SceneBlend*>(value.data);
+			*static_cast<SceneBlend*>(value.data) = blendPreCall;
+		} else {
+			std::memcpy(live.bytes, value.data, valueSize);
+			std::memcpy(value.data, preCall.bytes, valueSize);
+		}
 	}
 
 	bool added = false;
@@ -927,8 +950,12 @@ bool SceneWidgetBinding::Guard::EnsureEntries(bool a_deferSave)
 		added = added || created.has_value();
 	});
 
-	if (!boundToHolding)
-		std::memcpy(value.data, live.bytes, valueSize);
+	if (!boundToHolding) {
+		if (value.kind == Kind::Blend)
+			*static_cast<SceneBlend*>(value.data) = liveBlend;
+		else
+			std::memcpy(value.data, live.bytes, valueSize);
+	}
 
 	// Insertion renumbers the entries behind it, so nothing may reuse the indices resolved earlier.
 	if (added)
@@ -947,15 +974,22 @@ void SceneWidgetBinding::Guard::BindDisplayValue()
 void SceneWidgetBinding::Guard::StoreHoldingValue()
 {
 	// An address the scene leaves alone reads its base straight from the member.
-	std::memcpy(holding.bytes, value.data, valueSize);
+	void* storage = nullptr;
+	if (value.kind == Kind::Blend) {
+		blendHolding = *static_cast<const SceneBlend*>(value.data);
+		storage = &blendHolding;
+	} else {
+		std::memcpy(holding.bytes, value.data, valueSize);
+		storage = holding.bytes;
+	}
 
 	const auto entries = SceneSettingsManager::GetSingleton()->GetContextEntries(contextId);
 	for (const auto& component : components) {
 		const auto index = DisplayEntry(component);
 		if (index && *index < entries.size())
-			WriteComponent(holding.bytes, component, entries[*index].value);
+			WriteComponent(storage, component, entries[*index].value);
 		else if (const auto* fallback = ResolveFallbackValue(component))
-			WriteComponent(holding.bytes, component, *fallback);
+			WriteComponent(storage, component, *fallback);
 	}
 }
 
@@ -976,6 +1010,11 @@ const json* SceneWidgetBinding::Guard::ResolveFallbackValue(const Component& a_c
 
 void SceneWidgetBinding::Guard::WriteComponent(void* a_storage, const Component& a_component, const json& a_stored) const
 {
+	if (value.kind == Kind::Blend) {
+		if (SceneBlend::IsValid(a_stored))
+			*static_cast<SceneBlend*>(a_storage) = a_stored.get<SceneBlend>();
+		return;
+	}
 	if (value.kind == Kind::Bool) {
 		if (a_stored.is_boolean())
 			*static_cast<bool*>(a_storage) = a_stored.get<bool>();
@@ -1008,6 +1047,9 @@ json SceneWidgetBinding::Guard::ReadEditedValue(const Component& a_component) co
 	// The edit landed wherever the control was bound, which is not the caller's storage once the
 	// member was carrying another layer's value.
 	const auto* edited = BoundData();
+
+	if (value.kind == Kind::Blend)
+		return json(*static_cast<const SceneBlend*>(edited));
 
 	if (value.kind == Kind::Bool) {
 		// A checkbox over an int-backed member (uint flags cast to bool*) persists as an integer, or
@@ -1053,7 +1095,12 @@ std::string SceneWidgetBinding::Guard::DescribeStoredValue() const
 			continue;
 		if (!description.empty())
 			description += ", ";
-		description += entries[*index].value.dump();
+		if (value.kind == Kind::Blend && SceneBlend::IsValid(entries[*index].value)) {
+			const auto count = entries[*index].value["states"].size();
+			description += count == 1 ? "1 weather state" : std::format("{} blended states", count);
+		} else {
+			description += entries[*index].value.dump();
+		}
 	}
 	return description;
 }
@@ -1162,10 +1209,14 @@ void SceneWidgetBinding::Guard::EnableOverride()
 		ForgetEntries();
 	}
 	if (state == State::Absent || state == State::Overwritten || state == State::Deleted) {
-		// Enabling captures the feature's current value as the override.
+		// Enabling captures the displayed value as the override.
 		// An aggregate fanned over six periods is 24 entries, so it saves once, not per entry.
-		if (EnsureEntries(true))
-			manager->SaveAllUserSettings();
+		if (EnsureEntries(true)) {
+			if (value.kind == Kind::Blend)
+				manager->UpdateContextEntryValues(contextId, BuildEntryValueUpdates(), false);
+			else
+				manager->SaveAllUserSettings();
+		}
 		return;
 	}
 	if (state != State::Paused)
@@ -1508,7 +1559,7 @@ void SceneWidgetBinding::Guard::SetTombstoned(bool a_tombstoned)
 	});
 }
 
-bool SceneWidgetBinding::Guard::Finish(bool a_changed)
+bool SceneWidgetBinding::Guard::Finish(bool a_changed, const ImGuiLastItemData* a_headerItem)
 {
 	if (mixedFlagPushed) {
 		ImGui::PopItemFlag();
@@ -1519,6 +1570,11 @@ bool SceneWidgetBinding::Guard::Finish(bool a_changed)
 		disabledOpened = false;
 	}
 	PopCompensatedItemWidth();
+
+	// For compound sections (e.g. Blend TreeNode/CollapsingHeader), rebind LastItemData to the
+	// section header so hover tooltips, right-click menus and enable/reset gestures target the header.
+	if (a_headerItem)
+		ImGui::GetCurrentContext()->LastItemData = *a_headerItem;
 
 	// The main menu's pending "Go to" reveal; inert unless one is waiting
 	if (metadata && state == State::Baseline)
@@ -1563,8 +1619,19 @@ bool SceneWidgetBinding::Guard::Finish(bool a_changed)
 	}
 
 	// Read the drag state before the menu or the gutter becomes the current item.
-	const bool dragging = ImGui::IsItemActive();
-	const bool settled = ImGui::IsItemDeactivatedAfterEdit();
+	bool dragging = false;
+	bool settled = false;
+	if (a_headerItem) {
+		static std::map<ImGuiID, bool> sectionDragging;
+		const bool wasDragging = sectionDragging[a_headerItem->ID];
+		const bool anyActive = ImGui::IsAnyItemActive();
+		dragging = anyActive && (a_changed || wasDragging);
+		settled = wasDragging && !anyActive;
+		sectionDragging[a_headerItem->ID] = dragging;
+	} else {
+		dragging = ImGui::IsItemActive();
+		settled = ImGui::IsItemDeactivatedAfterEdit();
+	}
 
 	if (a_changed && state != State::Paused) {
 		commitDeferred = dragging;

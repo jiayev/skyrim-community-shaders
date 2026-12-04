@@ -50,26 +50,22 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	parameters, texturePath)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-	WeatherNoiseLayer,
-	noise, frequency, exponent, offset, range)
-
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CloudWeatherSettings,
-	coverage, cloudType, typeVariation, convection, layout, noise)
+	coverage, cloudType, typeVariation, convection, layout, noise, region)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	LowCloudSettings,
-	baseAltitude, worldScale, baseDepthScale, curvatureRadius, weatherSize, stratusExtinction, cumulusExtinction, stormExtinction, baseFadeMeters, baseHeightVariation, nvdfDetail)
+	baseAltitude, stormBaseAltitude, weatherSize, stratusExtinction, cumulusExtinction, stormExtinction, baseFadeMeters, baseHeightVariation, nvdfDetail)
 
 void to_json(nlohmann::json& j, const CirrusSettings& value)
 {
-	j = { { "enabled", value.enabled }, { "altitude", value.altitude }, { "uvSize", value.uvSize }, { "densityScale", value.densityScale }, { "weather", value.weather } };
+	j = { { "enabled", value.enabled }, { "altitude", value.altitude }, { "uvSize", value.uvSize }, { "densityScale", value.densityScale },
+		{ "coronaDiameter", value.coronaDiameter }, { "weather", value.weather } };
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	MidCloudSettings,
-	enabled, altitude, thickness, densityScale, uvSize, edgeSoftness,
-	cellFrequency, cellStrength, stratusCellStrength, warpStrength, detailScale, detailMode, heightPower, bands, weather)
+	enabled, densityScale, altitude, coverage, cloudForm, thicknessScale, coronaDiameter, nvdfDetail, weather)
 
 void from_json(const nlohmann::json& j, CirrusSettings& value)
 {
@@ -78,6 +74,7 @@ void from_json(const nlohmann::json& j, CirrusSettings& value)
 	value.altitude = j.value("altitude", value.altitude);
 	value.uvSize = j.value("uvSize", value.uvSize);
 	value.densityScale = j.value("densityScale", value.densityScale);
+	value.coronaDiameter = j.value("coronaDiameter", value.coronaDiameter);
 	if (j.contains("weather") && SceneBlend::IsValid(j["weather"]))
 		value.weather = j["weather"].get<SceneBlend>();
 }
@@ -104,6 +101,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CloudLayer,
+	curvatureRadius,
 	low,
 	middle,
 	cirrus,
@@ -172,7 +170,6 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	marchStepScale,
 	usePerformanceCloudSteps,
 	cloudBlurRadius,
-	cloudHalfResTrace,
 	cloudFastReconstruction,
 	cloudCascadeShadows,
 	cloudWeather,
@@ -537,6 +534,35 @@ void PhysicalSky::RestoreDefaultSettings()
 	sceneAerosolPicker = {};
 }
 
+namespace
+{
+	void MigrateSingleBaseWeather(const json& config, PhysicalSky::Settings& settings)
+	{
+		const auto layer = config.find("cloudLayer");
+		if (layer == config.end() || !layer->is_object())
+			return;
+		const auto low = layer->find("low");
+		if (low == layer->end() || (!low->contains("worldScale") && !low->contains("baseDepthScale")))
+			return;
+		if (!low->contains("baseAltitude"))
+			settings.cloudLayer.low.baseAltitude = 700.f;  // Default in the single-base format.
+		if (!low->contains("stormBaseAltitude"))
+			settings.cloudLayer.low.stormBaseAltitude = settings.cloudLayer.low.baseAltitude;
+		auto& weather = settings.cloudWeather;
+		const float type = std::clamp(weather.cloudType, -1.f, 1.f);
+		for (auto& state : weather.layout.states) {
+			try {
+				auto& value = state.at("value");
+				const auto layout = value.get<CloudWeatherLayout>();
+				if (!value.contains("towerGrowth"))
+					value["towerGrowth"] = layout.updraftOrganization * (1.f - layout.cellular) * std::clamp((type - .32f) / .21f, 0.f, 1.f);
+			} catch (const nlohmann::json::exception&) {
+				continue;
+			}
+		}
+	}
+}
+
 void PhysicalSky::LoadSettings(json& o_json)
 {
 	// The aerosol mixture, loading and humidity are authoring inputs: the value the shader reads and
@@ -548,6 +574,19 @@ void PhysicalSky::LoadSettings(json& o_json)
 	const auto loadedLoading = settings.aerosolLoading;
 	const auto loadedHumidity = settings.aerosolHumidity;
 	settings = o_json;
+	MigrateSingleBaseWeather(o_json, settings);
+	const auto layer = o_json.find("cloudLayer");
+	auto& radius = settings.cloudLayer.curvatureRadius;
+	if (layer == o_json.end() || !layer->contains("curvatureRadius")) {
+		radius = settings.planetRadius;
+		if (layer != o_json.end() && layer->contains("low")) {
+			const auto& low = layer->at("low");
+			// The previous low-cloud key stored twice the weather sphere radius.
+			if (low.contains("curvatureRadius") && low.at("curvatureRadius").is_number())
+				radius = 0.5f * low.at("curvatureRadius").get<float>();
+		}
+	}
+	radius = std::clamp(std::isfinite(radius) ? radius : 6360.f, 12.5f, 10000.f);
 	if (!o_json.contains("usePerformanceCloudSteps")) {
 		const auto legacySteps = o_json.find("useEveWeatherSteps");
 		if (legacySteps != o_json.end() && legacySteps->is_boolean())
@@ -1023,9 +1062,9 @@ void PhysicalSky::DrawCloudLayerProfile()
 {
 	const auto& low = settings.cloudLayer.low;
 	const auto& cirrus = settings.cloudLayer.cirrus;
-	const float2 altitudeKm = low.GetAltitudeRangeKm(weatherMap.HasConvection());
+	const float2 altitudeKm = low.GetAltitudeRangeKm();
 	const float cirrusKm = cirrus.GetAltitudeKm();
-	const auto middleAltitude = settings.cloudLayer.middle.GetAltitudeRange();
+	const auto middleAltitude = settings.cloudLayer.middle.GetAltitudeRange(settings.cloudWeather.region.strength);
 	const float scale = Util::GetUIScale();
 	const float width = ImGui::GetContentRegionAvail().x;
 	const float height = 184.0f * scale;
@@ -1170,6 +1209,21 @@ void PhysicalSky::SettingsWeatherEffects()
 
 void PhysicalSky::SettingsVolumetricClouds()
 {
+	if (!SceneWidgetInterceptor::IsArmed()) {
+		ImGui::SliderFloat(T(TKEY("cloud_curvature_radius"), "Cloud Curvature Radius"), &settings.cloudLayer.curvatureRadius, 12.5f, 10000.f, "%.1f km", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+		Util::AddTooltip(T(TKEY("cloud_curvature_radius_desc"), "Radius of the cloud layers and their shadows. Smaller radii bring the cloud horizon closer."));
+	}
+	if (ImGui::TreeNode(T(TKEY("regional_weather"), "Regional weather (low and middle clouds)"))) {
+		auto& region = settings.cloudWeather.region;
+		ImGui::SliderFloat(T(TKEY("regional_strength"), "Regional weather strength"), &region.strength, 0.f, 1.f);
+		ImGui::SliderFloat(T(TKEY("regional_fronts"), "Patchy to frontal"), &region.frontality, 0.f, 1.f);
+		ImGui::SliderFloat(T(TKEY("regional_direction"), "Front normal (degrees)"), &region.directionDegrees, -180.f, 180.f);
+		ImGui::SliderFloat(T(TKEY("regional_scale"), "Weather system spacing (km)"), &region.scaleKm, 60.f, 320.f);
+		ImGui::SliderFloat(T(TKEY("regional_offset"), "Front displacement (km)"), &region.offsetKm, -160.f, 160.f);
+		ImGui::InputScalar(T(TKEY("regional_seed"), "Regional weather seed"), ImGuiDataType_U32, &region.seed);
+		Util::Text::WrappedSecondary("%s", T(TKEY("regional_hint"), "Use intermediate coverage for clear and cloudy sectors. Convection allows towers where moist air can rise. Displacement moves the front along its normal. Scenes share the same regional seed."));
+		ImGui::TreePop();
+	}
 	DrawLowCloudSection();
 
 	ImGui::SetNextItemOpen(settings.cloudLayer.middle.enabled, ImGuiCond_FirstUseEver);
@@ -1177,7 +1231,7 @@ void PhysicalSky::SettingsVolumetricClouds()
 		MidCloudMapManager::DrawSettings(settings.cloudLayer.middle, cloudTextures);
 	DrawCirrusSection();
 	DrawCloudStormSection();
-	if (ImGui::CollapsingHeader(T(TKEY("voxel_section"), "Voxel Clouds"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+	{
 		const auto camera = globals::game::frameBufferCached.GetCameraPosAdjust();
 		voxelCloudManager.DrawSettings(settings.voxelClouds, GetCurrentWorldspaceEditorID(),
 			{ camera.x * Util::Units::GAME_UNIT_TO_M, camera.y * Util::Units::GAME_UNIT_TO_M, (camera.z - cbData.zBottom) * Util::Units::GAME_UNIT_TO_M });
@@ -1195,7 +1249,7 @@ void PhysicalSky::DrawWeatherMapSection()
 		ImGui::SliderFloat(T(TKEY("weather_cloud_coverage"), "Weather Coverage"), &weather.coverage, 0.f, 1.f);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_type"), "Cloud Type Index"), &weather.cloudType, -1.f, 1.f);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextUnformatted(T(TKEY("weather_cloud_preview_type_legend"), "−1 is nimbostratus, 0 is stratus, 0.2 is cumulus, and 0.4–1 are congestus variants."));
+			ImGui::TextUnformatted(T(TKEY("weather_cloud_type_control_hint"), "Sets regional instability for Mixed low clouds and the ordinary layer profile for legacy weather."));
 		ImGui::SliderFloat(T(TKEY("weather_cloud_type_variation"), "Cloud Type Variation"), &weather.typeVariation, 0.f, 1.f);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_convection"), "Convection"), &weather.convection, 0.f, 1.f);
 		weatherMap.DrawLayout(weather, cloudTextures);
@@ -1227,29 +1281,92 @@ void PhysicalSky::DrawCloudWeatherPreview(bool middle, bool standalone)
 		const auto& live = globals::features::physicalSky;
 		if (!loaded || !live.cbData.enabled || !live.settings.enableVolumetricClouds || (middle && !live.settings.cloudLayer.middle.enabled)) {
 			Util::Text::WrappedSecondary("%s", T(TKEY("cloud_preview_inactive"), "Enable this cloud layer in the active scene to generate its live weather map."));
+		} else if (middle) {
+			ImGui::Checkbox(T(TKEY("middle_preview_far"), "Far weather window (256 km)"), &previewMiddleFar);
+			ImGui::Checkbox(T(TKEY("middle_preview_material"), "Show material channels"), &previewMiddleMaterial);
+			auto& channel = cloudWeatherPreviewChannel[layer];
+			channel = std::clamp(channel, 0, previewMiddleMaterial ? 4 : 3);
+			const char* geoChannels[] = {
+				T(TKEY("ndf_preview_coverage"), "Coverage"),
+				T(TKEY("middle_preview_base_offset"), "Base elevation offset"),
+				T(TKEY("middle_preview_thickness"), "Generating thickness"),
+				T(TKEY("middle_preview_optical_density"), "Optical density")
+			};
+			const char* matChannels[] = {
+				T(TKEY("middle_preview_erosion"), "Turbulence / erosion"),
+				T(TKEY("middle_preview_cumuliform"), "Form (As to Ac)"),
+				T(TKEY("middle_preview_virga"), "Ice virga"),
+				T(TKEY("middle_preview_glaciation"), "Glaciation (liquid to ice)"),
+				T(TKEY("middle_preview_virga_depth"), "Virga fall depth (0–2 km)")
+			};
+			ImGui::Combo(T(TKEY("cloud_preview_channel"), "Display"), &channel, previewMiddleMaterial ? matChannels : geoChannels,
+				previewMiddleMaterial ? IM_ARRAYSIZE(matChannels) : IM_ARRAYSIZE(geoChannels));
+			Util::Text::WrappedSecondary("%s", previewMiddleFar ?
+												   T(TKEY("middle_preview_far_hint"), "Far window. Each texel aggregates a 500 m cell of the middle-cloud field.") :
+												   T(TKEY("middle_preview_live_hint"), "Near 48 km window of the active middle-cloud scene, including weather transitions."));
+			const auto* id = standalone ? "middleWeatherWindow" : "middleWeatherInline";
+			const auto maps = live.midCloudMapManager.GetTextures();
+			auto* geo = previewMiddleFar ? maps.farGeo : maps.nearGeo;
+			auto* mat = previewMiddleFar ? maps.farMat : maps.nearMat;
+			auto* virga = previewMiddleFar ? maps.farVirga : maps.nearVirga;
+			const float width = std::max(1.f, std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * (standalone ? 32.f : 20.f)));
+			const uint32_t component = static_cast<uint32_t>(channel + 1);
+			if (previewMiddleMaterial) {
+				const bool fallDepth = channel == 4;
+				texturePreview.DrawMap(fallDepth ? virga : mat, id, fallDepth ? 1u : component, 1u, width, { 0.f, 1.f }, geo);
+			} else {
+				const bool optical = channel == 3;
+				texturePreview.DrawMap(geo, id, component, optical ? 3u : (channel != 0 ? 1u : 0u),
+					width, optical ? float2{ 0.f, 2.f } : float2{ 0.f, 1.f });
+			}
+			if (maps.nearGeo && Util::Button(T(TKEY("middle_snapshot_export"), "Save near middle weather map"))) {
+				const bool saved = live.midCloudMapManager.SaveSnapshot(live.volWind.middleOffset, live.settings.cloudLayer.middle.altitude);
+				EditorWindow::GetSingleton()->ShowNotification(saved ?
+																   T(TKEY("weather_snapshot_saved"), "Saved the weather snapshot to WeatherMaps.") :
+																   T(TKEY("weather_snapshot_failed"), "Could not save the weather snapshot."));
+			}
 		} else {
+			const bool mixedFormats = live.weatherMap.Columns() && !live.weatherMap.ColumnsOnly();
+			if (mixedFormats)
+				ImGui::Checkbox(T(TKEY("weather_cloud_preview_columns"), "Show low-cloud column map"), &previewCloudColumns);
+			const bool columns = live.weatherMap.ColumnsOnly() || (mixedFormats && previewCloudColumns);
 			const char* channels[] = {
 				T(TKEY("ndf_preview_coverage"), "Coverage"),
 				T(TKEY("cloud_preview_type"), "Cloud type"),
-				middle ? T(TKEY("ndf_preview_bottom_height"), "Bottom height") : T(TKEY("weather_cloud_preview_storm_coverage"), "Cumulonimbus coverage"),
-				middle ? T(TKEY("ndf_preview_top_height"), "Top height") : T(TKEY("weather_cloud_preview_storm_type"), "Cumulonimbus type")
+				T(TKEY("weather_cloud_preview_storm_coverage"), "Cumulonimbus coverage"),
+				T(TKEY("weather_cloud_preview_storm_type"), "Cumulonimbus type")
 			};
 			auto& channel = cloudWeatherPreviewChannel[layer];
-			ImGui::Combo(T(TKEY("cloud_preview_channel"), "Display"), &channel, channels, IM_ARRAYSIZE(channels));
+			if (columns) {
+				channels[1] = T(TKEY("weather_cloud_column_reference_depth"), "Reference depth");
+				channels[2] = T(TKEY("weather_cloud_column_billows"), "Billow strength");
+				channel = std::clamp(channel, 0, 2);
+			}
+			ImGui::Combo(T(TKEY("cloud_preview_channel"), "Display"), &channel, channels, columns ? 3 : IM_ARRAYSIZE(channels));
 			Util::Text::WrappedSecondary("%s", T(TKEY("cloud_preview_live_hint"), "Live map of the active scene, including weather transitions. It shows the weather field before cloud detail and density scaling."));
-			if (channel == 0 || (!middle && channel == 2))
+			if (channel == 0 || (!columns && channel == 2))
 				Util::Text::WrappedSecondary("%s", T(TKEY("cloud_preview_coverage_legend"), "Black: clear; white: full coverage"));
-			else if (channel == 1)
-				Util::Text::WrappedSecondary("%s", middle ? T(TKEY("cloud_preview_middle_type_legend"), "Black: altostratus (As); white: altocumulus (Ac)") : T(TKEY("weather_cloud_preview_type_legend"), "−1 is nimbostratus, 0 is stratus, 0.2 is cumulus, and 0.4–1 are congestus variants."));
-			else
-				Util::Text::WrappedSecondary("%s", middle ? T(TKEY("cloud_preview_height_legend"), "Black: layer base; white: top of the layer's height range") : T(TKEY("weather_cloud_preview_storm_legend"), "Black: trail; intermediate: anvil edge; white: core"));
-			const auto* id = standalone ? (middle ? "middleWeatherWindow" : "lowWeatherWindow") : (middle ? "middleWeatherInline" : "lowWeatherInline");
-			auto* source = middle ? live.midCloudMapManager.Weather() : live.weatherMap.FiniteWeather();
-			if (!middle && !source)
-				source = live.weatherMap.Weather();
-			const uint32_t component = middle ? std::array{ 1u, 4u, 2u, 3u }[channel] : static_cast<uint32_t>(channel + 1);
+			else if (columns && channel == 1)
+				Util::Text::WrappedSecondary("%s", T(TKEY("cloud_preview_height_legend"), "Black: layer base; white: top of the layer's height range"));
+			else if (!columns && channel == 1)
+				Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_preview_type_legend"), "G selects the ordinary layer profile from 0 to 1. Negative values extend stratus into the rain deck."));
+			else if (!columns)
+				Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_preview_storm_legend"), "0 is trail, 0.5 is anvil shoulder, and 1 is core."));
+			const auto* id = standalone ? "lowWeatherWindow" : "lowWeatherInline";
+			auto* source = columns ? live.weatherMap.Columns() : live.weatherMap.Weather();
+			const uint32_t component = static_cast<uint32_t>(channel + 1);
 			const float width = std::max(1.f, std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * (standalone ? 32.f : 20.f)));
-			texturePreview.DrawMap(source, id, component, middle && channel != 0, width);
+			const auto range = !columns && channel == 1 ? float2{ -1.f, 1.f } : float2{ 0.f, 1.f };
+			texturePreview.DrawMap(source, id, component, columns && channel != 0 ? 1u : 0u, width, range);
+			if (mixedFormats)
+				Util::Text::WrappedSecondary("%s", T(TKEY("weather_snapshot_mixed_formats"), "Save a snapshot with one map format active."));
+			if (source && !mixedFormats && Util::Button(T(TKEY("weather_snapshot_export"), "Save current RGBA weather map"))) {
+				const auto& low = live.settings.cloudLayer.low;
+				const bool saved = live.weatherMap.SaveSnapshot(live.volWind.lowOffset, { low.baseAltitude, low.stormBaseAltitude }, live.TransportPhase());
+				EditorWindow::GetSingleton()->ShowNotification(saved ?
+																   T(TKEY("weather_snapshot_saved"), "Saved the weather snapshot to WeatherMaps.") :
+																   T(TKEY("weather_snapshot_failed"), "Could not save the weather snapshot."));
+			}
 		}
 	}
 	ImGui::PopID();
@@ -1262,14 +1379,13 @@ void PhysicalSky::DrawCloudResourcesSection()
 
 	if (ImGui::CollapsingHeader(T(TKEY("cloud_resources"), "Shared Noise & Textures"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
 		Util::Text::WrappedSecondary("%s", T(TKEY("cloud_resources_desc"),
-											   "Procedural noise settings feed the low cloud layouts. DDS slot overrides apply to middle clouds, cirrus and authored volumes."));
+											   "Low cloud layouts can choose a noise algorithm and wavelength for each role. A DDS override supplies the selected shared input directly."));
 		if (ImGui::TreeNode(T(TKEY("cloud_weather_noise"), "Weather Noise"))) {
 			weatherMap.DrawNoise(settings.cloudWeather, cloudTextures);
 			ImGui::TreePop();
 		}
 		if (ImGui::TreeNode(T(TKEY("cloud_shape_noise"), "Shape Noise"))) {
 			cloudNoiseGenerator.DrawSettings(settings.cloudNoise);
-			ImGui::Checkbox(T(TKEY("middle_use_voxel_noise"), "Use NVDF Noise for Middle Clouds"), &settings.cloudNoise.useVoxelNoise);
 			ImGui::TreePop();
 		}
 		if (ImGui::TreeNode(T(TKEY("ndf_texture_inputs"), "Texture inputs"))) {
@@ -1309,11 +1425,10 @@ void PhysicalSky::DrawLowCloudSection()
 		ImGui::SliderFloat(T(TKEY("weather_cloud_stratus_extinction"), "Stratus peak extinction"), &low.stratusExtinction, 0.f, .75f, "%.3f m⁻¹", ImGuiSliderFlags_Logarithmic);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_cumulus_extinction"), "Cumulus peak extinction"), &low.cumulusExtinction, 0.f, .75f, "%.3f m⁻¹", ImGuiSliderFlags_Logarithmic);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_storm_extinction"), "Cumulonimbus core peak extinction"), &low.stormExtinction, 0.f, .75f, "%.3f m⁻¹", ImGuiSliderFlags_Logarithmic);
-		if (Util::Button(T(TKEY("weather_cloud_reference_extinction"), "Reset extinction at current cloud size"))) {
-			const float scale = low.GetWorldScale();
-			low.stratusExtinction = low.sourceStratus / scale;
-			low.cumulusExtinction = low.sourceCumulus / scale;
-			low.stormExtinction = low.sourceCore / scale;
+		if (Util::Button(T(TKEY("weather_cloud_reference_extinction"), "Reset default extinction"))) {
+			low.stratusExtinction = low.defaultStratusExtinction;
+			low.cumulusExtinction = low.defaultCumulusExtinction;
+			low.stormExtinction = low.defaultStormExtinction;
 		}
 		ImGui::SliderFloat(T(TKEY("weather_cloud_nvdf_detail"), "NVDF erosion detail"), &low.nvdfDetail, 0.f, 1.f, "%.2f");
 		if (auto _tt = Util::HoverTooltipWrapper())
@@ -1322,15 +1437,10 @@ void PhysicalSky::DrawLowCloudSection()
 		Util::Text::WrappedSecondary("%s", T(TKEY("weather_cloud_extinction_desc"), "Extinction per metre at full density. The cloud type controls how density falls off at the edges and with height. View, sunlight and shadows use the same field."));
 
 		ImGui::SeparatorText(T(TKEY("cloud_altitude_group"), "Altitude & Scale"));
-		ImGui::DragFloat(T(TKEY("weather_cloud_base_altitude"), "Cloud Base Altitude"), &low.baseAltitude, 1.f, 0.f, 20000.f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::DragFloat(T(TKEY("weather_cloud_base_altitude"), "Ordinary cloud base altitude"), &low.baseAltitude, 1.f, 0.f, 20000.f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::DragFloat(T(TKEY("weather_cloud_storm_base_altitude"), "Storm cloud base altitude"), &low.stormBaseAltitude, 1.f, 0.f, 20000.f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_base_variation"), "Cloud base height variation"), &low.baseHeightVariation, 0.f, 450.f, "%.0f m");
-		ImGui::SliderFloat(T(TKEY("weather_cloud_world_scale"), "Cloud Size"), &low.worldScale, 0.15f, 1.f, "%.2f");
-		ImGui::SliderFloat(T(TKEY("weather_cloud_base_depth"), "Base layer depth"), &low.baseDepthScale, .15f, 1.65f, "%.2f x");
 		ImGui::SliderFloat2(T(TKEY("weather_cloud_map_size"), "Weather Map Size"), &low.weatherSize.x, 4.f, 64.f, "%.2f km");
-		if (ImGui::SliderFloat(T(TKEY("cloud_curvature_radius"), "Cloud Curvature Radius"), &low.curvatureRadius, 25.f, 10000.f, "%.2f km", ImGuiSliderFlags_Logarithmic))
-			volMainHistoryValid = false;
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("cloud_curvature_radius_desc"), "Controls how far clouds bend below the horizon. Smaller radii curve them more."));
 
 		DrawWeatherMapSection();
 	}
@@ -1366,7 +1476,7 @@ void PhysicalSky::DrawCloudMotionSection()
 			ImGui::Text("%s", T(TKEY("cloud_development_desc"), "Controls the growth and dissipation of procedural low clouds. Zero freezes development; wind can still carry the clouds."));
 		ImGui::SliderFloat(T(TKEY("cloud_disturbance"), "Disturbance Strength"), &wind.disturbance, 0.f, 1.f, "%.2f");
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text("%s", T(TKEY("cloud_disturbance_desc"), "Controls curl displacement in the cumulonimbus trail. Above 0.2, it also frays low cloud edges. Wind shear directs the outflow."));
+			ImGui::Text("%s", T(TKEY("cloud_disturbance_desc"), "Controls curl displacement in the cumulonimbus trail. Wind shear directs the outflow."));
 
 		const auto speed = [](const float2& velocity) {
 			return std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y);
@@ -1401,7 +1511,7 @@ void PhysicalSky::DrawCloudLightingSection()
 			ImGui::TextWrapped("%s", T(TKEY("cloud_ms_strength_desc"), "Scales local multiple scattering. One uses the finite-cloud energy calibration. Zero shows single scattering and ambient illumination."));
 		ImGui::SliderFloat(T(TKEY("cloud_ms_boundary_width"), "Multiple Scattering Boundary Width"), &lighting.msBoundaryWidth, 1.f, 200.f, "%.1f m", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("cloud_ms_boundary_width_desc"), "Width of the local cloud boundary profile in meters, limited to one quarter of the cloud thickness. Controls density-dependent energy retention and dark edges. Energy calibration accounts for absorption and escape."));
+			ImGui::TextWrapped("%s", T(TKEY("cloud_ms_boundary_width_desc"), "In weather clouds this distance sets how far multiple scattering probes into the cloud, scaled by the transport extinction. Other cloud materials use it as the local boundary width in meters."));
 		ImGui::SliderFloat(T(TKEY("cloud_ms_albedo"), "Low Cloud Single Scattering Albedo"), &lighting.msAlbedo, 0.f, 0.9999f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("cloud_ms_albedo_desc"), "Fraction of extinction caused by scattering rather than absorption. Applies to low-cloud single scattering, multiple scattering and ambient illumination. Values near one describe weakly absorbing water droplets."));
@@ -1447,7 +1557,6 @@ void PhysicalSky::DrawCloudQualitySection()
 					settings.shadowVolumeRange = preset.shadowVolumeRange;
 					settings.marchStepScale = preset.marchStepScale;
 					settings.cloudBlurRadius = preset.cloudBlurRadius;
-					settings.cloudHalfResTrace = preset.cloudHalfResTrace;
 					settings.cloudFastReconstruction = preset.cloudFastReconstruction;
 					settings.cloudCascadeShadows = preset.cloudCascadeShadows;
 				}
@@ -1461,9 +1570,6 @@ void PhysicalSky::DrawCloudQualitySection()
 			ImGui::EndTable();
 		}
 
-		ImGui::Checkbox(T(TKEY("cloud_half_res_trace"), "Half-Resolution Cloud Trace"), &settings.cloudHalfResTrace);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("cloud_half_res_trace_desc"), "Trace one ray per 8x8 pixel block each frame. Thin cloud edges and silhouettes resolve less precisely."));
 		ImGui::Checkbox(T(TKEY("cloud_fast_reconstruction"), "Fast Cloud Reconstruction"), &settings.cloudFastReconstruction);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("cloud_fast_reconstruction_desc"), "Simplify temporal reconstruction and use a four-sample filter at a 2 px blur radius. Moving cloud edges may trail or soften."));
@@ -1480,7 +1586,7 @@ void PhysicalSky::DrawCloudQualitySection()
 		if (ImGui::Combo(T(TKEY("cloud_march_mode"), "Cloud Ray Marching"), &marchMode, marchModes, IM_ARRAYSIZE(marchModes)))
 			settings.usePerformanceCloudSteps = marchMode == 0;
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextWrapped("%s", T(TKEY("cloud_march_mode_desc"), "Performance increases the step length with distance. Quality samples thin edges and distant detail more finely."));
+			ImGui::TextWrapped("%s", T(TKEY("cloud_march_mode_desc"), "Both modes trace one native pixel per 4x4 block each frame. Quality samples density and sunlight more often along weather-cloud rays."));
 		ImGui::SliderFloat(T(TKEY("cloud_march_step_scale"), "Cloud March Step Scale"), &settings.marchStepScale, 0.125f, 2.f, "%.3f", ImGuiSliderFlags_Logarithmic);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextWrapped("%s", T(TKEY("cloud_march_step_scale_desc"), "Step length multiplier. Larger steps cost less and lose thin detail; smaller steps cost more and resolve thin detail."));
@@ -1580,7 +1686,9 @@ void PhysicalSky::DrawDebugSection()
 			DrawDebugCloudTexture(cloudProfileLutSrv.get(), "activeProfile", T(TKEY("debug_active_profile"), "Active vertical profile LUT"), debugScale);
 			DrawDebugCloudTexture(cloudAdjustmentLutSrv.get(), "activeAdjustment", T(TKEY("debug_active_adjustment"), "Active top expansion / warp LUT"), debugScale);
 			const auto cirrus = cirrusMapManager.GetTextures();
-			DrawDebugCloudTexture(midCloudMapManager.Weather(), "middleWeather", T(TKEY("debug_middle_weather"), "Middle cloud density / weighted bottom / weighted top"), debugScale);
+			const auto midTex = midCloudMapManager.GetTextures();
+			DrawDebugCloudTexture(midTex.nearGeo, "middleWeatherGeo", T(TKEY("debug_middle_weather"), "Middle cloud geometry moments (F, base, thickness, density)"), debugScale);
+			DrawDebugCloudTexture(midTex.nearMat, "middleWeatherMat", T(TKEY("debug_middle_material"), "Middle cloud material moments (erosion, form, virga, glaciation)"), debugScale);
 			DrawDebugCloudTexture(cirrus.weather, "cirrusWeather", T(TKEY("debug_cirrus_weather"), "Active cirrus coverage / type"), debugScale);
 			DrawDebugCloudTexture(cirrus.patterns, "cirrusPatterns", T(TKEY("debug_cirrus_patterns"), "Active cirrus patterns"), debugScale);
 			for (const auto& endpoint : settings.cloudLayer.cirrus.weather.states) {
@@ -1774,7 +1882,7 @@ void PhysicalSky::SetupResources()
 	{
 		const D3D11_TEXTURE2D_DESC desc{
 			.Width = kDiskPhaseLutSize,
-			.Height = 3,
+			.Height = kDiskPhaseLutRows,
 			.MipLevels = 1,
 			.ArraySize = 1,
 			.Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -1788,7 +1896,7 @@ void PhysicalSky::SetupResources()
 		texDiskPhaseLut->CreateSRV(srv);
 		const D3D11_UNORDERED_ACCESS_VIEW_DESC uav{ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D };
 		texDiskPhaseLut->CreateUAV(uav);
-		diskPhaseCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<std::array<float, 12>>(), "PhysicalSky::DiskPhaseConstants");
+		diskPhaseCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<decltype(diskPhaseParameters)>(), "PhysicalSky::DiskPhaseConstants");
 		diskPhaseValid = false;
 	}
 	// Volumetric cloud resources
@@ -1860,10 +1968,10 @@ bool PhysicalSky::ShadersOK()
 	                                     (settings.cloudFastReconstruction ? csVolReprojectFast && csVolFilterWideFast :
 																			 csVolReproject && csVolFilterWide);
 	bool volumetricShadersOk = !VolumetricCloudsEnabled() ||
-	                           (csWeatherAmbientSlices && cloudAmbientVolumeCB && reconstructionShadersOk &&
+	                           (csWeatherAmbientSlices && csWeatherAmbientBoundary && csWeatherAmbientResolve && weatherAmbientResponse && weatherAmbientHistory && weatherAmbientBoundary && weatherAmbientRadiance && cloudAmbientVolumeCB && reconstructionShadersOk &&
 								   csVolMainView && weatherViewReady && csWeatherLightSlices && csWeatherLightReproject && weatherLightVolume && weatherLightHistory && csUpperView && csUpperSunDepth && texUpperSunDepth && csVolMainSingleVolcanic && csStormTiles && texStormTiles && csVolCubeReproject && csVolShadowVolume && csVolShadowResample && texShadowVolumeRaw && csCloudShadowMean && csCloudShadowMeanVolcanic && texCloudShadowMean && csVolCubemap && csVolAmbientSH && csCloudAmbientReduce && texVolCloudAmbientSH && texCloudAmbientPartial &&
 								   texVolTr && texVolLum && texVolAux && texVolLowTr && texVolLowLum && texVolLowAux &&
-								   texVolFilteredTr && texVolFilteredLum && texVolFilteredAux &&
+								   texVolFilteredTr && texVolFilteredLum &&
 								   texVolHistoryTr && texVolHistoryLum && texVolHistoryAux && texVolCubeTr && texVolCubeLum &&
 								   texVolCubeAux && texVolCubeHistoryTr && texVolCubeHistoryLum && texVolCubeHistoryAux &&
 								   texVolCubeTraceTr && texVolCubeTraceLum && texVolCubeTraceAux &&
@@ -1879,13 +1987,18 @@ void PhysicalSky::Reset()
 	const auto worldspaceID = GetCurrentWorldspaceEditorID();
 	if (weatherLightWorldspace != worldspaceID) {
 		weatherLightWorldspace = worldspaceID;
+		weatherSceneValid = false;
+		weatherFadeStart = -1.0;
+		weatherTransport.Invalidate();
+		middleTransport.Invalidate();
 		weatherLightValid = false;
+		InvalidateWeatherSunColumns();
 	}
 	UpdateCloudWind();
 	UpdateCloudStorm(worldspaceID);
 	const bool volumetricCloudsActive = IsActive() && VolumetricCloudsEnabled() && EnsureVolumetricScreenResources();
 	voxelCloudManager.Update(settings.voxelClouds, worldspaceID, volumetricCloudsActive);
-	const float2 lowAltitudeRange = settings.cloudLayer.low.GetAltitudeRangeKm(true);
+	const float2 lowAltitudeRange = VisibleLow().GetAltitudeRangeKm();
 	float lowCloudBaseKm = lowAltitudeRange.x;
 	float lowCloudTopKm = lowAltitudeRange.y;
 	if (cloudStormManager.Count()) {
@@ -1898,15 +2011,15 @@ void PhysicalSky::Reset()
 		lowCloudBaseKm = std::min(lowCloudBaseKm, voxelAltitude.x * 0.001f);
 		lowCloudTopKm = std::max(lowCloudTopKm, voxelAltitude.y * 0.001f);
 	}
-	if (settings.cloudLayer.middle.enabled) {
-		const auto altitude = settings.cloudLayer.middle.GetAltitudeRange();
+	if (VisibleMiddle().enabled) {
+		const auto altitude = VisibleMiddle().GetAltitudeRange(VisibleWeather().region.strength);
 		lowCloudBaseKm = std::min(lowCloudBaseKm, altitude.x * .001f);
 		lowCloudTopKm = std::max(lowCloudTopKm, altitude.y * .001f);
 	}
 	const float traceBottomKm = settings.cloudLayer.cirrus.enabled ? std::min(lowCloudBaseKm, settings.cloudLayer.cirrus.GetAltitudeKm()) : lowCloudBaseKm;
 	const float traceTopKm = settings.cloudLayer.cirrus.enabled ? std::max(lowCloudTopKm, settings.cloudLayer.cirrus.GetAltitudeKm()) : lowCloudTopKm;
 	const auto shadowCamera = globals::game::frameBufferCached.GetCameraPosAdjust();
-	const float shadowBottomKm = settings.cloudLayer.low.GetShadowBottomKm(lowCloudBaseKm, settings.shadowVolumeRange, kShadowVolW, { shadowCamera.x, shadowCamera.y });
+	const float shadowBottomKm = VisibleLow().GetShadowBottomKm(lowCloudBaseKm, settings.shadowVolumeRange, kShadowVolW, { shadowCamera.x, shadowCamera.y }, settings.cloudLayer.curvatureRadius);
 	const float lowCloudThicknessKm = lowCloudTopKm - shadowBottomKm;
 	auto& skySync = globals::features::skySync;
 	skySync.workingLightColors = std::nullopt;
@@ -2171,7 +2284,7 @@ void PhysicalSky::ClearVolumetricToNeutral()
 			context->ClearUnorderedAccessViewFloat(texture->uav.get(), kClearTransmittance);
 	}
 	for (auto* texture : { texVolLum.get(), texVolAux.get(), texVolLowLum.get(), texVolLowAux.get(), texVolHistoryLum.get(), texVolHistoryAux.get(),
-			 texVolFilteredLum.get(), texVolFilteredAux.get(), texVolCubeLum.get(), texLightningMask.get(), texLightningHistory.get(), texLightningChannels.get() }) {
+			 texVolFilteredLum.get(), texVolCubeLum.get(), texLightningMask.get(), texLightningHistory.get(), texLightningChannels.get() }) {
 		if (texture)
 			context->ClearUnorderedAccessViewFloat(texture->uav.get(), kClearLuminance);
 	}
@@ -2183,6 +2296,8 @@ void PhysicalSky::ClearVolumetricToNeutral()
 		context->CSSetShaderResources(69, 1, &nullShadowMean);
 		context->ClearUnorderedAccessViewFloat(texCloudShadowMean->uav.get(), kClearLuminance);
 	}
+	weatherTransport.Invalidate();
+	middleTransport.Invalidate();
 	volumetricNeutralCleared = true;
 }
 
@@ -2218,7 +2333,7 @@ void PhysicalSky::Prepass()
 				cloudCrossSectionDirty = true;
 
 			const auto cloudSettingsKey = nlohmann::json{
-				{ "weather", { settings.cloudWeather.coverage, settings.cloudWeather.cloudType, settings.cloudWeather.typeVariation, settings.cloudWeather.convection, settings.cloudWeather.layout } },
+				{ "weather", settings.cloudWeather },
 				{ "skipShapeNoise", settings.cloudNoise.skipShapeNoise },
 				{ "useVoxelNoise", settings.cloudNoise.useVoxelNoise },
 				{ "low", settings.cloudLayer.low },
@@ -2231,23 +2346,35 @@ void PhysicalSky::Prepass()
 				{ "performanceSteps", settings.usePerformanceCloudSteps },
 				{ "froxel", globals::features::viewAtmosphere.IsPrepared() },
 				{ "planet", settings.planetRadius },
+				{ "cloudRadius", settings.cloudLayer.curvatureRadius },
 				{ "bottom", cbData.zBottom }
 			}.dump();
-			cloudWeatherChanged = cloudSettingsKey != volCloudSettingsKey;
-			if (cloudWeatherChanged) {
+			cloudSettingsChanged = cloudSettingsKey != volCloudSettingsKey;
+			if (cloudSettingsChanged) {
 				// A continuous weather blend changes values every frame. Keep the
 				// accumulated image and transport solution across continuous changes.
 				volCloudSettingsKey = cloudSettingsKey;
 				cloudCrossSectionDirty = true;
 			}
-			if (weatherMap.Update(settings.cloudWeather, cloudTextures, volWind.phase, settings.cloudLayer.wind.UpperFlowDirection())) {
+			const float2 airPosition{ cameraMeters.x - static_cast<float>(volWind.lowOffset[0]), cameraMeters.y - static_cast<float>(volWind.lowOffset[1]) };
+			UpdateWeatherScene(cloudSettingsChanged);
+			const bool mapChanged = weatherMap.Update(VisibleWeather(), cloudTextures, volWind.phase, settings.cloudLayer.wind.VelocityShear(), VisibleLow().weatherSize, airPosition, settings.rayMarchRange);
+			const bool bodyChanged = weatherMap.UpdateBody(convectiveTransportSrv.get(), TransportPhase());
+			if (mapChanged || bodyChanged) {
+				++lowTransportMapRevision;
 				cloudCrossSectionDirty = true;
 				cloudWeatherBoundsValid = false;
 			}
+			if (convectiveTransportSrv && !settings.cloudNoise.skipShapeNoise && volWind.phase != volHistoryWind.phase)
+				cloudCrossSectionDirty = true;
 			if (settings.cloudLayer.cirrus.enabled)
 				cirrusMapManager.Update(settings.cloudLayer.cirrus, cloudTextures, weatherMap);
-			if (settings.cloudLayer.middle.enabled && midCloudMapManager.Update(settings.cloudLayer.middle, cloudTextures, weatherMap))
+			const float2 midAirPosition{ cameraMeters.x - static_cast<float>(volWind.middleOffset[0]), cameraMeters.y - static_cast<float>(volWind.middleOffset[1]) };
+			if (VisibleMiddle().enabled && midCloudMapManager.Update(VisibleMiddle(), cloudTextures, volWind.phase, midAirPosition,
+											   VisibleWeather().region, { static_cast<float>(volWind.middleOffset[0] - volWind.lowOffset[0]), static_cast<float>(volWind.middleOffset[1] - volWind.lowOffset[1]) })) {
+				++middleTransportMapRevision;
 				middleBoundsDirty = true;
+			}
 
 			// Resource/layer switches and reference-frame changes still invalidate
 			// history. Map regeneration and continuous appearance changes do not.
@@ -2263,14 +2390,13 @@ void PhysicalSky::Prepass()
 				{ "skipShapeNoise", settings.cloudNoise.skipShapeNoise },
 				{ "useVoxelNoise", settings.cloudNoise.useVoxelNoise },
 				{ "performanceSteps", settings.usePerformanceCloudSteps },
-				{ "cloudHalfResTrace", settings.cloudHalfResTrace },
 				{ "cloudFastReconstruction", settings.cloudFastReconstruction },
-				{ "middleEnabled", settings.cloudLayer.middle.enabled },
-				{ "middleDetailMode", settings.cloudLayer.middle.detailMode },
+				{ "middleEnabled", VisibleMiddle().enabled },
 				{ "cirrusEnabled", settings.cloudLayer.cirrus.enabled },
 				{ "stormRevision", cloudStormManager.Revision() },
 				{ "froxel", globals::features::viewAtmosphere.IsPrepared() },
 				{ "planet", settings.planetRadius },
+				{ "cloudRadius", settings.cloudLayer.curvatureRadius },
 				{ "bottom", cbData.zBottom },
 				{ "worldspace", GetCurrentWorldspaceEditorID() }
 			}.dump();

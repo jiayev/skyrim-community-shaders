@@ -10,7 +10,7 @@ RWTexture2D<uint> RWStormTiles : register(u7);
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (any(tile >= (uint2(info.lowFrameDim) + 7u) / 8u))
 		return;
-	const uint tileWidth = 8u * CloudTraceStride();
+	const uint tileWidth = 8u * CloudTraceStride;
 	float3 rays[4] = {
 		CloudScreenRay(tile * tileWidth),
 		CloudScreenRay((tile + uint2(1, 0)) * tileWidth),

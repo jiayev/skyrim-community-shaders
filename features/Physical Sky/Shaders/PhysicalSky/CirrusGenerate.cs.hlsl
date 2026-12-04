@@ -30,6 +30,18 @@ Texture2D<float2> PreviousWeather : register(t5);
 SamplerState NoiseSampler : register(s0);
 RWTexture2D<float2> OutputWeather : register(u0);
 
+// Alpha carries the average squared RGB value. Its filtered value and the
+// filtered RGB give the unresolved variance without another texture read.
+RWTexture2D<float4> OutputPatterns : register(u0);
+[numthreads(8, 8, 1)] void generatePatternMoments(uint2 tid : SV_DispatchThreadID) {
+	uint2 size;
+	OutputPatterns.GetDimensions(size.x, size.y);
+	if (all(tid < size)) {
+		const float3 p = LocalWeather.Load(int3(tid, 0)).rgb;
+		OutputPatterns[tid] = float4(p, dot(p, p) / 3.0);
+	}
+}
+
 float SampleNoise(Texture2D<float> source, NoiseLayer layer, float2 uv, uint2 size)
 {
 	uint2 sourceSize;

@@ -487,6 +487,8 @@ public:
 	 * @param a_prepass Whether this is a prepass rendering phase.
 	 */
 	void UpdateSharedData(bool a_inWorld, bool a_prepass);
+	/** @brief Directional light color in the most recent shared shader constants. */
+	static const float4& GetSharedDirectionalLightColor() { return sharedData.DirLightColor; }
 	/**
 	 * @brief Updates sky shader permutation based on the current render pass.
 	 * @param a_pass The render pass to inspect.

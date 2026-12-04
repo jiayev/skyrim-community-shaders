@@ -80,7 +80,7 @@ struct CloudStormManager
 	void UpdateLighting(float dropletDiameter);
 	void DrawSettings();
 	/// Edits the Supercell selection for the scene armed in Scene Manager.
-	void DrawSceneSettings();
+	void DrawSceneSettings(SceneBlend& selection);
 	bool Replaces(const RE::BSGeometry* geometry) const;
 	/// Conservative low-resolution pixel rectangle, including local light probes.
 	std::array<uint32_t, 4> ScreenRect(float bottomZ, uint32_t width, uint32_t height, float2 weatherAltitude, float curvatureRadius) const;

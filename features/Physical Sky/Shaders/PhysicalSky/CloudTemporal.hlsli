@@ -1,21 +1,24 @@
 #ifndef PHYSICAL_SKY_CLOUD_TEMPORAL_HLSLI
 #define PHYSICAL_SKY_CLOUD_TEMPORAL_HLSLI
 
-#include "PhysicalSky/CloudPhase.hlsli"
+uint2 CloudPhaseOffset(uint frameIndex)
+{
+	static const uint order[16] = { 0u, 10u, 2u, 8u, 5u, 15u, 7u, 13u, 1u, 11u, 3u, 9u, 4u, 14u, 6u, 12u };
+	const uint phase = order[frameIndex & 15u];
+	return uint2(phase & 3u, phase >> 2u);
+}
 
 uint2 CloudPhaseOffset()
 {
 	return CloudPhaseOffset(VolumetricCloudBuffer[0].cloudFrameIndex);
 }
 
-uint CloudTraceStride()
-{
-	return 4u * CloudTraceScale;
-}
+static const uint CloudTraceScale = 1u;
+static const uint CloudTraceStride = 4u * CloudTraceScale;
 
 uint2 CloudTracePixel(uint2 tid)
 {
-	return (tid * 4u + CloudPhaseOffset()) * CloudTraceScale;
+	return min(tid * CloudTraceStride + CloudPhaseOffset(), uint2(VolumetricCloudBuffer[0].activeFrameDim) - 1u);
 }
 
 float2 CloudScreenUv(uint2 pixel)
@@ -54,17 +57,17 @@ float3 CloudSampleDisplacement(float3 ray, float4 metadata, float opacity, float
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	projectionDepth = metadata.x;
 	const float cirrusFraction = saturate(metadata.z / max(opacity, 1e-6));
+	const float3 highDisplacement = float3(info.cirrusWindDelta, 0);
 	if (cirrusFraction == 1.0) {
 		uncertainty = 0.0;
-		return float3(info.cirrusWindDelta, 0);
+		return highDisplacement;
 	}
 	const float stormFraction = saturate(stormMotion.w / max(opacity, 1e-6));
-	const float height = saturate(metadata.w / max(opacity - metadata.z - stormMotion.w, 1e-6));
 	float lowDepth = DecodeCloudDepth(metadata.x);
 	float2 projectionWeights = float2(1.0 - cirrusFraction, cirrusFraction);
 	if (cirrusFraction > 0.0 && cirrusFraction < 0.99) {
-		const float3 cirrusEye = float3(0, 0, FrameBuffer::CameraPosAdjust.z - info.bottomZ + info.cloudCurvatureRadius);
-		const float2 shell = IntersectSpherePair(cirrusEye, ray, info.cloudCurvatureRadius + info.cirrusAltitude);
+		const float3 planetEye = float3(0, 0, FrameBuffer::CameraPosAdjust.z - info.bottomZ + info.planetRadius);
+		const float2 shell = IntersectSpherePair(planetEye, ray, info.planetRadius + info.cirrusAltitude);
 		const float cirrusDepth = shell.x >= 0.0 ? shell.x : shell.y;
 		if (cirrusDepth > 0.0) {
 			lowDepth = max((lowDepth - cirrusFraction * cirrusDepth) / (1.0 - cirrusFraction), 0.0);
@@ -82,15 +85,13 @@ float3 CloudSampleDisplacement(float3 ray, float4 metadata, float opacity, float
 	const float3 stormDisplacement = stormMotion.xyz / max(stormMotion.w, 1e-6);
 	const float stormUncertainty = stormWeight * (1.0 - stormWeight) * length(stormDisplacement - lowDisplacement);
 	lowDisplacement = lerp(lowDisplacement, stormDisplacement, stormWeight);
-	const float2 currentXY = FrameBuffer::CameraPosAdjust.xy + ray.xy * lowDepth;
-	const float2 previousXY = currentXY - lowDisplacement.xy;
+	const float2 currentRelativeXY = ray.xy * lowDepth;
+	const float2 previousRelativeXY = currentRelativeXY + FrameBuffer::CameraPosAdjust.xy - info.previousCamera.xy - lowDisplacement.xy;
 	const float previousRadius = info.noisePadding.x > 0.0 ? info.noisePadding.x : info.cloudCurvatureRadius;
-	const float currentZ = FrameBuffer::CameraPosAdjust.z - info.bottomZ + ray.z * lowDepth;
-	const float altitude = WeatherCloudAltitude(float3(currentXY, currentZ), info.cloudCurvatureRadius);
-	const float previousZ = WeatherCloudWorldHeight(previousXY, altitude, previousRadius);
-	const float curvatureDisplacement = (1.0 - stormWeight) * (currentZ - previousZ);
+	const float curvatureDisplacement = (1.0 - stormWeight) *
+	                                    (dot(previousRelativeXY - currentRelativeXY, previousRelativeXY + currentRelativeXY) / info.cloudCurvatureRadius +
+											dot(previousRelativeXY, previousRelativeXY) / previousRadius * ((info.cloudCurvatureRadius - previousRadius) / info.cloudCurvatureRadius));
 	lowDisplacement.z += curvatureDisplacement;
-	const float3 highDisplacement = float3(info.cirrusWindDelta, 0);
 	const float3 disagreement = lowDisplacement - highDisplacement;
 	const float transverseDisagreement = length(disagreement - ray * dot(disagreement, ray));
 	uncertainty = (1.0 - cirrusFraction) * (abs(curvatureDisplacement) + stormUncertainty) +
@@ -119,18 +120,65 @@ struct CloudTemporalSample
 	float2 lightning;
 };
 
-CloudTemporalSample ReconstructCloud(Texture2D<float> transmittance, Texture2D<float4> color, Texture2D<float4> depth, Texture2D<float2> mask,
-	float2 position, int2 maximum)
+#ifdef CLOUD_REPROJECT_NO_TRANSIENTS
+static const bool CloudReprojectHasTransients = false;
+#else
+static const bool CloudReprojectHasTransients = true;
+#endif
+
+CloudTemporalSample ReconstructCloudSamples(float transmittances[4], float4 colors[4], float4 metadata[4], float2 masks[4], float2 fraction, bool reweightEmpty)
 {
-	uint2 dimensions;
-	transmittance.GetDimensions(dimensions.x, dimensions.y);
-	const float2 uv = (clamp(position, 0.0, float2(maximum)) + 0.5) / float2(dimensions);
-	CloudTemporalSample result;
-	result.transmittance = transmittance.SampleLevel(TransmittanceSampler, uv, 0);
-	result.color = color.SampleLevel(TransmittanceSampler, uv, 0);
-	result.metadata = depth.SampleLevel(TransmittanceSampler, uv, 0);
-	result.lightning = mask.SampleLevel(TransmittanceSampler, uv, 0);
+	float4 weights = float4((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
+		(1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
+	if (reweightEmpty) {
+		[unroll] for (uint i = 0u; i < 4u; ++i)
+			weights[i] = transmittances[i] == 1.0 ? 0.01 : weights[i];
+		weights /= dot(weights, float4(1, 1, 1, 1));
+	}
+	CloudTemporalSample result = (CloudTemporalSample)0;
+	float weightSum = 0.0;
+	float2 transmittanceRange = float2(1, 0);
+	[unroll] for (uint i = 0u; i < 4u; ++i)
+	{
+		transmittanceRange = float2(min(transmittanceRange.x, transmittances[i]), max(transmittanceRange.y, transmittances[i]));
+		result.transmittance += transmittances[i] * weights[i];
+		weightSum += weights[i];
+		result.color += colors[i] * weights[i];
+		result.metadata += metadata[i] * weights[i];
+		result.lightning += masks[i] * weights[i];
+	}
+	result.transmittance = clamp(result.transmittance / weightSum, transmittanceRange.x, transmittanceRange.y);
 	return result;
+}
+
+CloudTemporalSample ReconstructCloud(Texture2D<float> transmittance, Texture2D<float4> color, Texture2D<float4> depth, Texture2D<float2> mask,
+	float2 position, int2 maximum, bool reweightEmpty)
+{
+	if (!reweightEmpty) {
+		uint2 dimensions;
+		transmittance.GetDimensions(dimensions.x, dimensions.y);
+		const float2 uv = (clamp(position, 0.0, float2(maximum)) + 0.5) / float2(dimensions);
+		CloudTemporalSample result;
+		result.transmittance = transmittance.SampleLevel(TransmittanceSampler, uv, 0);
+		result.color = color.SampleLevel(TransmittanceSampler, uv, 0);
+		result.metadata = depth.SampleLevel(TransmittanceSampler, uv, 0);
+		result.lightning = CloudReprojectHasTransients ? mask.SampleLevel(TransmittanceSampler, uv, 0) : 0.0;
+		return result;
+	}
+	const int2 base = int2(floor(position));
+	float transmittances[4];
+	float4 colors[4];
+	float4 metadata[4];
+	float2 masks[4];
+	[unroll] for (uint i = 0u; i < 4u; ++i)
+	{
+		const int2 pixel = clamp(base + int2(i & 1u, i >> 1u), 0, maximum);
+		transmittances[i] = transmittance[pixel];
+		colors[i] = color[pixel];
+		metadata[i] = depth[pixel];
+		masks[i] = CloudReprojectHasTransients ? mask[pixel] : 0.0;
+	}
+	return ReconstructCloudSamples(transmittances, colors, metadata, masks, saturate(position - floor(position)), reweightEmpty);
 }
 
 bool CloudFootprintHasCloud(Texture2D<float4> color, float2 position, int2 maximum)
@@ -162,7 +210,7 @@ struct CloudSurfaceAccumulator
 	bool found;
 };
 
-/** @brief Adds one trace sample when its scene depth matches the output pixel. */
+/** @brief Adds one trace sample when its scene depth matches; empty rays get a token weight. */
 void AccumulateCloudSurface(inout CloudSurfaceAccumulator accumulator, int2 pixel, float2 position, float sceneDepth, float spatialWeight)
 {
 	const float4 metadata = TexVolLowAux[pixel];
@@ -170,12 +218,12 @@ void AccumulateCloudSurface(inout CloudSurfaceAccumulator accumulator, int2 pixe
 		return;
 	const float4 color = TexVolLowLum[pixel];
 	const float transmittance = TexVolLowTr[pixel];
-	const float2 lightning = TexLightningTrace[pixel];
-	const float4 stormMotion = TexVolLowStormMotion[pixel];
+	const float2 lightning = CloudReprojectHasTransients ? TexLightningTrace[pixel] : 0.0;
+	const float4 stormMotion = CloudReprojectHasTransients ? TexVolLowStormMotion[pixel] : 0.0;
 	accumulator.depthRange = float2(min(accumulator.depthRange.x, metadata.x), max(accumulator.depthRange.y, metadata.x));
 	accumulator.sampleMinimum = min(accumulator.sampleMinimum, float4(color.rgb, transmittance));
 	accumulator.sampleMaximum = max(accumulator.sampleMaximum, float4(color.rgb, transmittance));
-	const float weight = spatialWeight;
+	const float weight = transmittance == 1.0 ? 0.01 : spatialWeight;
 	accumulator.result.transmittance += transmittance * weight;
 	accumulator.result.color += color * weight;
 	accumulator.result.metadata += metadata * weight;
@@ -252,7 +300,7 @@ float3 RebaseCloudHistoryDepth(inout CloudTemporalSample history, float3 directi
 void ResolveCloudHistoryVisibility(inout CloudTemporalSample history, CloudTemporalSample current,
 	float2 depthRange, float4 sampleMinimum, float4 sampleMaximum, float3 historyPosition, float2 currentUv, float minimumConfidence)
 {
-	const float4 clip = mul(FrameBuffer::CameraViewProj, float4(historyPosition, 1));
+	const float4 clip = mul(FrameBuffer::CameraViewProjUnjittered, float4(historyPosition, 1));
 	float confidence = 1.0;
 	if (clip.w > 0.0) {
 		const float2 historyUv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
@@ -284,45 +332,54 @@ cbuffer CloudDispatch : register(b3) { uint4 StormScreenRect; };
 #	define CLOUD_MAIN_THREADS 16, 8, 1
 #elif defined(CLOUD_MAIN_DISPATCH) && defined(VOLCANIC_STORMS_ONLY)
 #	define CLOUD_MAIN_THREADS 16, 4, 1
-#elif defined(CLOUD_MAIN_DISPATCH) && defined(NO_CLOUD_STORMS)
-#	define CLOUD_MAIN_THREADS 8, 4, 1
 #else
 #	define CLOUD_MAIN_THREADS 8, 8, 1
 #endif
-[numthreads(CLOUD_MAIN_THREADS)] void main(uint2 tid : SV_DispatchThreadID) {
+#ifdef WEATHER_VIEW_GUIDED
+[numthreads(16, 8, 1)]
+#else
+[numthreads(CLOUD_MAIN_THREADS)]
+#endif
+	void main(uint2 tid : SV_DispatchThreadID) {
 #ifdef CLOUD_MAIN_DISPATCH
 #	if defined(NO_CLOUD_STORMS) && !defined(CLOUD_VOXELS)
-	[branch] if (all(tid >= StormScreenRect.xy) && all(tid < StormScreenRect.zw))
-	{
-		if (TexStormTiles[tid / 8u] != 0u)
-			return;
-	}
+		[branch] if (all(tid >= StormScreenRect.xy) && all(tid < StormScreenRect.zw))
+		{
+			if (TexStormTiles[tid / 8u] != 0u)
+				return;
+		}
 #	else
-	tid += StormScreenRect.xy;
-	if (any(tid >= StormScreenRect.zw) || TexStormTiles[tid / 8u] == 0u)
-		return;
+		tid += StormScreenRect.xy;
+		if (any(tid >= StormScreenRect.zw) || TexStormTiles[tid / 8u] == 0u)
+			return;
 #	endif
 #endif
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	if (any(tid >= uint2(info.lowFrameDim)))
-		return;
-	const uint2 pixel = CloudTracePixel(tid);
-	const float3 ray = CloudScreenRay(pixel);
-	// This ray belongs to the checkerboard phase pixel, not the farthest
-	// surface in its 4x4 tile. A sky neighbour must not expose clouds behind terrain.
-	const float deviceDepth = CloudSceneDeviceDepth(pixel, 1u);
-	const float linearDepth = SharedData::GetScreenDepth(deviceDepth);
-	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 :
-	                                                        linearDepth / max(abs(mul(FrameBuffer::CameraView, float4(ray, 0)).z), 1e-6);
-	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-	const float2 jitter = float2(CloudTemporalMarchHash(pixel, info.cloudFrameIndex), CloudSpatialMarchHash(pixel));
-	const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, jitter, 0.0, 0.0);
-	RWTexTr[tid] = result.transmittance.x;
-	RWTexLum[tid] = float4(min(result.lum, 65504.0), 1.0 - result.transmittance.x);
-	RWStormMotion[tid] = result.stormMotion;
-	RWTexAux[tid] = float4(EncodeCloudDepth(result.cloud_depth), EncodeCloudDepth(linearDepth), result.motionMetadata * (1.0 - result.transmittance.x));
-	RWLightningMask[tid] = min(result.lightning, 65504.0);
-}
+		const VolumetricCloudData info = VolumetricCloudBuffer[0];
+		if (any(tid >= uint2(info.lowFrameDim)))
+			return;
+		const uint2 pixel = CloudTracePixel(tid);
+		const float3 ray = CloudScreenRay(pixel);
+		// This ray belongs to the checkerboard phase pixel, not the farthest
+		// surface in its 4x4 tile. A sky neighbour must not expose clouds behind terrain.
+		const float deviceDepth = TexDepth[pixel];
+		const float linearDepth = SharedData::GetScreenDepth(deviceDepth);
+		const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 :
+		                                                        linearDepth / max(abs(mul(FrameBuffer::CameraView, float4(ray, 0)).z), 1e-6);
+		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+#ifdef WEATHER_VIEW
+		const float2 marchJitter = float2(CloudTemporalMarchHash(pixel, info.cloudFrameIndex), CloudSpatialMarchHash(pixel));
+		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0, float2(0.0, 1.0), marchJitter, tid);
+#else
+		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0);
+#endif
+		RWTexTr[tid] = result.transmittance.x;
+		// The upper composition pass restores opacity after consuming the cirrus prefix.
+		const float opacity = 1.0 - result.transmittance.x;
+		RWTexLum[tid] = float4(min(result.lum, 65504.0), result.layerPrefix < 0.0 ? result.layerPrefix : opacity);
+		RWStormMotion[tid] = result.stormMotion;
+		RWTexAux[tid] = float4(EncodeCloudDepth(result.cloud_depth), EncodeCloudDepth(linearDepth), result.motionMetadata * (1.0 - result.transmittance.x));
+		RWLightningMask[tid] = min(result.lightning, 65504.0);
+	}
 
 void StoreUpperCloudPixel(VolumetricCloudResult upper, uint2 tid)
 {
@@ -344,13 +401,13 @@ void RenderUpperViewPixel(uint2 tid)
 		return;
 	const uint2 pixel = CloudTracePixel(tid);
 	const float3 direction = CloudScreenRay(pixel);
-	const float deviceDepth = CloudSceneDeviceDepth(pixel, 1u);
+	const float deviceDepth = TexDepth[pixel];
 	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 : SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
 	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
 	// Integrate middle segments deterministically; the checkerboard already
 	// moves the view ray. Filter noise by the screen footprint, not march length.
-	const float2 pixelFootprint = 2.0 / max(abs(float2(FrameBuffer::CameraProjUnjittered[0][0], FrameBuffer::CameraProjUnjittered[1][1])) * info.activeFrameDim, 1.0);
-	const VolumetricCloudResult upper = RenderUpperCloudRay(direction, eye, sceneDistance, CloudSpatialMarchHash(pixel), max(pixelFootprint.x, pixelFootprint.y) * CloudTraceScale);
+	const float2 pixelFootprint = 2.0 / max(abs(float2(FrameBuffer::CameraProj[0][0], FrameBuffer::CameraProj[1][1])) * info.activeFrameDim, 1.0);
+	const VolumetricCloudResult upper = RenderUpperCloudRay(direction, eye, sceneDistance, max(pixelFootprint.x, pixelFootprint.y));
 	StoreUpperCloudPixel(upper, tid);
 }
 
@@ -358,10 +415,45 @@ void RenderUpperViewPixel(uint2 tid)
 	RenderUpperViewPixel(tid);
 }
 
-#include "PhysicalSky/UpperCloudTiles.hlsli"
+Texture2D<uint> TexUpperTiles : register(t87);
+RWTexture2D<uint> RWUpperTiles : register(u4);
+groupshared uint UpperTileActive;
 
-	[numthreads(8, 8, 1)] void reproject(uint2 pixel : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void classifyUpperTiles(uint2 tid : SV_DispatchThreadID, uint2 group : SV_GroupID, uint lane : SV_GroupIndex) {
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	if (lane == 0u)
+		UpperTileActive = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	const bool valid = all(tid < uint2(info.lowFrameDim));
+	if (valid) {
+		const uint2 pixel = CloudTracePixel(tid);
+		const float3 direction = CloudScreenRay(pixel);
+		const float deviceDepth = TexDepth[pixel];
+		const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 : SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
+		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+		const float first = UpperCloudFirstDistance(eye, direction, sceneDistance);
+		if (first < 1e30 && (TexVolLowTr[tid] > 0.0 || !UpperCloudOccluded(first, TexVolLowAux[tid].x)))
+			InterlockedOr(UpperTileActive, 1u);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (lane == 0u)
+		RWUpperTiles[group] = UpperTileActive;
+	if (valid && UpperTileActive == 0u) {
+		VolumetricCloudResult empty = (VolumetricCloudResult)0;
+		empty.transmittance = 1.0;
+		empty.cloud_depth = info.rayMarchRange;
+		StoreUpperCloudPixel(empty, tid);
+	}
+}
+
+	[numthreads(8, 8, 1)] void renderUpperTiles(uint2 tid : SV_DispatchThreadID, uint2 group : SV_GroupID)
 {
+	// Uniform group branch keeps visibility bookkeeping out of the long march.
+	if (TexUpperTiles[group] != 0u)
+		RenderUpperViewPixel(tid);
+}
+
+[numthreads(8, 8, 1)] void reproject(uint2 pixel : SV_DispatchThreadID) {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (any(pixel >= uint2(info.activeFrameDim)))
 		return;
@@ -383,8 +475,8 @@ void RenderUpperViewPixel(uint2 tid)
 	spatial.transmittance = TexVolLowTr.SampleLevel(TransmittanceSampler, traceUv, 0);
 	spatial.color = TexVolLowLum.SampleLevel(TransmittanceSampler, traceUv, 0);
 	spatial.metadata = TexVolLowAux.SampleLevel(TransmittanceSampler, traceUv, 0);
-	spatial.lightning = TexLightningTrace.SampleLevel(TransmittanceSampler, traceUv, 0);
-	const float4 spatialStormMotion = TexVolLowStormMotion.SampleLevel(TransmittanceSampler, traceUv, 0);
+	spatial.lightning = CloudReprojectHasTransients ? TexLightningTrace.SampleLevel(TransmittanceSampler, traceUv, 0) : 0.0;
+	const float4 spatialStormMotion = CloudReprojectHasTransients ? TexVolLowStormMotion.SampleLevel(TransmittanceSampler, traceUv, 0) : 0.0;
 	const float4 background = TexVolLowAux.GatherGreen(TransmittanceSampler, traceUv);
 	bool currentValid = all(abs(background - sceneDepth) <= 0.064);
 	current = spatial;
@@ -396,8 +488,30 @@ void RenderUpperViewPixel(uint2 tid)
 		currentValid = ReconstructCloudSurface(currentPosition, sceneDepth, current,
 			currentDepthRange, currentMinimum, currentMaximum, motionDepth, stormMotion);
 #else
-	const bool currentValid = ReconstructCloudSurface(currentPosition, sceneDepth, current,
-		currentDepthRange, currentMinimum, currentMaximum, motionDepth, stormMotion);
+	uint2 traceDimensions;
+	TexVolLowAux.GetDimensions(traceDimensions.x, traceDimensions.y);
+	const float2 traceUv = (clamp(currentPosition, 0.0, float2(traceMaximum)) + 0.5) / traceDimensions;
+	CloudTemporalSample spatial;
+	spatial.transmittance = TexVolLowTr.SampleLevel(TransmittanceSampler, traceUv, 0);
+	spatial.color = TexVolLowLum.SampleLevel(TransmittanceSampler, traceUv, 0);
+	spatial.metadata = TexVolLowAux.SampleLevel(TransmittanceSampler, traceUv, 0);
+	spatial.lightning = CloudReprojectHasTransients ? TexLightningTrace.SampleLevel(TransmittanceSampler, traceUv, 0) : 0.0;
+	const float4 spatialStormMotion = CloudReprojectHasTransients ? TexVolLowStormMotion.SampleLevel(TransmittanceSampler, traceUv, 0) : 0.0;
+	const float4 background = TexVolLowAux.GatherGreen(TransmittanceSampler, traceUv);
+	bool hasSurfaceBounds = false;
+	bool currentValid = all(abs(background - sceneDepth) <= 0.064);
+	current = spatial;
+	motionDepth = spatial.metadata.x;
+	stormMotion = spatialStormMotion;
+	currentDepthRange = 0.0;
+	currentMinimum = 0.0;
+	currentMaximum = 0.0;
+	[branch] if (!currentValid)
+	{
+		currentValid = ReconstructCloudSurface(currentPosition, sceneDepth, current,
+			currentDepthRange, currentMinimum, currentMaximum, motionDepth, stormMotion);
+		hasSurfaceBounds = true;
+	}
 #endif
 	float4 motionMetadata;
 	float motionOpacity;
@@ -411,12 +525,9 @@ void RenderUpperViewPixel(uint2 tid)
 		motionOpacity = spatial.color.a;
 		stormMotion = spatialStormMotion;
 #else
-		uint2 traceDimensions;
-		TexVolLowAux.GetDimensions(traceDimensions.x, traceDimensions.y);
-		const float2 traceUv = (clamp(currentPosition, 0.0, float2(traceMaximum)) + 0.5) / traceDimensions;
-		motionMetadata = TexVolLowAux.SampleLevel(TransmittanceSampler, traceUv, 0);
-		motionOpacity = TexVolLowLum.SampleLevel(TransmittanceSampler, traceUv, 0).a;
-		stormMotion = TexVolLowStormMotion.SampleLevel(TransmittanceSampler, traceUv, 0);
+		motionMetadata = spatial.metadata;
+		motionOpacity = spatial.color.a;
+		stormMotion = spatialStormMotion;
 #endif
 	}
 	const float3 ray = CloudScreenRay(pixel);
@@ -426,7 +537,7 @@ void RenderUpperViewPixel(uint2 tid)
 #ifdef CLOUD_FAST_RECONSTRUCTION
 	const float evolutionBlend = info.noisePadding.y;
 #else
-	const float2 projectionScale = abs(float2(FrameBuffer::CameraProjUnjittered[0][0], FrameBuffer::CameraProjUnjittered[1][1])) * info.activeFrameDim * 0.5;
+	const float2 projectionScale = abs(float2(FrameBuffer::CameraProj[0][0], FrameBuffer::CameraProj[1][1])) * info.activeFrameDim * 0.5;
 	const float evolutionBlend = max(info.noisePadding.y, CloudEvolutionBlend(uncertainty, depth, max(projectionScale.x, projectionScale.y) / max(viewCosine * viewCosine, 1e-4)));
 #endif
 	const float3 cameraDelta = FrameBuffer::CameraPosAdjust.xyz - info.previousCamera - displacement;
@@ -437,7 +548,7 @@ void RenderUpperViewPixel(uint2 tid)
 	bool useHistory = info.historyValid != 0u && all(info.previousFrameDim > 0.0) && clip.w > 0.0 && all(previousUv == saturate(previousUv));
 	if (useHistory) {
 		result = ReconstructCloud(TexVolHistoryTr, TexVolHistoryLum, TexVolHistoryAux, TexLightningHistory,
-			previousUv * info.previousFrameDim - 0.5, int2(info.previousFrameDim) - 1);
+			previousUv * info.previousFrameDim - 0.5, int2(info.previousFrameDim) - 1, false);
 		const float3 historyPosition = RebaseCloudHistoryDepth(result, ray, previousPosition, cameraDelta);
 		const bool tracedPhase = all(((pixel >> (CloudTraceScale - 1u)) & 3u) == CloudPhaseOffset());
 		const bool traced = tracedPhase && (CloudTraceScale == 1u || abs(TexVolLowAux[tracePixel].y - sceneDepth) <= 0.064);
@@ -460,15 +571,44 @@ void RenderUpperViewPixel(uint2 tid)
 				localRotationConfidence = smoothstep(0.0, 0.5, length(rotationPixels)) * saturate(stormMotion.w / max(motionOpacity, 1e-6));
 			}
 		}
-		if (useHistory && currentValid && (any(cameraDelta != 0.0) || evolutionBlend > 0.0 || localRotationConfidence > 0.0))
-			ResolveCloudHistoryVisibility(result, current, currentDepthRange, currentMinimum, currentMaximum, historyPosition, uv, max(evolutionBlend * 2.0, localRotationConfidence));
+		if (useHistory && currentValid && !traced && (result.color.a > 0.0 || current.color.a > 0.0) &&
+			(any(cameraDelta != 0.0) || evolutionBlend > 0.0 || localRotationConfidence > 0.0)) {
+			float visConfidence = max(evolutionBlend * 2.0, localRotationConfidence);
+			if (visConfidence <= 0.0) {
+				const float4 visClip = mul(FrameBuffer::CameraViewProjUnjittered, float4(historyPosition, 1));
+				if (visClip.w > 0.0) {
+					const float2 historyUv = visClip.xy / visClip.w * float2(0.5, -0.5) + 0.5;
+					const float cycleDisplacement = length((historyUv - uv) * info.activeFrameDim) * 16.0;
+					visConfidence = smoothstep(0.0, 0.5, cycleDisplacement);
+				} else {
+					visConfidence = 1.0;
+				}
+			}
+			[branch] if (visConfidence > 0.0)
+			{
+				if (!hasSurfaceBounds) {
+					CloudTemporalSample unusedCurrent;
+					float unusedMotionDepth;
+					float4 unusedStorm;
+					ReconstructCloudSurface(currentPosition, sceneDepth, unusedCurrent,
+						currentDepthRange, currentMinimum, currentMaximum, unusedMotionDepth, unusedStorm);
+				}
+				ResolveCloudHistoryVisibility(result, current, currentDepthRange, currentMinimum, currentMaximum, historyPosition, uv, max(evolutionBlend * 2.0, localRotationConfidence));
+			}
+		}
 #endif
 		if (useHistory && traced) {
 			const float weight = max(CloudHistoryBlend(previousUv - uv), evolutionBlend * 2.0);
-			result.transmittance = BlendCloudTransmittance(result.transmittance, TexVolLowTr[tracePixel], weight);
+			const float tracedTransmission = TexVolLowTr[tracePixel];
+			// An opaque ray has a measured visibility of zero. An older
+			// subnormal value can still reveal the solar disc when blended in.
+			result.transmittance = tracedTransmission == 0.0 && CloudSolarReconstructionRay(ray, info) ?
+			                           0.0 :
+			                           BlendCloudTransmittance(result.transmittance, tracedTransmission, weight);
 			result.color = lerp(result.color, TexVolLowLum[tracePixel], weight);
 			result.metadata = lerp(result.metadata, TexVolLowAux[tracePixel], weight);
-			result.lightning = lerp(result.lightning, TexLightningTrace[tracePixel], weight);
+			if (CloudReprojectHasTransients)
+				result.lightning = lerp(result.lightning, TexLightningTrace[tracePixel], weight);
 		}
 		if (useHistory && currentValid && evolutionBlend > 0.0 && !traced) {
 			result.transmittance = BlendCloudTransmittance(result.transmittance, current.transmittance, evolutionBlend);
@@ -492,7 +632,7 @@ void RenderUpperViewPixel(uint2 tid)
 #ifdef CLOUD_FAST_RECONSTRUCTION
 			result = spatial;
 #else
-			result = ReconstructCloud(TexVolLowTr, TexVolLowLum, TexVolLowAux, TexLightningTrace, currentPosition, traceMaximum);
+			result = ReconstructCloud(TexVolLowTr, TexVolLowLum, TexVolLowAux, TexLightningTrace, currentPosition, traceMaximum, true);
 #endif
 		}
 	}
@@ -504,11 +644,18 @@ void RenderUpperViewPixel(uint2 tid)
 	}
 	if (useHistory || currentValid)
 		result.metadata.y = sceneDepth;
+	// A fully opaque current footprint resolves the disc more reliably than
+	// residual transmission at the coarse march's early-out limit.
+	if (currentValid && current.transmittance == 0.0 && result.transmittance > 0.0 &&
+		result.transmittance <= WeatherCloudTailTransmissionLimit(info) && CloudSolarReconstructionRay(ray, info))
+		result.transmittance = 0.0;
 	RWTexTr[pixel] = saturate(result.transmittance);
 	RWTexLum[pixel] = float4(clamp(result.color.rgb, 0.0, 65504.0), saturate(result.color.a));
 	RWTexAux[pixel] = result.metadata;
 	// A new source invalidates only its mask, not the cloud's color history.
+#ifndef CLOUD_REPROJECT_NO_TRANSIENTS
 	RWLightningMask[pixel] = Lightning::ResolveMasks(result.lightning, currentValid ? current.lightning : float2(0, 0));
+#endif
 }
 
 float3 CloudCubeDirection(float2 pixel, uint face, uint size)
@@ -539,15 +686,32 @@ float3 CloudCubeDirection(float2 pixel, uint face, uint size)
 }
 
 CloudTemporalSample ReconstructCloudCube(TextureCube<float> transmittance, TextureCube<float4> color, TextureCube<float4> depth, TextureCube<float2> mask,
-	float2 position, uint face, uint size)
+	float2 position, uint face, uint size, bool reweightEmpty)
 {
-	const float3 direction = CloudCubeDirection(clamp(position, 0.0, float(size - 1u)), face, size);
-	CloudTemporalSample result;
-	result.transmittance = transmittance.SampleLevel(TransmittanceSampler, direction, 0);
-	result.color = color.SampleLevel(TransmittanceSampler, direction, 0);
-	result.metadata = depth.SampleLevel(TransmittanceSampler, direction, 0);
-	result.lightning = mask.SampleLevel(TransmittanceSampler, direction, 0);
-	return result;
+	if (!reweightEmpty) {
+		const float3 direction = CloudCubeDirection(clamp(position, 0.0, float(size - 1u)), face, size);
+		CloudTemporalSample result;
+		result.transmittance = transmittance.SampleLevel(TransmittanceSampler, direction, 0);
+		result.color = color.SampleLevel(TransmittanceSampler, direction, 0);
+		result.metadata = depth.SampleLevel(TransmittanceSampler, direction, 0);
+		result.lightning = mask.SampleLevel(TransmittanceSampler, direction, 0);
+		return result;
+	}
+	const float2 base = floor(position);
+	float transmittances[4];
+	float4 colors[4];
+	float4 metadata[4];
+	float2 masks[4];
+	[unroll] for (uint i = 0u; i < 4u; ++i)
+	{
+		const float2 pixel = clamp(base + float2(i & 1u, i >> 1u), 0.0, float(size - 1u));
+		const float3 direction = CloudCubeDirection(pixel, face, size);
+		transmittances[i] = transmittance.SampleLevel(TransmittanceSampler, direction, 0);
+		colors[i] = color.SampleLevel(TransmittanceSampler, direction, 0);
+		metadata[i] = depth.SampleLevel(TransmittanceSampler, direction, 0);
+		masks[i] = mask.SampleLevel(TransmittanceSampler, direction, 0);
+	}
+	return ReconstructCloudSamples(transmittances, colors, metadata, masks, saturate(position - base), reweightEmpty);
 }
 
 bool CloudFootprintHasCloud(TextureCube<float4> color, float2 position, uint face, uint size)
@@ -623,7 +787,7 @@ float2 CloudCubePosition(float3 direction, uint face)
 	bool useHistory = info.historyValid != 0u && all(isfinite(previousDirection));
 	if (useHistory) {
 		result = ReconstructCloudCube(TexCubeHistoryTr, TexCubeHistoryLum, TexCubeHistoryAux, TexLightningCubeHistory,
-			historyUv * dims.x - 0.5, face, dims.x);
+			historyUv * dims.x - 0.5, face, dims.x, false);
 		RebaseCloudHistoryDepth(result, direction, previousPosition, cameraDelta);
 		const bool traced = all((tid.xy & 3u) == CloudPhaseOffset());
 		if (traced) {
@@ -638,7 +802,7 @@ float2 CloudCubePosition(float3 direction, uint face)
 		}
 		if (!traced && evolutionBlend > 0.0) {
 			const CloudTemporalSample current = ReconstructCloudCube(TexCubeTraceTr, TexCubeTraceLum, TexCubeTraceAux, TexLightningCubeTrace,
-				(float2(tid.xy) - CloudPhaseOffset()) * 0.25, tid.z, dims.x / 4u);
+				(float2(tid.xy) - CloudPhaseOffset()) * 0.25, tid.z, dims.x / 4u, true);
 			result.transmittance = BlendCloudTransmittance(result.transmittance, current.transmittance, evolutionBlend);
 			result.color = lerp(result.color, current.color, evolutionBlend);
 			result.metadata = lerp(result.metadata, current.metadata, evolutionBlend);
@@ -650,7 +814,7 @@ float2 CloudCubePosition(float3 direction, uint face)
 	}
 	if (!useHistory) {
 		result = ReconstructCloudCube(TexCubeTraceTr, TexCubeTraceLum, TexCubeTraceAux, TexLightningCubeTrace,
-			(float2(tid.xy) - CloudPhaseOffset()) * 0.25, tid.z, dims.x / 4u);
+			(float2(tid.xy) - CloudPhaseOffset()) * 0.25, tid.z, dims.x / 4u, true);
 	}
 	RWTexCubeTr[tid] = saturate(result.transmittance);
 	RWTexCubeLum[tid] = float4(clamp(result.color.rgb, 0.0, 65504.0), saturate(result.color.a));

@@ -9,6 +9,7 @@
 
 #include <detours/detours.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneWidgetBinding.h"
@@ -485,6 +486,43 @@ bool SceneWidgetInterceptor::InterceptColor3(const char* a_label, float* a_value
 		return a_draw(a_value);
 	const auto draw = [&a_draw](const char*, float* a_bound, ImGuiColorEditFlags) { return a_draw(a_bound); };
 	return InterceptColorEdit(draw, a_label, a_value, 3, ImGuiColorEditFlags_None);
+}
+
+bool SceneWidgetInterceptor::InterceptBlendSection(const char* a_label, SceneBlend& a_value,
+	const std::function<bool(SceneBlend&)>& a_drawBody, bool a_collapsingHeader)
+{
+	const auto openHeader = [a_label, a_collapsingHeader]() {
+		return a_collapsingHeader ? ImGui::CollapsingHeader(a_label, ImGuiTreeNodeFlags_SpanAvailWidth) :
+		                            ImGui::TreeNode(a_label);
+	};
+
+	if (!ShouldIntercept()) {
+		if (!openHeader())
+			return false;
+		const bool changed = a_drawBody(a_value);
+		if (!a_collapsingHeader)
+			ImGui::TreePop();
+		return changed;
+	}
+
+	InterceptedCall interceptedCall;
+	SceneWidgetBinding::Guard guard(a_label, SceneWidgetBinding::Value::Blend(&a_value));
+	const bool open = openHeader();
+	const auto headerItem = ImGui::GetCurrentContext()->LastItemData;
+
+	bool changed = false;
+	if (open) {
+		const bool readOnly = guard.IsReadOnly();
+		if (readOnly)
+			ImGui::BeginDisabled();
+		changed = a_drawBody(*guard.Blend());
+		if (readOnly)
+			ImGui::EndDisabled();
+		if (!a_collapsingHeader)
+			ImGui::TreePop();
+	}
+
+	return guard.Finish(changed, &headerItem);
 }
 
 const SceneWidgetInterceptor::Context* SceneWidgetInterceptor::GetArmedContext()

@@ -1,11 +1,13 @@
 #define COMPUTESHADER
 #include "Common/Math.hlsli"
+#include "PhysicalSky/CloudDiffraction.hlsli"
 
 cbuffer DiskPhaseConstants : register(b0)
 {
 	float4 DropletPhase;
-	float4 DiskRadii;        // xyz are Sun, Masser, Secunda.
-	float4 PhaseParameters;  // cirrus forward/backward g, aerosol g, vanilla cloud forward g.
+	float4 DiskRadii;         // xyz are Sun, Masser, Secunda.
+	float4 PhaseParameters;   // cirrus forward/backward g, aerosol g, vanilla cloud forward g.
+	float4 CoronaParameters;  // middle and high diameters in micrometres, start row
 };
 RWTexture2D<float4> OutputPhase : register(u0);
 
@@ -122,8 +124,113 @@ float ConvolveDisk(float theta, float radius, float g, float alpha)
 	return result / (4.0 * Math::PI * halfSin * halfSin);
 }
 
+// A zonal phase convolution raises each Legendre moment to the scattering
+// order. Integrate the narrow HG peak analytically and expand only paths
+// containing at least one broad Draine event. These moments decay rapidly.
+float2 BroadScatterOrders(float mu, float capCos)
+{
+	const float g = DropletPhase.y, g2 = g * g, alpha = DropletPhase.z;
+	const float normalization = rcp(1.0 + alpha * (1.0 + 2.0 * g2) / 3.0);
+	float broadPower = DropletPhase.w * normalization, narrow = 1.0 - DropletPhase.w;
+	float p = 1.0, previous = 0.0;
+	float cap = 1.0, capPrevious = 0.0, derivative = 0.0;
+	float2 orders = 0.0;
+	[loop] for (uint l = 0u; l <= 32u; ++l)
+	{
+		const float n = float(l), odd = 2.0 * n + 1.0;
+		// mu^2 P_l has contributions from degrees l-2, l and l+2.
+		const float up = (n + 1.0) * (n + 2.0) / (odd * (odd + 2.0));
+		const float down = n * (n - 1.0) / (odd * (odd - 2.0));
+		const float broad = broadPower * (1.0 + alpha * (1.0 + up * (g2 - 1.0) + down * (rcp(g2) - 1.0)));
+		const float total = narrow + broad;
+		const float second = broad * (total + narrow);
+		// Average P_l across a uniform disc, including its point-source limit.
+		const float window = l == 0u ? 1.0 : (1.0 + capCos) * derivative / max(n * (n + 1.0), 1.0);
+		orders += (odd * p * window * second) * float2(1.0, total * total + narrow * narrow);
+		const float next = (odd * mu * p - n * previous) / (n + 1.0);
+		const float capNext = (odd * capCos * cap - n * capPrevious) / (n + 1.0);
+		derivative = (n + 1.0) * cap + capCos * derivative;
+		previous = p;
+		p = next;
+		capPrevious = cap;
+		cap = capNext;
+		broadPower *= g;
+		narrow *= DropletPhase.x;
+	}
+	return max(orders, 0.0) / (4.0 * Math::PI);
+}
+
+// Five-point Gaussian expectation over a narrow diameter distribution.
+// Broadening the size distribution fills the dark rings of an ideal Airy pattern.
+static const float2 CoronaParticleSamples[5] = {
+	float2(-2.856970, .01125741), float2(-1.355626, .22207592), float2(0.0, .53333333),
+	float2(1.355626, .22207592), float2(2.856970, .01125741)
+};
+
+float CoronaParticlePhase(float angle, float waveNumber)
+{
+	const float x = angle * waveNumber;
+	const float amplitude = x < .001 ? 1.0 - x * x * .125 : 2.0 * CoronaBessel01(x).y / max(x, 1e-8);
+	return (0.25 / Math::PI) * waveNumber * waveNumber * amplitude * amplitude;
+}
+
+float CoronaDiscPhase(float theta, float radius, float waveNumber, float spread)
+{
+	float mass = 0.0;
+	const float lower = abs(theta - radius);
+	const float upper = theta + radius;
+	const float solidAngle = 4.0 * Math::PI * pow(sin(0.5 * radius), 2.0);
+	[unroll] for (uint p = 0u; p < 5u; ++p)
+	{
+		const float k = waveNumber * (1.0 + spread * CoronaParticleSamples[p].x);
+		float value = 0.0;
+		if (theta < radius) {
+			const float2 bessel = CoronaBessel01(k * lower);
+			value = saturate(1.0 - dot(bessel, bessel));
+		}
+		// Integrate the partially covered scattering rings. The variable
+		// substitution allocates samples to the central lobe of a large disc.
+		if (upper > lower && solidAngle > 1e-10) {
+			const float width = 6.0 / k;
+			const float span = (upper - lower) * width / ((lower + width) * (upper + width));
+			const float interval = k * (upper - lower);
+			const uint panels = interval > 120.0 ? 4u : (interval > 50.0 ? 2u : 1u);
+			const float sinTheta = sin(theta);
+			[loop] for (uint i = 0u; i < 32u * panels; ++i)
+			{
+				const float2 sample = Quadrature[i % 32u];
+				const float u = (float(i / 32u) + sample.x) / float(panels);
+				const float inverse = lerp(width / (lower + width), width / (upper + width), u);
+				const float beta = lower + (lower + width) * (span * u / inverse);
+				const float intersection = 2.0 * sin(0.5 * (radius + theta - beta)) * sin(0.5 * (radius - theta + beta));
+				const float fraction = 2.0 * DiskAsin(sqrt(saturate(0.5 * intersection / max(sinTheta * sin(beta), 1e-20)))) / Math::PI;
+				const float jacobian = span * width / (inverse * inverse);
+				value += (sample.y / float(panels)) * jacobian * (2.0 * Math::PI * beta) * fraction * CoronaParticlePhase(beta, k);
+			}
+		}
+		mass += CoronaParticleSamples[p].y * (solidAngle > 1e-10 ? value / solidAngle : CoronaParticlePhase(theta, k));
+	}
+	return mass;
+}
+
 [numthreads(64, 1, 1)] void main(uint2 pixel : SV_DispatchThreadID) {
-	if (pixel.x >= 2048u || pixel.y >= 3u)
+	pixel.y += uint(CoronaParameters.z);
+	if (pixel.y >= 3u) {
+		if (pixel.x >= CloudCoronaLutSize)
+			return;
+		const uint row = pixel.y - 3u;
+		const uint layer = row / 3u;
+		const float radius = DiskRadii[row % 3u];
+		const float halfChord = sin(0.5 * (radius + CloudCoronaExtent)) * float(pixel.x) / (CloudCoronaLutSize - 1u);
+		const float theta = 2.0 * DiskAsin(halfChord);
+		const float3 k = (Math::PI * CoronaParameters[layer]) / CloudCoronaWavelengths;
+		const float spread = layer == 0u ? 0.09 : 0.22;
+		const float3 phase = float3(CoronaDiscPhase(theta, radius, k.x, spread), CoronaDiscPhase(theta, radius, k.y, spread), CoronaDiscPhase(theta, radius, k.z, spread));
+		const float window = 1.0 - smoothstep(0.72 * CloudCoronaExtent, CloudCoronaExtent, theta - radius);
+		OutputPhase[pixel] = float4(phase * window, 0.0);
+		return;
+	}
+	if (pixel.x >= 2048u)
 		return;
 	const float coordinate = float(pixel.x) / 2047.0;
 	const float edge = min(coordinate, 1.0 - coordinate);
@@ -135,4 +242,10 @@ float ConvolveDisk(float theta, float radius, float g, float alpha)
 	const float aerosol = ConvolveDisk(theta, radius, PhaseParameters.z, 1.0);
 	const float vanilla = ConvolveDisk(theta, radius, PhaseParameters.w, 0.0) + 0.45 * ConvolveDisk(theta, radius, 0.78, 2.0);
 	OutputPhase[pixel] = float4(low, cirrus, aerosol, vanilla);
+	const float narrow = 1.0 - DropletPhase.w;
+	const float narrow2 = narrow * narrow;
+	const float2 broad = BroadScatterOrders(cos(theta), cos(radius));
+	const float peak2 = narrow2 * ConvolveDisk(theta, radius, DropletPhase.x * DropletPhase.x, 0.0);
+	// The intermediate lobe is conditional on at least one broad scatter.
+	OutputPhase[uint2(pixel.x, 9u + pixel.y)] = float4(broad.x, broad.y / (1.0 - narrow2 * narrow2), peak2, low);
 }

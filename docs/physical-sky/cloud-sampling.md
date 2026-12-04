@@ -2,34 +2,25 @@
 
 ## Ray integration
 
-The step follows Nubis Evolved slide 39: `3 + 60 * distance / 16384`, with
-distances in metres, scaled by `marchStepScale` (default 0.8, Medium preset). The march ends
-at the occupied interval's far bound, at `T <= 0.1`, or at `rayMarchRange`
-measured from the camera. Long grazing intervals take as many probes as the
-step function yields. Cirrus uses one sheet intersection and four light probes.
+The weather-cloud view clips each ray to the cloud shell, scene and trace range. Its base spacing is `(3 + distanceMetres * 60 / 16384) * marchStepScale` metres. A lighting interval spans 1.8 base spacings in Quality and four in Performance. Three equal strata contribute independently to optical depth. The fraction of incident light first intercepted in each stratum determines the position and material used to evaluate lighting for the interval.
 
-Parabolic intersections retain both near and far pieces of the NDF layer and
-clip against geometry and the planet. The cirrus intersection splits these
-pieces when needed, preserving front-to-back compositing even above the sheet
-or when NDF heights extend across it. `rayMarchRange` includes the clear
-approach and gaps; it does not restart at cloud entry. Its default remains
-32 km, independently of the step's 16384 m adjustment distance.
+Each density probe moves within its own stratum. Within 250 m it uses the legacy frame-varying hash. Farther out it uses the legacy spatial hash at the full-resolution checkerboard pixel, so its phase repeats at every visit. The weather ray accumulates the legacy visible-density motion moment at each unjittered stratum entrance. The checkerboard represents 16 native pixel phases in both modes.
 
-The boundary prepass narrows the main-view interval where its finite grid
-covers the ray. Cubemap height bounds provide a separate conservative clip.
-A dimensional profile at or below 0.05 doubles the next step. Neither path
-retries the previous coarse step or samples a horizontal distance field.
-Noise mip is `floor(dimensionalProfile * 3 + mipBias)`, with bias 0 for view
-queries and 2 for light queries. See the [profile noise contract](noise-contract.md).
-The XY noise-warp lookup is skipped when its weight is exactly zero, above
-approximately 5% of local cloud height; the noise coordinates remain unchanged.
+For finite column maps the marcher clips the empty prefix against the weather height bounds. The lit column path also probes 256 depth bins along two fixed rays per 32 × 32 native pixels. A density or near-interface hit marks a bin. Expansion over neighbouring tiles and one depth bin on each side protects nearby rays. A ray advances by whole march intervals across estimated gaps, preserving its step phase. An isolated narrow sheet can still fall between the guide probes. The other weather paths evaluate the three strata directly.
 
-Samples within 250 m use temporal ray-start jitter. Distant samples use stable
-spatial jitter. Lighting uses deterministic local midpoints, independently of
-the view-ray jitter. Integration uses `T_step = exp(-extinction * stepMetres)`
-and `weight = T * (1 - T_step)`. Marching stops at `T <= 0.1`. Final transmittance
-is remapped to `saturate((T - 0.1) / 0.9)`. This cutoff/remap is an artistic
-approximation; the individual Beer step integral is invariant to subdivision for a constant source.
+Both modes sample the first 250 m toward the sun in the world density field. For a full 250 m path the two probe distances are 31.25 m and 156.25 m. The solar interval sets the noise footprint. All disk rays share the near column, so fully extinguished native and reduced far beams can return zero before evaluating it. Each occupied lighting interval samples the beam, sky and world light fields at its representative collision. Reusing the beam across successive intervals switched the refresh positions with the native checkerboard phase and left a four-pixel pattern in bright areas.
+
+Each diffuse cell contains a 2 × 2 × 2 array of solar subcells. Each subcell records its optical depth and density-weighted incident solar luminance. Beams traverse the subcells in order, attenuate over their actual chord lengths and deposit absorbed power in the enclosing diffuse cell. The diffuse solve uses the volume-averaged extinction of those same eight subcells.
+
+Each update retains the published wind-relative grid origin while it covers the new focus within the allowed margin. The root reserves room for the trace radius. Refined grids normally allow six cells of travel. At low solar elevations, half a root cell of height uncertainty can project beyond this margin. Along the affected horizontal axis the first refinement allocates up to a quarter of its width toward the light and reduces its travel margin accordingly. The solve recomputes lighting on that layout. Returning the camera to a previous position can leave a different valid grid origin within the margin.
+
+Each refined transport grid receives distant light from its parent on planes fixed to the wind-relative lattice. Along a sweep the planes are two parent cells apart on the stepping axis. Adjacent segments share the same scattering in the intervening fine cells. Their incident radiances differ only by the attenuated difference at the boundary. Blending these segments lets a world point keep its nearby scattering as the camera moves the grid.
+
+The far solar column and the hemispherical sky field share a wind-relative XY lattice with curved altitude slices. When the camera crosses a tile, overlapping texels transfer at integer offsets. Newly exposed strips integrate their own columns. The indirect field uses the same alignment and a 12 km margin for incoming light paths. It retains both directional moments in the overlap and refreshes the usual two altitude slices during a scroll. The sun volume interpolates cube-root optical depth and cubes the result before evaluating transmission. This reduces darkening where a filter footprint straddles a clear ray and an opaque one. The phase function follows the scattering angle at the cloud. Terrain, scene shadow cascades and upper-cloud shadows attenuate incident light at the receiver.
+
+Direct transmission follows Beer–Lambert extinction to the end of the ray or to half the smallest positive R16_FLOAT value. An optically thick cloud can therefore extinguish a bright solar disk completely. When remaining transmission falls to 0.001 the weather marcher can omit further cloud-source lighting while accumulating extinction. Diffuse transport has a separate coefficient for in-scattering.
+
+Authored local volumes use a separate distance-based marcher. The main-view volcanic path keeps both modes at the same spacing within 512 m. In Performance the spacing increases smoothly to twice the Quality spacing at 3 km. Both modes still evaluate the plume material at each sample. Cubemaps have a separate sampling budget.
 
 ## Wind
 
@@ -63,31 +54,26 @@ have dimensions `ceil(width / 4)` by `ceil(height / 4)` and store those rays;
 they do not define a lower-resolution camera or pixel footprint.
 
 History and resolved output both have full framebuffer dimensions. Each frame
-reprojects history using opacity-weighted cloud depth, the previous successful
-capture's camera matrix/position, and wind displacement. The camera matrix
-includes the capture's projection jitter, matching current depth/ray coordinates.
+reprojects history using cloud depth, the previous successful
+capture's view-projection matrix and position, and wind displacement.
+The traced ray uses the current frame's inverse view-projection matrix.
+These two matrices include the projection offsets of their respective frames.
 The active viewport comes from the draw's per-frame DR parameters and the cloud
 texture allocation. Ray, depth and motion UVs use that same coordinate system.
 History stores the previous successful capture's viewport extent, including its
 fractional part, and clamps taps to that capture's integer active bounds. DR size
 changes retain history and do not reset cubemap accumulation. Trace dispatches
-cover only the current active region. Traced pixels update from their actual
-sample. Other valid pixels retain reprojected history. Four trace neighbours
-supply only missing history, with scene-depth rejection; there is no spatial
-upscale pass applied to the accumulated result. When none of the four matches
-the pixel's scene depth, a 6 x 6 trace window is searched instead. This avoids
-reconstructing sky gaps in foliage from foreground rays that stop before the clouds
-only when the window contains a depth-matched sample. Otherwise the pixel has no
-valid current sample and motion falls back to a bilinear trace
-sample without depth rejection. Gaps wider than the window can therefore still show foreground leakage.
+cover only the current active region.
 
-Temporary hole fills have validity 0.5; actual samples have validity 1. Their
-first traced update replaces the fill. A traced pixel mixes its reprojected
-history with its own new sample by `(1 - 0.8 * sqrt(relativeColourDifference))`
-times the projected-motion weight; `temporalAccumulationFactor` scales how far
-that weight is applied, and is 1 by default. Untraced pixels keep the
-reprojected history unchanged. Colour and opacity come from the same weight;
-clear sky does not contribute to cloud-depth moments. Configuration changes,
+Both modes run the reconstruction from revision `363ac0246` at trace scale one.
+The traced phase uses its native sample with a weight from one half at rest to
+one with image motion. Untraced pixels retain bilinearly reprojected history
+while their background depth matches. The standard path also tests visibility
+using the local depth range and motion. Current weather and local volumes
+supply their displacement in world space.
+
+Four trace neighbours supply the current estimate. Both modes reject taps with
+mismatched scene depths and search a 6 × 6 trace window when necessary. Topology changes,
 shader/texture reload, time reversal and gaps over 0.25 seconds invalidate
 history. Snapshots and the phase index advance only after main and cubemap
 reconstruction complete.
@@ -99,13 +85,13 @@ and wind, independently of screen rotation. Depth is stored as an
 opacity-weighted moment for cube filtering; metadata W is reserved. Steady-state ray count
 is 1,536 per frame, versus 8,192 for the former two-full-face schedule.
 
-The NDF volume and cirrus sheet share wind displacement and one representative
-depth. Parallax between layers, disocclusion and rapidly changing light still
+The NDF volume and cirrus sheet contribute to one representative motion depth.
+Parallax between layers, disocclusion and rapidly changing light still
 need runtime assessment; one depth cannot represent arbitrary multilayer motion.
 
 ## Resources and validation
 
-Cloud parameters use a 480-byte constant buffer at compute b1. CPU members
+Cloud parameters use a 1,360-byte constant buffer at compute b1. CPU members
 follow HLSL 16-byte register packing, including the row-major history matrix.
 Shared textures occupy t1–t12; t0 is unused. Ambient hemisphere normalization
 and unattenuated ground radiance are evaluated once per ray. Sunlight and
@@ -122,8 +108,31 @@ sizes), native pixel recovery, all cube texel orientations, ordered interval
 coverage, Beer integration and edge-depth moments.
 No C++ build, shader compilation, GPU render or timing is part of these checks.
 
+## Checking a visible band in a capture
+
+Choose the crop on the presented image and follow the same pixels through
+cloud trace, history, cloud composite and present. Inspect transmission and
+radiance separately. In frame 36067, transmission is zero throughout the
+448 × 320 backlit crop beginning at (2280, 1152). Its curved bands are visible
+in cloud radiance. A test restricted to partially transmitting rays misses
+this part of the image.
+
+For a static native-ray comparison, hold the captured projection fixed and
+place each of the 16 trace phases at its native pixels. For a history
+comparison, replay the captured projection jitter and feed back the outputs of
+the production reconstruction. Evaluate both against dense integration on
+matching rays. Return the test crop's RGB radiance and transmission to the
+captured cloud composite and read the presented RGB pixels. First substitute
+the capture's own values and check that those pixels reproduce the original.
+This retains the scene background, exposure and post-processing when comparing
+edge detail.
+
 ## Reference
 
 [Nubis Evolved, SIGGRAPH 2022](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-NubisEvolved-NoVideos.pdf):
 slides 39, 48, 54, 59, 157 and 187. Curved interval ordering,
 phase permutation, cube history and storage formats are adaptations for Physical Sky.
+
+Physical Sky uses the BA channels to displace a moist lobe. On a mixed flank, a narrow range of the RG field defines a folded sheet that can extend beyond the receding lobe into the gap beside it. Each finer band inherits the local mixing state and displaces a narrower part of the same interface. Water content rises more steeply inside a coherent lobe than inside a diluted sheet. The outer limits of each band stay fixed, and the density of a wet core has a lower bound. Both the lobes and the sheets move with the underlying cloud coordinates. [Nubis, Cubed, SIGGRAPH 2023, pp. 87–118](https://advances.realtimerendering.com/s2023/index.html)
+
+Transported and shallow column fields use three NVDF bands. Baked weather profiles already supply a Worley parent and use the two shorter bands. These rules approximate entrainment and evaporation for rendering. The channel thresholds and displacement limits are texture calibrations.

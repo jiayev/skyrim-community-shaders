@@ -41,14 +41,17 @@ float ProjectedAPColumnTransmittance(uint2 column, uint3 dimensions, float light
 	return exp(-ProjectedAPShadow.SampleLevel(LinearSampler, uvw, 0));
 }
 
-float AtmosphereCloudTransmittance(float3 worldPosition, float fallback)
+float AtmosphereCloudTransmittance(float3 worldPosition, bool needLocalShadow, out float localShadow)
 {
+	localShadow = 1.0;
 	const SharedData::PhysSkyData sky = SharedData::physSkyData;
 	if (!sky.enableVolumetricClouds || sky.volCloudLowThickness <= 0.0)
-		return fallback;
+		return localShadow;
 	const float4 profile = CloudShadowVolume::MeanProfile.Load(int3(0, 0, 0));
-	if (profile.w != 2.0)
-		return fallback;
+	if (profile.w != 2.0) {
+		localShadow = PhysSky::GetDirlightTransmittance(worldPosition, LinearSampler, true).x;
+		return localShadow;
+	}
 	const float4 box = CloudShadowVolume::MeanProfile.Load(int3(2, 0, 0));
 	const float3 cloudPosition = worldPosition - float3(0, 0, sky.zBottom);
 	const float4 caster = CloudShadowVolume::MeanProfile.Load(int3(1, 0, 0));
@@ -63,8 +66,11 @@ float AtmosphereCloudTransmittance(float3 worldPosition, float fallback)
 		const float2 uv = (float2(dot(cloudPosition, across), dot(cloudPosition, up)) - projection) / size + 0.5;
 		const float2 edge = min(uv, 1.0 - uv) * apDimensions.xy;
 		const float weight = smoothstep(0.5, 2.0, min(edge.x, edge.y));
+		// The projected column fully replaces the fallback in the interior.
+		[branch] if (needLocalShadow || weight < 1.0)
+			localShadow = PhysSky::GetDirlightTransmittance(worldPosition, LinearSampler, true).x;
 		if (weight <= 0.0)
-			return fallback;
+			return localShadow;
 
 		const float2 texel = clamp(uv * apDimensions.xy - 0.5, 0.0, float2(apDimensions.xy) - 1.0);
 		const uint2 low = uint2(texel);
@@ -75,16 +81,17 @@ float AtmosphereCloudTransmittance(float3 worldPosition, float fallback)
 		const float c = ProjectedAPColumnTransmittance(uint2(low.x, high.y), apDimensions, lightDistance);
 		const float d = ProjectedAPColumnTransmittance(high, apDimensions, lightDistance);
 		const float2 fraction = frac(texel);
-		return lerp(fallback, lerp(lerp(a, b, fraction.x), lerp(c, d, fraction.x), fraction.y), weight);
+		return lerp(localShadow, lerp(lerp(a, b, fraction.x), lerp(c, d, fraction.x), fraction.y), weight);
 	}
 
+	localShadow = PhysSky::GetDirlightTransmittance(worldPosition, LinearSampler, true).x;
 	if (any(abs(worldPosition.xy - box.xy) >= 0.5 * box.z))
-		return fallback;
+		return localShadow;
 	uint2 dimensions;
 	CloudShadowVolume::MeanProfile.GetDimensions(dimensions.x, dimensions.y);
 	float tailWeight;
 	return CloudShadowVolume::ProjectedTransmittance(cloudPosition, profile, caster, box, projection,
-		dimensions - 1u, fallback, tailWeight)
+		dimensions - 1u, localShadow, tailWeight)
 	    .x;
 }
 
@@ -114,8 +121,12 @@ float MediumVisibility(float3 position, out float atmosphereVisibility, out floa
 		layerShadow = CloudShadows::GetCloudShadowMult(position, LinearSampler);
 #endif
 	const float3 worldPosition = position + FrameBuffer::CameraPosAdjust.xyz;
-	const float volumeShadow = PhysSky::GetDirlightTransmittance(worldPosition, LinearSampler, true).x;
-	const float apVolumeShadow = AtmosphereCloudTransmittance(worldPosition, volumeShadow);
+	bool needLocalShadow = false;
+#ifdef EXP_HEIGHT_FOG
+	needLocalShadow = ViewAtmosphere::Data[0].flags.y != 0u;
+#endif
+	float volumeShadow;
+	const float apVolumeShadow = AtmosphereCloudTransmittance(worldPosition, needLocalShadow, volumeShadow);
 	const float2 remap = SharedData::physSkyData.cloudShadowRemapRange;
 	// MS LUTs assume clear-sky illumination. Keep cloud transport on that source
 	// beyond the direct-shadow box, including light scattered by the clouds.

@@ -7,37 +7,6 @@ float CloudLowPhase(float3 viewDir)
 	return SampleLightDiscPhase(viewDir, CloudDisc(), CloudDiskIndex()).x;
 }
 
-#if defined(CLOUD_MAIN_DISPATCH) || defined(CLOUD_VOXEL_VIEW)
-/** @brief Fraction of the cloud light disc's screen neighbourhood showing sky, the same test as the sun glare. */
-float GetCloudLightScreenVisibility()
-{
-	const float4 lightCS = mul(FrameBuffer::CameraViewProj, float4(CloudDisc().xyz, 0.0));
-	if (lightCS.w <= 0.0)
-		return 1.0;
-	const float2 lightUV = lightCS.xy / lightCS.w * float2(0.5, -0.5) + 0.5;
-	uint visibleSamples = 0;
-	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; i++)
-	{
-		const float2 sampleUV = lightUV + FlareOcclusion::GetSampleOffset(i);
-		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || TexDepth.Load(SharedData::ConvertUVToSampleCoord(sampleUV)) >= 1.0;
-	}
-	return FlareOcclusion::GetVisibility(visibleSamples);
-}
-#endif
-
-/** @brief Low-cloud phase with its forward peak, the part above the phase 5 deg past the disc edge, faded out while geometry hides the light. */
-float ApplyCloudForwardPeakOcclusion(float phase)
-{
-#if defined(CLOUD_MAIN_DISPATCH) || defined(CLOUD_VOXEL_VIEW)
-	static const float kPeakWidth = 0.08726646;  // 5 deg past the disc edge
-	const uint index = CloudDiskIndex();
-	const float edgeCosine = cos(SharedData::physSkyData.diskAngularRadius[index] + kPeakWidth);
-	const float peakFloor = lerp(DISK_PHASE_ISOTROPIC.x, SampleDiskPhase(edgeCosine, index).x, CloudDisc().w);
-	[branch] if (phase > peakFloor) return lerp(peakFloor, phase, GetCloudLightScreenVisibility());
-#endif
-	return phase;
-}
-
 float CloudCirrusPhase(float3 viewDir)
 {
 	return SampleLightDiscPhase(viewDir, CloudDisc(), CloudDiskIndex()).y;
@@ -82,7 +51,7 @@ float3 CloudAmbientRadiance(float3 planetPos, CloudAmbient ambient)
 float CloudCirrusLightDistance(float lightCosine)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float radius = (info.cloudCurvatureRadius + info.cirrusAltitude) * GAME_UNIT_TO_M;
+	const float radius = (0.5 * info.cloudCurvatureRadius + info.cirrusAltitude) * GAME_UNIT_TO_M;
 	const float halfThickness = 0.5 * info.cirrusLightThickness;
 	const float b = radius * lightCosine;
 	const float outerC = halfThickness * (2.0 * radius + halfThickness);
@@ -135,12 +104,11 @@ float TraceNdfLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, floa
 	const bool weatherCloud = !ndf.stormVolume;
 	const uint budget = uint(10.0 - saturate((viewDistance - 512.0) * 0.00040192925) * 6.0);
 	const uint count = weatherCloud ? max(budget, 6u) : budget;
-	const float extentMeters = weatherCloud ? WeatherLocalLightDistance * info.weatherWorldScale :
+	const float extentMeters = weatherCloud ? WeatherLocalLightDistance :
 	                                          240.0 - saturate(ndf.height_fraction * 3.3333333) * 120.0;
 	const float spacingMeters = extentMeters / count;
 	const float cosine = dot(viewDir, info.dirlightDir);
 	const float angularOffset = -0.25 * cosine;
-	const float jitter = CloudLightProbeJitter(pos.xy * GAME_UNIT_TO_M);
 	const bool eruption = ndf.stormVolume && IsVolcanic(CloudStorms[ndf.stormIndex]);
 	[loop] for (uint i = 0u; i < count; ++i)
 	{
@@ -148,14 +116,13 @@ float TraceNdfLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, floa
 		const float fraction = index / count;
 		const float angularScale = angularOffset + 0.5 + fraction * fraction * fraction * (0.5 - angularOffset);
 		// Resolve the ash billows near the surface before widening the probe cone.
-		// Uniform 30 m spacing plus a full-cell jitter skipped these lobes entirely.
-		const float nearFraction = (index + jitter * 0.5) / count;
+		// Keep the probes centred on their strata for adjacent checkerboard rays.
 		// Keep short intervals at the illuminated edge and integrate the full
 		// requested path through the much thicker weather cloud behind it.
 		const float weatherFraction = float(i + 1u) / count;
 		const float distanceMeters = weatherCloud ? weatherFraction * weatherFraction * extentMeters :
-		                             eruption     ? nearFraction * nearFraction * nearFraction * extentMeters :
-		                                            (fraction * extentMeters + jitter * spacingMeters) * angularScale;
+		                             eruption     ? fraction * fraction * fraction * extentMeters :
+		                                            fraction * extentMeters * angularScale;
 		const float3 samplePos = pos + info.dirlightDir * (distanceMeters * GAME_UNITS_PER_METER);
 		CloudDensityContext context;
 		// Filter the light probes separately from the detailed view density.
@@ -200,7 +167,6 @@ float TraceCloudLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, fl
 // Local isotropic closure: https://zhuanlan.zhihu.com/p/457997155
 float CloudScatteringSeries(float opticalDepth, float albedo)
 {
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	const float transmission = exp(-opticalDepth);
 	const float opacity = opticalDepth < 0.001 ? opticalDepth * (1.0 - 0.5 * opticalDepth) : 1.0 - transmission;
 	const float recirculation = albedo * opacity;
@@ -327,8 +293,7 @@ float CloudLightOpticalDepth(float3 pos, float3 viewDir, CloudMaterialSample ndf
 float3 CloudIncidentSunlight(float3 pos)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float3 planetPosition = pos + float3(-FrameBuffer::CameraPosAdjust.xy, info.planetRadius);
-	return SampleAtmosphereLightTr(TexTransmittance, TransmittanceSampler, planetPosition, info.dirlightDir, SharedData::physSkyData.diskAngularRadius[CloudDiskIndex()]) * GetCloudDirectionalLightColor();
+	return sampleExternalSunTransmittance(pos, info.dirlightDir) * GetCloudDirectionalLightColor();
 }
 
 float CloudDirectScatterAmount(float extinction, float viewDepth)
@@ -385,29 +350,14 @@ float3 ShadeCloudLighting(float3 pos, CloudMaterialSample ndf, float extinction,
 	return ShadeCloudLighting(pos, ndf, extinction, viewDepth, viewOpacity, phase, opticalDepth, multipleScattering);
 }
 
-// Ambient reflectance for water clouds.
-static const float CloudAmbientReflectance = 120.0 / 255.0;
-
-float2 WeatherScatteringWeights(CloudMaterialSample material, float referenceExtinction, float extinction, float viewDepth, float opacity)
+float WeatherDirectScatterWeight(float extinction, float viewDepth, float opacity)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	// At the UI minimum the droplets scatter their full albedo even in a dilute fringe.
 	const float gateDensity = max(extinction, 0.001);
-	const float direct = gateDensity >= info.scatterDensityThreshold ? 1.0 :
-	                                                                   CloudDirectScatterAmount(gateDensity, viewDepth) / max(opacity, 1e-12);
-	material.referenceExtinction = referenceExtinction;
-	const float multiple = info.msStrength > 0.0 && info.msAlbedo > 0.0 ? CloudMultipleScattering(extinction, material) : 0.0;
-	return float2(direct, multiple);
+	return gateDensity >= info.scatterDensityThreshold ? 1.0 : CloudDirectScatterAmount(gateDensity, viewDepth) / max(opacity, 1e-12);
 }
 
-float3 ShadeWeatherScattering(float3 pos, float2 scattering, float phase, float2 sunTransmission)
-{
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float source = scattering.x * phase * sunTransmission.x + info.msStrength * scattering.y * sunTransmission.y;
-	return source * info.msAlbedo * info.cloudLightingScale * CloudIncidentSunlight(pos) * CloudExternalSunTransmission(pos);
-}
-
-#ifdef WEATHER_VIEW
 // Within a homogeneous interval absorption is proportional to exp(-tau * x).
 float WeatherAbsorptionCentroid(float tau, float transmission, float opacity)
 {
@@ -416,18 +366,67 @@ float WeatherAbsorptionCentroid(float tau, float transmission, float opacity)
 	return rcp(tau) - transmission / opacity;
 }
 
-float3 WeatherViewSource(float3 pos, float2 scattering, float ambient, float phase, float2 sunTransmission)
+// Native and reduced extinction have separate interval integrals. The direct beam
+// and the unscattered part of the broad lobe cancel once when the two are combined.
+void EvaluateWeatherSolarInterval(float3 pos, WeatherSolarDisk disk, float directWeight, float phase, float2 sun,
+	float prefix, float tau, float opacity, float3 solarWorld, out float3 native, out float3 transported)
 {
-	float3 radiance = ShadeWeatherScattering(pos, scattering, phase, sunTransmission);
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	[branch] if (ambient > 0.0 && info.ambientStrength > 0.0 && info.msAlbedo > 0.0)
+	const float3 local = info.msAlbedo * info.cloudLightingScale * CloudIncidentSunlight(pos) * CloudExternalSunTransmission(pos);
+	native = opacity * directWeight * phase * sun.x * local;
+	transported = 0.0;
+	[branch] if (info.msStrength > 0.0 && info.msAlbedo > 0.0)
 	{
-		const float3 sky = CloudAmbientLight::SkySource(pos);
-		radiance += ambient * CloudAmbientPhase.y * info.ambientStrength * info.cloudLightingScale * sky;
+		const float broad = info.lowCloudPhase.w;
+		const float reduced = 1.0 - info.msAlbedo * (1.0 - broad);
+		const float interval = CloudOpacity(reduced * tau) / reduced;
+		const float distance = -log(max(sun.x, 1e-30)) + prefix + tau * WeatherAbsorptionCentroid(tau, exp(-tau), max(opacity, 1e-20));
+		const float narrow = WeatherNarrowPhase.SampleLevel(TransmittanceSampler, float2(disk.angle, (0.5 + min(80.0, distance)) / 81.0), 0);
+		const float firstBroad = broad * disk.broadPhase;
+		native -= info.msStrength * opacity * firstBroad * sun.x * local;
+		const float3 world = info.msAlbedo * info.cloudLightingScale * solarWorld;
+		transported = info.msStrength * interval * (sun.y * (firstBroad + narrow) * local + broad * world);
 	}
-	return radiance;
 }
 
+void WeatherSolarInterval(float3 pos, WeatherSolarDisk disk, float directWeight, float phase, float2 sun,
+	float prefix, float tau, float opacity, out float3 native, out float3 transported)
+{
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	const float3 solarWorld = (info.msStrength > 0.0 && info.msAlbedo > 0.0) ? SampleTransportedSunlight(pos, disk) : 0.0;
+	EvaluateWeatherSolarInterval(pos, disk, directWeight, phase, sun, prefix, tau, opacity, solarWorld, native, transported);
+}
+
+#ifdef WEATHER_VIEW
+float3 WeatherSkySource(float3 pos, WeatherSolarDisk disk)
+{
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	float3 sky = 0.0;
+	[branch] if (info.ambientStrength > 0.0 && info.msAlbedo > 0.0)
+		sky = CloudAmbientPhase.y * info.ambientStrength * info.cloudLightingScale * SampleTransportedSky(pos, disk);
+	return sky;
+}
+
+float3 WeatherViewInterval(float3 pos, WeatherSolarDisk disk, float directWeight, float phase, float2 sun,
+	float prefix, float tau, float opacity, float transmittance, out float3 environment)
+{
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+#	ifndef WEATHER_NO_DIRECTIONAL_LIGHT
+	const bool wantSolar = info.msStrength > 0.0 && info.msAlbedo > 0.0;
+	const bool wantSky = info.ambientStrength > 0.0 && info.msAlbedo > 0.0;
+	float3 solarWorld = 0.0, skyWorld = 0.0;
+	[branch] if (wantSolar || wantSky)
+		SampleTransportedLight(pos, disk, wantSolar, wantSky, solarWorld, skyWorld);
+	environment = wantSky ? (transmittance * opacity * CloudAmbientPhase.y * info.ambientStrength * info.cloudLightingScale * skyWorld) : 0.0;
+	float3 native, transported;
+	EvaluateWeatherSolarInterval(pos, disk, directWeight, phase, sun, prefix, tau, opacity, solarWorld, native, transported);
+	const float reduced = 1.0 - info.msAlbedo * (1.0 - info.lowCloudPhase.w);
+	return environment + transmittance * native + exp(-reduced * prefix) * transported;
+#	else
+	environment = transmittance * opacity * WeatherSkySource(pos, disk);
+	return environment;
+#	endif
+}
 #endif
 
 float3 CloudLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, float extinction, float viewDepth, float viewOpacity,

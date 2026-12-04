@@ -292,13 +292,6 @@ float VoxelLightingIntegral(uint index, float3 uv)
 float TraceVoxelLighting(float3 pos, float viewDistance)
 {
 	const float3 metres = pos * GAME_UNIT_TO_M;
-	// Native spatial hash is shared by all three fine probes at this point.
-	uint hash = asuint(metres.x);
-	hash = (((hash >> 16u) ^ (hash & 0x00ffffffu)) * 10368889u) + asuint(metres.y);
-	hash = (((hash >> 16u) ^ (hash & 0x00ffffffu)) * 10368889u) + asuint(metres.z);
-	hash = ((hash >> 16u) ^ (hash & 0x00ffffffu)) * 10368889u;
-	hash = ((hash >> 16u) ^ (hash & 0x00ffffffu)) * 10368889u;
-	const float jitter = asfloat(((hash >> 16u) ^ (hash & 0x007fffffu)) | 0x3f800000u) - 1.5;
 	const float3 direction = VolumetricCloudBuffer[0].dirlightDir;
 	float depth = 0.0;
 	CLOUD_VOXEL_INSTANCE_LOOP for (uint i = 0u; i < CloudVoxelCount(); ++i)
@@ -310,7 +303,7 @@ float TraceVoxelLighting(float3 pos, float viewDistance)
 		float fine = 0.0;
 		[unroll] for (uint probe = 0u; probe < 3u; ++probe)
 		{
-			const float3 samplePos = metres + direction * ((probe + 1.0 + jitter) * (16.0 / 3.0));
+			const float3 samplePos = metres + direction * ((probe + 0.5) * (16.0 / 3.0));
 			const float3 sampleUv = VoxelCoordinates(samplePos, cloud);
 			if (any(sampleUv < 0.0) || any(sampleUv > 1.0))
 				continue;
@@ -336,7 +329,7 @@ float CloudVoxelStep(float3 pos, float distance, float angularFootprint, out uin
 		if (all(uv >= 0.0) && all(uv <= 1.0)) {
 			const float sdf = VoxelSignedDistance(uv, cloud);
 			step = min(step, max(baseStep, sdf));
-			// Native VoxelCloudComputeShader tests SDF before jittering the sample.
+			// The SDF is evaluated before the first in-volume sample.
 			// Empty-space steps must not evaluate modeling, noise or lighting.
 			if (sdf < 0.0) {
 				if (i < 32u)

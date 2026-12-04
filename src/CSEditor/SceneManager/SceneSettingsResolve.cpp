@@ -871,7 +871,13 @@ void SceneSettingsManager::ResolveWeatherSettings(
 			return;
 		const auto from = previousValue.value_or(lowerValue);
 		const auto to = currentValue.value_or(lowerValue);
-		resolved[address] = SceneBlend::Interpolate(from, to, weather.lerp);
+		if (weather.lerp > 0.f && weather.lerp < 1.f && from.is_number() && std::abs(to.get<float>() - from.get<float>()) > 180.f &&
+			MatchesSceneSettingPolicy(GetSceneSettingAddress(address.featureShortName, address.settingPath, address.settingKey), SceneSettingsPolicy::kCircularDegrees)) {
+			const float start = from.get<float>();
+			resolved[address] = std::remainder(start + weather.lerp * std::remainder(to.get<float>() - start, 360.f), 360.f);
+		} else {
+			resolved[address] = SceneBlend::Interpolate(from, to, weather.lerp);
+		}
 	};
 
 	for (const auto& [address, _] : currentValues)

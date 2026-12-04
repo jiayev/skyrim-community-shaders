@@ -8,12 +8,10 @@ shows a live altitude profile so the deck and cirrus heights can be read at a gl
 
 1. **Weather Map** — decide where cloud masses form, which cloud types dominate, and how their
    heights vary. This is the macro shape of the sky.
-2. **Low Clouds** — place that weather in the sky (base altitude and height span), set the horizontal
-   scale and curvature, then shape the silhouette (bottom spread, softness, top expansion) and set
-   density (extinction).
+2. **Low Clouds** — set the ordinary and storm layer bases independently in world metres, then tune base fade, erosion and extinction. In a legacy weather map, G selects the ordinary profile and A selects the storm profile. A mixed low-cloud map supplies the local thickness and billow strength directly.
 3. **Local Cloud** — place one authored cloud map in the world for hero shapes.
 4. **Cirrus** — add the high ice-cloud veil, with its own coverage/type weather and lighting.
-5. **Cloud Motion** — set the wind vector, internal development and disturbance.
+5. **Cloud Motion** — set the wind vector, internal development and disturbance. Development also advances the three-dimensional transport of moist air within convective clouds. Setting it to zero holds the current transport phase.
 6. **Lighting** — tune brightness, directional/view extinction, scattering, ambient response and the
    advanced source integration.
 7. **Quality & Performance** — ray range, shadow-volume range and march step size. A shorter range and
@@ -24,6 +22,61 @@ shows a live altitude profile so the deck and cirrus heights can be read at a gl
 The order is deliberate: distribution first, then physical placement and shape, then the second layer,
 then animation and light. It also keeps the expensive quality controls out of the way until the look
 is worth paying for.
+
+## Painted weather maps
+
+Install each map as `Data/Textures/PhysicalSky/WeatherMaps/<name>/Weather.dds`. Open **Cloud distribution → Painted weather map** and select the folder name. Reopening the list discovers newly installed maps. Selecting the same map again reloads an edited DDS.
+
+### Mixed low clouds
+
+Choose **Low Clouds → Cloud species preset → Mixed low clouds** to generate sheets, cellular banks and shallow to towering cumulus together. **Weather Coverage** controls condensation. **Cloud Type Index** controls regional instability and **Cloud Type Variation** controls its spatial contrast. Cell spacing is measured in metres. **Cloud Motion → Development** advances the moisture field. The camera and low wind move the sampling window over a fixed pattern. Clear any selected painting or reduce **Painted map influence** to see the generated field. Each low-cloud preset preserves that influence.
+
+The mixed layout and painted column maps share one density function and the ordinary cloud base. **Cumulus peak extinction** sets their common material strength. The preview displays coverage, reference depth above cloud base and billow strength. When legacy and column maps coexist, **Show low-cloud column map** switches between the two textures. A snapshot of a column map includes its wind-relative centre and span. The current scene supplies the cloud base and wind displacement on reload.
+
+The four cumulus presets use the same procedural source, spacing and material. **Thermal moisture supply** changes the amount of moist air available at each source. At a low setting, dry air can break a small cloud into patches. With stronger supply, a low **Cloud Type Index** limits the rise and favours humilis. Raising the index gives sustained sources room to grow into mediocris and congestus. **Cloud Type Variation** varies that environment across the map. The controls act on the generated contribution. Reapplying a preset retains the seed and the painted-map influence.
+
+For shallow cumulus, regional moisture favours groups of clouds. The cluster and eddy fields set the individual patches that condense within each group. Cell spacing is the scale of the source pattern. A rendered cloud's width also depends on the local moisture surplus, its neighbours and the height reached by the updraft. Existing generated mixed layouts now use their saved peak coverage as thermal moisture supply. The default is 1.
+
+**Ray March Range** sets how far a view ray can reach. The generated low-cloud column map covers that distance in every horizontal direction, with extra space for the thermals feeding clouds at the far edge. The cache moves in whole groups of world-aligned texels. Camera motion does not change the moisture supplied at a location. A painted map uses the footprint and edges supplied in the DDS.
+
+Under **Weather Map → Cloud distribution**, **Depth from widespread ascent (m)** sets the maximum thickness that regional ascent can contribute. Start with a stable, overcast field and increase the setting to thicken the deck. Local moisture determines how much of that thickness develops. Higher instability and sustained moisture can raise towers above the same bank, up to the ordinary cloud shell limit of 5,700 m. Zero Weather Coverage keeps the procedural field clear. Each layout endpoint stores its own setting. Applying the Mixed low clouds preset starts it at zero. The generated column DDS also records how far a convective crown may extend above its reference depth.
+
+For congestus within a mixed sky, increase regional instability in a moist field. Broad, persistently fed cores develop several turrets from the same base. Applying the Cumulonimbus preset enables storms over the current layout. In a mixed procedural field, a sufficiently deep convective feeder must be present for a storm to form. Increasing widespread ascent can thicken the surrounding deck independently. As development advances, a fed tower can grow through its parent cloud, spread an upper canopy with the shear, and leave high outflow as the lower tower fades. A partially painted column map supplies a feeder estimate from its local coverage, depth and billow strength.
+
+To capture a procedural field, select the Mixed low clouds preset and save a weather map snapshot. To import an external field, pack registered NumPy arrays with the included tool.
+
+```powershell
+python tools/bake-column-weather-map.py "Survey Clouds" --input clouds.npz --span 24000 18000 --origin 3000 -750
+```
+
+The required NPZ keys are `footprint`, `heightMeters` and `billow`. Add `ceilingMeters` to allow convective relief above the reference depth. All arrays must be finite, two-dimensional and registered on the same grid. Columns increase along world +X and rows along +Y. Footprint and billow strength range from 0 to 1. Both heights are metres above the ordinary base, up to 5,700 m.
+
+Install the output folder under `Data/Textures/PhysicalSky/WeatherMaps/`. The adjacent `Weather.json` records the encoding, `spanMeters` and optional `originMeters` (default zero) in wind-relative world metres. Linear RGBA16F stores footprint F, F × reference depth H / 5700, and F × billow strength in RGB. Three-array imports use `column-v1` and keep H as the upper bound. Imports with a ceiling L use `column-v2` and store F × max(0, L − H) / 5700 in A. The packer clips heights to the shell. Each map has a finite extent. Bilinear sampling and weather transitions blend the weighted channels before the shader resolves local heights.
+
+For a convective source, paint F where the rising air is supplied. H sets the reference depth there and L provides headroom for the rise. The renderer builds the shared three-dimensional body after blending the maps. A tower shoulder can extend above a shallower neighbour or into a neighbouring texel with zero supply. Zero headroom keeps the local column profile. The shape preview and cloud lighting use the same body. The detailed body is fully resolved for maps up to about 41 km across and fades into the column profile by 90 km across.
+
+### Legacy coverage and type
+
+Use one linear 2D RGBA texture. The runtime weather grid is 512 × 512. A tileable 512 × 512 `R16G16B16A16_FLOAT` DDS preserves signed type values and maps one source texel to one weather texel.
+
+| Channel | Field                 | Range                                                                                                                                                                                                          |
+| ------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R       | Low cloud coverage    | 0 to 1                                                                                                                                                                                                         |
+| G       | Low cloud type        | 0 to 1 across the original ordinary-layer profiles. Negative values extend stratus into the existing rain-deck profile down to −1                                                                              |
+| B       | Cumulonimbus coverage | 0 to 1                                                                                                                                                                                                         |
+| A       | Cumulonimbus type     | 0 (trail) through 0.5 (shoulder) to 1 (core) for mature storms and painted maps. Negative values (−1 to 0) store rooted developing storm cores growing smoothly from ~3.6 km up to the full core height at −1. |
+
+Set B and A to zero for a low-cloud-only map. Export the channels as independent data values, with straight alpha and linear sampling. **Painted map influence** blends the asset into the generated weather. At 1 the DDS supplies the entire map. Select **None** to return to procedural weather.
+
+Place an optional `Weather.json` beside the DDS. For a 37.5 km brush, use `{"spanMeters":[37500,37500]}`. The centre is the world origin, the image axes follow world +X and +Y, and low wind advects the map and material together. A full painting automatically uses its recorded extent. Mixed sources use the configured world window so changing a weight leaves procedural features in place. Paintings with the same registered span can share that span directly. Ordinary cover repeats and storms occupy the central footprint. Set `"ordinaryAddress":"finite"` for a projected local crop. A blend containing a finite ordinary map also has a finite output window.
+
+**Save current RGBA weather map** in the low weather preview writes the final half-float grid, its registration, both layer-base heights and the wind offset at capture. Reuse the same material, layer bases and wind displacement to reproduce the cloud. The recorded wind offset is a reference for reproducing the capture. Loading the painting continues the scene wind. The ordinary cell organization and noise controls edit the generated map. The storm wavelength and noise algorithm control the fourth input. The cumulonimbus generator chooses a moist parent in the ordinary field. It first raises G within that parent, then writes the deep core and spreading anvil to BA. R is identical with convection on or off. In a repeating ordinary layer, the G precursor repeats with the rest of RG. BA occupies the central map footprint. Saved RGBA layouts can still use **Congestus tower development** to develop successive thermals over an ordinary cumulus profile.
+
+Cloud Curvature Radius applies globally to the cloud layers and their shadows. The slider gives the physical radius in kilometres. Existing configurations with a low-cloud curvature value retain their weather-shell geometry. Configurations without a cloud radius start at the configured planet radius.
+
+Old single-base settings supply the initial base altitude of both layers. Rendering uses native profile dimensions in metres and the registered map span. Legacy scene-wide multipliers do not rewrite authored type values.
+
+The peak visible extinction defaults for stratus, cumulus and a convective core are 0.045, 0.105 and 0.060 m⁻¹. For spherical liquid drops much larger than visible wavelengths, β ≈ 3 LWC / (2 ρw rₑ). The three full-density reference parcels use (liquid water content in g/m³, effective radius in µm) of (0.30, 10), (0.84, 12) and (0.72, 18). Local extinction also depends on the shaped condensate field. The storm core value represents its liquid portion. The existing profile models the anvil through a relative density curve. [Airborne stratocumulus extinction](https://doi.org/10.1029/2001JD001108) · [Aircraft measurements of stratiform and convective water content](https://doi.org/10.1175/2007JAS2522.1)
 
 ## Page layout
 
@@ -64,14 +117,10 @@ through the translation system like every other control.
 `CloudCrossSection.cs.hlsl` composites **eight parallel density slices along Y** into one 512x160
 texture, which is drawn inside the altitude profile's low-cloud band:
 
-- Horizontal axis: one NDF tile centred on the camera.
-- Depth axis: one NDF tile along Y, compressed into the same image by the eight-slice composite, so
-  the preview reads as a cloud field rather than one sparse section.
-- Vertical axis: the low-cloud base-to-top range.
-- Source data: the generated NDF height/modeling maps, the profile LUT and the top-expansion LUT.
-- Excluded by design: local clouds, wind, evolution, detail shape noise and lighting. The result is
-  a smooth, static density preview of the authored coverage and vertical profile.
-- The preview refreshes when the settings change or the camera moves 32 m; otherwise it is static.
+- The preview spans the registered weather field around the camera. Each slice samples the published weather maps, the two world-space layer bases and the same moisture transport, Worley and NVDF shaping as the main view.
+- Opacity shows accumulated extinction across eight slices. Local cloud instances and scene lighting are excluded.
+
+- The visible preview refreshes when the weather, transport phase or settings change, or when the camera moves 32 m.
 - `cloudCrossSectionDirty` / `cloudCrossSectionReady` gate the dispatch. If the shader or texture is
   unavailable, the altitude profile falls back to its plain altitude band.
 
@@ -102,7 +151,9 @@ policy table and the scene-apply contract.
 - `PhysicalSky::DrawCloudStatus` — enable toggle, readiness badge and scene notes.
 - `PhysicalSky::DrawCloudLayerProfile` — the altitude diagram and the slab image drawn in its low band.
 - `PhysicalSky::RenderCloudCrossSection` — the low-cloud slab dispatch.
-- `CloudCrossSection.cs.hlsl` — the eight-slice static slab shader (NDF + profile LUT, no noise or lighting).
+- `CloudCrossSection.cs.hlsl` — the eight-slice extinction preview.
+- `CloudBodyGenerate.cs.hlsl` reconstructs retained moist air from the published column moments and the phase of `CloudTransport.dds`. Two staggered thermal releases rise from the moisture centroid of each feeding area. Each widens as it rises and loses moisture near the end of its cycle. The overlapping releases and their common moist wake give a developing tower shoulders at different heights. This is an analytic approximation of intermittent convection. The 2 MiB runtime atlas also stores conservative column bounds. When the transport asset is unavailable, this pass uses stationary feeder phases and zero advection.
+- `WeatherCloudShape.hlsli` samples the rising moist air, applies the shared saturation and turbulent mixing model, and resolves Billowy/Wispy detail near the visible interface. Weather-map snapshots include transport phase metadata for matched-phase comparisons. Regenerate the transport asset with `python tools/bake-weather-cloud-assets.py "features/Physical Sky/Textures/PhysicalSky" --transport-only`.
 - `PhysicalSky::DrawWeatherMapSection` — NDF shape plus the global map-source/noise/preview folds.
 - `PhysicalSky::DrawLowCloudSection` — altitude, shape and density.
 - `PhysicalSky::SettingsVolumetricClouds` — local cloud, cirrus, motion, lighting, quality, in order.
