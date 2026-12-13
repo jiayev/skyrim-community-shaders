@@ -1144,6 +1144,112 @@ float WeatherGeometricAdvance(float gap, float step, float rate)
 	return step * (exp2(count * growth) - 1.0) / rate;
 }
 
+#	if defined(WEATHER_CUMULUS_REFINED) || defined(WEATHER_NO_DIRECTIONAL_LIGHT) || defined(WEATHER_MIXED_SUN_MARCH)
+// Keep the same displaced, first-generation billows for both light sources.
+float WeatherBankHeadTravel(float3 eddy, float4 parent, float surface, float travel, float reach)
+{
+	const float front = surface + travel;
+	const float head = CumulusHeadDistance(eddy + 128.0 * (parent.gba - 0.25), front);
+	return min(CumulusRoundUnion(front - 64.0, head, 52.0) - surface, reach);
+}
+#	endif
+
+#	if defined(WEATHER_CUMULUS_REFINED) || defined(WEATHER_NO_DIRECTIONAL_LIGHT)
+// Approximate the clear fraction of a cone cross section in wind space.
+// Convert the native moisture margin to metres before blending the fronts.
+// Beyond the local bank the footprint already covers the displaced heads.
+float CumulusSkyOpening(float3 p, float width, float strength, bool local)
+{
+	const float4 material = SampleCumulusMaterial(WeatherColumnTileUV(p.xy), p.z);
+	float moisture = material.x * CumulusPWDepth;
+	float surface = material.z;
+	if (local) {
+		const float3 eddy = CloudEddyPosition(p);
+		float4 parent;
+		float reach;
+		const float travel = CumulusParentTravel(eddy, p.z, material.y, 0.0, parent, reach);
+		const float relief = strength * CumulusCrownShell(material, p.z);
+		surface += relief * WeatherBankHeadTravel(eddy, parent, material.z, travel, reach);
+		const float pw = TexCloudShapeNoise.SampleLevel(TileableSampler, eddy.yzx / 940.0 + float3(0.17, 0.63, 0.42), 2.0).r;
+		moisture += relief * travel + (1.75 * CumulusPWDepth) * strength * (pw - 0.5);
+	}
+	return 1.0 - smoothstep(-width, width, lerp(moisture, surface, material.w));
+}
+
+// The broad transport cells cannot resolve the open sky between nearby
+// billows. Estimate the missing angular contrast once per ray. All distances
+// below are in metres relative to the collision, independent of the camera.
+float3 CumulusAmbientCorrection(float3 receiver, float3 view, float3 diffuse, float scale, WeatherDensityParameters parameters)
+{
+	const float3 normal = normalize(receiver + float3(0.0, 0.0, 0.5 * parameters.curvatureRadius));
+	const float elevation = dot(view, normal);
+	const float altitude = WeatherCloudAltitude(receiver, parameters.curvatureRadius);
+	const float z = (altitude - parameters.baseAltitude) * GAME_UNIT_TO_M - parameters.baseOffsetsMeters.x;
+	const float3 site = float3((receiver.xy - parameters.windOffset) * GAME_UNIT_TO_M, z);
+	const float strength = parameters.skipNoise ? 0.0 : saturate(parameters.shaping.x);
+
+	// Widen the forward cone towards the low sky. Two lateral samples keep
+	// a single hole along its axis from exposing the whole face.
+	const float3 axis = float3(view.xy, 0.08 + 0.25 * elevation);
+	const float3 side = float3(-view.y, view.x, 0.0);
+	const float nearAir = CumulusSkyOpening(site + 152.0 * axis, 105.0, strength, true);
+	const float farAir = CumulusSkyOpening(site + 444.0 * axis, 210.0, strength, true);
+	const float left = CumulusSkyOpening(site + 244.0 * axis - 120.0 * side, 150.0, strength, true);
+	const float right = CumulusSkyOpening(site + 244.0 * axis + 120.0 * side, 150.0, strength, true);
+	const float opening = 0.24 * nearAir + 0.38 * farAir + 0.19 * (left + right);
+
+	// Broad scattering can return from a second bank. The brighter, narrow
+	// horizon contribution needs an open path all the way past that bank.
+	const float3 bearing = float3(view.xy, 0.08);
+	const float reach = 3600.0;
+	const float inner = CumulusSkyOpening(site + 880.0 * bearing, 300.0, strength, false);
+	const float outer = CumulusSkyOpening(site + 2000.0 * bearing, 450.0, strength, false);
+	const float distant = CumulusSkyOpening(site + reach * bearing, 600.0, strength, false);
+	const float escape = opening * (0.24 + 0.38 * (inner + outer));
+	const float window = inner * outer * distant;
+
+	// Compare the forward sky with the transported radiance in the same
+	// exposure. A uniform boundary in a conservative medium gives zero.
+	const float3 uvw = WeatherAmbientBoundaryUVW(receiver);
+	const float azimuth = 4.0 * frac(atan2(view.y, view.x) * (0.5 * RCP_PI));
+	const uint sector = uint(azimuth) & 3u;
+	const float3 horizon = scale * lerp(WeatherAmbientBoundaryBand(uvw, sector),
+									   WeatherAmbientBoundaryBand(uvw, (sector + 1u) & 3u), frac(azimuth));
+	const float3 low = scale * WeatherAmbientBoundaryBand(uvw, 4u);
+	const float3 high = scale * WeatherAmbientBoundaryBand(uvw, 5u);
+	const float3 grazing = 0.22 * horizon + 0.32 * low + 0.46 * high;
+	const float inverse = rcp(max(1e-6, dot(diffuse, TransportLumaWeights)));
+	const float contrast = clamp(dot(grazing - diffuse, TransportLumaWeights) * inverse, -1.0, 3.0);
+	const float brightHorizon = smoothstep(4.0, 11.0, dot(horizon, TransportLumaWeights) * inverse);
+	const float inlet = 1.0 - smoothstep(310.0, 650.0, z);
+	const float up = smoothstep(-0.22, 0.22, elevation);
+	const float grazingTop = 1.0 - smoothstep(0.09, 0.38, -elevation);
+	// A shallow top can see the horizon at grazing incidence. On a deep
+	// crown require both the local cone and the distant path to be open.
+	const float inletRim = 0.47 * brightHorizon * (1.0 - up) * grazingTop;
+	const float crownRim = 0.11 * saturate(0.5 * contrast) * escape;
+	const float rim = lerp(crownRim, inletRim, inlet) * window * window;
+	const float edgeLight = contrast * 0.065 * (escape - 0.11) + rim * escape;
+
+	// On a tall bank, use the upper-hemisphere visibility above the
+	// receiver to distinguish a sheltered face from an exposed crown.
+	const float above = WeatherAmbientSample(receiver + float3(0.0, 0.0, 480.0 * GAME_UNITS_PER_METER)).a;
+	const float face = (1.0 - inlet) * (1.0 - smoothstep(0.0, 0.28, abs(elevation)));
+	const float broad = lerp(-0.078, 0.093, up) + face * (0.10 - 0.20 * smoothstep(0.62, 0.73, above));
+	const float lateral = (1.0 - smoothstep(0.30, 0.84, elevation)) * (1.0 - smoothstep(0.60, 1.0, -elevation));
+	const float zenith = 0.21 * smoothstep(0.65, 1.0, elevation);
+	const float3 tint = high - diffuse * (dot(high, TransportLumaWeights) * inverse);
+	const float3 change = lateral * (diffuse * edgeLight - saturate(0.65 * contrast) * (high - diffuse) * broad) +
+	                      zenith * (high - diffuse) + (0.25 - 0.21 * inlet * (1.0 - up)) * tint;
+
+	// Fall back to the original transport before the probes leave the atlas.
+	const float2 uv = WeatherColumnTileUV(site.xy);
+	const float2 border = min(uv, 1.0 - uv) - reach * ColumnFrequency;
+	const float coverage = saturate(128.0 * min(border.x, border.y)) * smoothstep(0.0, 512.0, BodyHeight - z);
+	return coverage * clamp(change, -0.22 * diffuse, 0.65 * diffuse);
+}
+#	endif
+
 #	ifndef WEATHER_NO_DIRECTIONAL_LIGHT
 // A projection through two banks can put the mean receiver in clear air.
 // Keep the mean and the unnormalised second and third central moments.
@@ -1187,11 +1293,9 @@ float WeatherBankDistance(float3 p, float lobeWeight, float relief)
 	float4 parent;
 	float reach;
 	const float travel = CumulusParentTravel(eddy, p.z, material.y, 0.0, parent, reach);
-	const float front = material.z + travel;
-	const float head = CumulusHeadDistance(eddy + 128.0 * (parent.gba - 0.25), front);
-	const float joined = CumulusRoundUnion(front - 64.0, head, 52.0);
+	const float headTravel = WeatherBankHeadTravel(eddy, parent, material.z, travel, reach);
 	const float development = smoothstep(0.006, 0.12, material.w);
-	const float offset = lerp(travel, min(joined - material.z, reach), lobeWeight * development);
+	const float offset = lerp(travel, headTravel, lobeWeight * development);
 	return material.z + relief * CumulusCrownShell(material, p.z) * offset;
 }
 
@@ -2772,6 +2876,26 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 #		endif
 	if (ambientEnabled && airOcclusion.y > 0.0) {
 		const float3 position = eye + direction * (airOcclusion.x / airOcclusion.y);
+#		if defined(WEATHER_CUMULUS_REFINED) || defined(WEATHER_NO_DIRECTIONAL_LIGHT)
+		// Resolve only the broad ambient term. Give thin edges back to the
+		// narrow forward lobe continuously as the ray becomes transmissive.
+		const uint bodyFlags = WeatherColumnsOnly | WeatherHasBody;
+#			ifdef WEATHER_CUMULUS_FAST
+		// Longer march intervals give a less precise receiver at overlapping rims.
+		const float confidence = 0.8;
+#			else
+		const float confidence = 1.0;
+#			endif
+		const float weight = confidence * (1.0 - smoothstep(0.0, 0.16, resolvedTransmission));
+		[branch] if (weight > 0.0 && (FiniteCloudWeather & bodyFlags) == bodyFlags && WeatherLightGrid.w > 0.0 && info.msAlbedo > 0.0)
+		{
+			const float scale = airOcclusion.y * CloudAmbientPhase.y * info.ambientStrength * info.cloudLightingScale;
+			const float3 change = weight * CumulusAmbientCorrection(position, direction, weatherEnvironment, scale, weatherParameters);
+			weatherEnvironment += change;
+			weatherRadiance += change;
+			airRadiance += Color::RGBToLuminance(change) * float2(airOcclusion.x / airOcclusion.y, 1.0);
+		}
+#		endif
 		const float3 forward = CloudAmbientLight::ForwardWeatherCorrection(weatherEnvironment, position, direction, transmittance, 1.0, angularFootprint, info);
 		weatherRadiance += forward;
 		airRadiance += Color::RGBToLuminance(forward) * float2(airOcclusion.x / max(airOcclusion.y, 1e-20), 1.0);
