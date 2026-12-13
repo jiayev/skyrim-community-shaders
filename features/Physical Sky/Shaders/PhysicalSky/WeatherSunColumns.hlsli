@@ -355,7 +355,7 @@ struct WeatherSunChord
 	bool integrate;
 };
 
-WeatherSunChord WeatherSunColumnChord(float3 pos, float3 uvw, VolumetricCloudData info, float cutoff, float diskWeight)
+WeatherSunChord WeatherSunColumnChord(float3 pos, float3 uvw, VolumetricCloudData info, float cutoff, float diskWeight, float nearSun, bool resolveNear)
 {
 	float coarseColumn = 0.0;
 	float3 fineUVW;
@@ -367,8 +367,12 @@ WeatherSunChord WeatherSunColumnChord(float3 pos, float3 uvw, VolumetricCloudDat
 		fineColumn = WeatherDecodeSunColumn(TexWeatherSunColumns.SampleLevel(TransmittanceSampler, fineUVW, 0u));
 	const float column = lerp(coarseColumn, fineColumn, blend);
 	WeatherSunChord chord = (WeatherSunChord)0;
-	chord.depth = WeatherPreviousSunColumn(pos + (SunColumnHandoff * GAME_UNITS_PER_METER) * info.dirlightDir, diskWeight, column) * info.sunExtinction;
+	chord.depth = WeatherPreviousSunColumn(pos + (nearSun * GAME_UNITS_PER_METER) * info.dirlightDir, diskWeight, column) * info.sunExtinction;
 	chord.integrate = chord.depth < cutoff;
+	if (resolveNear) {
+		chord.fineBlend = chord.integrate ? 1.0 : 0.0;
+		return chord;
+	}
 	[branch] if (chord.integrate)
 	{
 		const float probeDistance = SunColumnHandoff * (2.0 / 3.0);

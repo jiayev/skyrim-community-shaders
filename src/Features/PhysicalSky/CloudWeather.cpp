@@ -714,6 +714,10 @@ void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layo
 	const auto registration = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
 	const bool columnSource = paintedWeight > 0.f && registration != textures.registrations.end() && registration->second.columns;
 	const bool generateColumns = layout.mixedColumns && paintedWeight < 1.f;
+	// A painted endpoint or an organized tower can exceed the procedural
+	// type interval. Keep the full transport shell throughout such blends.
+	shallowProfilesOnly &= paintedWeight == 0.f && !generateColumns && layout.fragmentShear <= 0.f &&
+	                       (layout.updraftOrganization <= 0.f || layout.towerGrowth <= 0.f);
 	const bool paintedConvectiveDepth = columnSource && registration->second.convectiveDepth;
 	const bool columnThermalNoise = generateColumns && noiseSources[1];
 	const bool alligatorDeckNoise = layout.cellular > 0.f && layout.noiseTypes[2] == 0 && noiseSources[2] && noiseSources[2] != noiseInputs[3];
@@ -979,6 +983,9 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 		hasCappedColumns = false;
 		hasConvectiveDepth = false;
 		columnsOnly = true;
+		// ApplyWeatherTypeSpread is bounded by y +/- z. Leave room for
+		// half precision rounding below WeatherDeckType (0.08).
+		shallowProfilesOnly = weather.w == 0.f && std::abs(weather.y) + weather.z <= .079f;
 		const float shearSpeed = std::hypot(shear.x, shear.y);
 		const float2 flow = shear * (1.f / std::max(shearSpeed, 1.f));
 		for (size_t i = 0; i < layouts.size(); ++i) {

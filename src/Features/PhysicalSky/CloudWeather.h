@@ -204,6 +204,7 @@ struct CloudWeatherManager
 	float CumulusBaseAllowanceKm() const { return Body() ? .192f : 0.f; }
 	ID3D11ShaderResourceView* Preview() const { return columnsOnly ? Columns() : Weather(); }
 	bool ColumnsOnly() const { return columnsOnly; }
+	bool ShallowProfilesOnly() const { return generatedValid && shallowProfilesOnly && !hasColumns; }
 	float2 ProfileOriginUV() const { return { profileOrigin.x / outputSpan.x, profileOrigin.y / outputSpan.y }; }
 	float RegionalViewKm() const { return regionalViewKm; }
 	float2 SpanMeters() const { return outputSpan; }
@@ -326,6 +327,7 @@ private:
 	bool hasCappedColumns = false;
 	bool hasConvectiveDepth = false;
 	bool columnsOnly = false;
+	bool shallowProfilesOnly = false;
 	RegionalWeatherParameters region{};
 	float2 profileOrigin{}, profileSpan{};
 	float regionalViewKm{};

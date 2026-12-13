@@ -5,6 +5,16 @@ static const uint RegionalStormTiles = 16u;
 static const uint CloudWeatherTiles = 128u;
 static const uint CloudWeatherSlices = 32u;
 static const uint WeatherProfileMaskOffset = 2u * CloudWeatherTiles + 1u;
+// The column between the tile maps already stores RegionalStormTiles masks.
+// Reduce the full weather map here, independent of the camera or ray entry.
+static const uint2 WeatherDeckAddress = uint2(CloudWeatherTiles, RegionalStormTiles);
+static const uint WeatherDeckPresent = 1u;
+static const uint WeatherOtherClouds = 2u;
+
+bool WeatherDeckOnly(Texture2D<uint> bounds)
+{
+	return bounds.Load(int3(WeatherDeckAddress, 0)) == WeatherDeckPresent;
+}
 
 #ifdef BUILD_WEATHER_BOUNDS
 Texture2D<float2> TexWeatherProfileBounds : register(t5);
@@ -143,6 +153,12 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 		// bilinear halo. A fully empty profile map needs only the column shader.
 		const float4 coverage = CloudWeatherMax[0];
 		RWWeatherCloudBounds[tile + uint2(CloudWeatherTiles + 1u, 0u)] = uint(coverage.x > 0.0 || coverage.z > 0.0);
+		// Include dry texels in the type interval. Their types can still
+		// affect the bilinear footprint of a neighbouring wet texel.
+		const bool other = columns || coverage.z > 0.0 ||
+		                   max(abs(CloudWeatherMin[0].x), abs(coverage.y)) > WeatherDeckType;
+		if (other || coverage.x > 0.0)
+			InterlockedOr(RWWeatherCloudBounds[WeatherDeckAddress], other ? WeatherOtherClouds : WeatherDeckPresent);
 		if (RegionalViewRange > VolumetricCloudBuffer[0].rayMarchRange && CloudWeatherMax[0].z > 0.0) {
 			const uint2 coarse = tile / (CloudWeatherTiles / RegionalStormTiles);
 			InterlockedOr(RWWeatherCloudBounds[uint2(CloudWeatherTiles, coarse.y)], 1u << coarse.x);

@@ -573,10 +573,10 @@ float SampleWeatherSolarColumnExtinction(float3 pos, CloudLayer cloud, WeatherDe
 		const ConvectiveEnvironment transport = { parameters.weatherFrequency, ProfileOriginUV, -1.0, FiniteCloudWeather };
 		[loop] for (uint layer = 0u; layer < 2u; ++layer)
 		{
-			const float2 fieldSample = layer == 0u ? weather.xy : weather.zw;
-			if (fieldSample.x > 0.0 && relativeAltitude <= parameters.thickness[layer]) {
+			const float coverage = layer == 0u ? weather.x : weather.z;
+			if (coverage > 0.0 && relativeAltitude <= parameters.thickness[layer]) {
 				float2 erosion;
-				const float3 sample = SampleWeatherLayer(fieldSample, layer, parameters.baseOffsetsMeters[layer], radial, detailPos,
+				const float3 sample = SampleWeatherLayer(weather, layer, parameters.baseOffsetsMeters[layer], radial, detailPos,
 					parameters.shaping, 1.6, 1.6, parameters.skipNoise, transport, erosion);
 				const float2 peak = WeatherPeakExtinction(sample.zz, weather.y, parameters.peakExtinction);
 				extinction += sample.x * peak[layer];

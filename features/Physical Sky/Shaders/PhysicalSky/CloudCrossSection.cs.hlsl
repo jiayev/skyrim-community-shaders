@@ -37,8 +37,8 @@ cbuffer CrossSectionCB : register(b0)
 		const float3 detailPosition = float3(field, altitude - Field.z);
 		const float4 shaping = float4(Wind.z, Wind.w, Shape.w, Extinction.w);
 		const ConvectiveEnvironment transport = { Field.xy, ProfileOriginUV, Shape.z, FiniteCloudWeather };
-		const float3 body = SampleWeatherLayer(weather.xy, 0u, Shape.x - Field.z, radial, detailPosition, shaping, 0.0, 0.0, SkipShapeNoise != 0u, transport);
-		const float3 storm = SampleWeatherLayer(weather.zw, 1u, Shape.y - Field.z, radial, detailPosition, shaping, 0.0, 0.0, SkipShapeNoise != 0u, transport);
+		const float3 body = SampleWeatherLayer(weather, 0u, Shape.x - Field.z, radial, detailPosition, shaping, 0.0, 0.0, SkipShapeNoise != 0u, transport);
+		const float3 storm = SampleWeatherLayer(weather, 1u, Shape.y - Field.z, radial, detailPosition, shaping, 0.0, 0.0, SkipShapeNoise != 0u, transport);
 		const float2 peak = WeatherPeakExtinction(float2(body.z, storm.z), weather.y, Extinction.xyz);
 		const ConvectiveEnvironment columns = { ColumnFrequency, ColumnOriginUV, Shape.z, FiniteCloudWeather };
 		const float4 column = SampleCloudColumnMap(field * ColumnFrequency - ColumnOriginUV, FiniteCloudWeather);

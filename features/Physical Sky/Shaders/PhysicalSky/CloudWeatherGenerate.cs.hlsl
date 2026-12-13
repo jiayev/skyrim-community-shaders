@@ -579,8 +579,8 @@ int2 RegionalStormFirstCell(float spacing)
 
 float2 StormInflow(float2 bent, float2 inflow, float2 jitter, float variation, float2 delays, float ascent, out float2 flank)
 {
-	// The old core, leading flank, younger tail and crosswind neighbour
-	// share a cloud base. Only the flank can join the deep updraft.
+	// The mature core, leading flank, younger tail and crosswind neighbour
+	// share a base. Only the youngest tail stays entirely in the low layer.
 	const float2 side = float2(-inflow.y, inflow.x);
 	const float bend = 1.45 * (jitter.y - 0.5);
 	flank = bent - (1.04 + 0.48 * jitter.x) * inflow - bend * side;
@@ -592,9 +592,9 @@ float2 StormInflow(float2 bent, float2 inflow, float2 jitter, float variation, f
 	const float4 feeders = pulses * float4(1.0, delays.x * lerp(0.76, 1.0, jitter.x), delays.y * 0.79, delays.x * lerp(0.62, 0.93, jitter.y));
 	const float foot = max(max(feeders.x, feeders.y), max(feeders.z, feeders.w));
 	const float breadth = max(foot, 0.50 * dot(feeders, float4(1.0, 1.0, 1.0, 1.0)));
-	const float feeder = ascent * smoothstep(0.165, 1.02, breadth * (1.0 + 0.34 * variation));
+	const float feeder = ascent * smoothstep(0.19, 1.08, breadth * (1.0 + 0.42 * variation));
 	const float strongest = max(0.83 * feeders.x, max(0.93 * feeders.y, 0.78 * feeders.w));
-	const float depth = 0.14 + 0.47 * saturate(strongest + 0.43 * variation) * ascent;
+	const float depth = 0.12 + 0.44 * saturate(strongest + 0.52 * variation) * ascent;
 	return float2(feeder, feeder * depth);
 }
 
@@ -606,25 +606,29 @@ float StormIce(float2 offset, float2 wind, float2 jitter, float radius, float sh
 	const float across = dot(offset, float2(-wind.y, wind.x));
 	// Until the ice is dense enough to survive mixing, keep its fringe
 	// above the source. A thin early plume can otherwise break away.
-	const float expansion = lerp(0.42, 1.0, smoothstep(0.23, 0.88, spreading));
-	const float reach = max(0.25, AnvilLength / StormWidth * Organization.w * spreading * expansion);
-	const float spread = lerp(0.24, 0.62, jitter.x) * lerp(1.0, 0.72, shear);
-	const float width = (radius + spread * spreading) * expansion;
-	const float lengthwise = along > 0.0 ? max(width, lerp(width, reach, shear)) : width * (1.0 - 0.67 * shear);
-	const float flare = 1.0 + 0.36 * smoothstep(0.0, reach, along) * shear;
+	const float expansion = smoothstep(0.0, 1.0, spreading);
+	// Even without differential wind, a sustained updraft diverges at
+	// neutral buoyancy. Wind redistributes this outflow downshear.
+	const float reach = max(0.25, AnvilLength / StormWidth * Organization.w * expansion);
+	const float spread = lerp(0.36, 0.73, jitter.x) * lerp(1.0, 0.67, shear);
+	const float width = radius + spread * expansion;
+	const float lengthwise = along > 0.0 ? lerp(width, max(width, reach), shear) : width * (1.0 - 0.59 * shear);
+	const float flare = 1.0 + 0.32 * smoothstep(0.0, reach, along) * shear;
 	const float rim = length(float2(along / lengthwise, across / (width * flare)));
-	float canopy = 0.0;
-	// Beyond the widest possible frayed rim, skip both filament octaves.
-	[branch] if (rim <= 2.6)
+	// The two filament octaves are clamped to [0, 1]. Bound their
+	// maximum excursion before evaluating them outside the ice front.
+	const float edge = 1.04 + 0.47 * Shape.y;
+	const float taper = smoothstep(0.14, 0.88, rim);
+	const float front = rim + taper * fray;
+	float streaks = 0.5;
+	[branch] if (shear > 0.0 && taper > 0.0 && front < edge + 0.29 * shear * taper)
 	{
 		const float2 filaments = float2(along, across) * StormWidth / float2(5250.0, 910.0) + jitter * 4.0;
-		const float streaks = lerp(0.5, WeatherFbm2Fast(filaments, shapeSeed ^ 0x3b71u, Phase * 0.125, 0.58), shear);
-		fray += 0.94 * (streaks - 0.5);
-		const float ice = 1.0 - smoothstep(0.10, 1.14 + 0.47 * Shape.y, rim + smoothstep(0.14, 0.88, rim) * fray);
-		const float dilute = lerp(1.0, lerp(0.42, 1.0, streaks), smoothstep(0.20, 0.83, rim));
-		canopy = ice * dilute;
+		streaks = lerp(0.5, WeatherFbm2Fast(filaments, shapeSeed ^ 0x3b71u, Phase * 0.125, 0.58), shear);
 	}
-	return canopy;
+	const float ice = 1.0 - smoothstep(0.22, edge, front + 0.58 * taper * (streaks - 0.5));
+	const float dilute = lerp(1.0, lerp(0.62, 1.0, streaks), smoothstep(0.20, 0.83, rim));
+	return ice * dilute;
 }
 
 // XY is storm coverage and signed profile type. ZW carries low-cloud
@@ -641,7 +645,6 @@ float4 GenerateConvection(float2 uv, float breakup, bool regional)
 	// Calm air spreads ice around the summit. A stronger differential
 	// wind progressively favours a narrower, longer downwind plume.
 	const float shear = smoothstep(1.0, 12.0, ShearSpeed);
-	const float2 flow = Organization.xy * shear;
 	const float outflowMoisture = ConvectiveSystems.SampleLevel(WeatherSampler, uv, 0);
 	float matureCover = 0.0, matureTower = 0.0;
 	float youngCover = 0.0, youngType = 0.0;
@@ -693,7 +696,13 @@ float4 GenerateConvection(float2 uv, float breakup, bool regional)
 			const float2 axis = float2(cos(angle), sin(angle));
 			const float2 wind = ShearSpeed >= 1.0 ? Organization.xy : axis;
 			const float2 crosswind = float2(-wind.y, wind.x);
-			const float2 inflow = lerp(axis, (-wind + (1.65 * jitter.x - 0.825) * crosswind) * 0.92, shear);
+			// Turn the feeder line without shortening it. Very close to
+			// opposite directions, let it contract through the reversal so
+			// crossing the atan2 seam cannot flip the entire line in one frame.
+			const float2 upwind = -wind + (1.65 * jitter.x - 0.825) * crosswind;
+			const float turn = atan2(dot(upwind, float2(-axis.y, axis.x)), dot(upwind, axis));
+			const float2 rotated = float2(cos(angle + shear * turn), sin(angle + shear * turn));
+			const float2 inflow = lerp(rotated, lerp(axis, normalize(upwind), shear), smoothstep(2.75, 3.14, abs(turn)));
 			const float2 side = float2(-inflow.y, inflow.x);
 
 			// A marginal source supports a smaller family of turrets.
@@ -704,65 +713,66 @@ float4 GenerateConvection(float2 uv, float breakup, bool regional)
 			const float2 bent = uvCell + float2(wave.x, 0.17 * wave.y) * smoothstep(0.1, 1.1, length(uvCell)) * 0.39;
 			const float2 delays = smoothstep(float2(0.14, 0.21), float2(0.38, 0.50), development);
 			const float ascent = activeFraction * smoothstep(0.025, 0.28, development) * (1.0 - smoothstep(0.75, 0.98, age));
+			// Reuse the transverse derivative for shorter rolls on the
+			// feeder and ice front. It changes sign across the parent crest.
+			const float ripple = 0.32 * wave.z;
 			float2 flank;
-			const float2 feeder = StormInflow(bent, inflow, jitter, wave.x, delays, ascent * smoothstep(0.0, 0.48, supply), flank);
+			const float2 feeder = StormInflow(bent, inflow, jitter, wave.x + 0.58 * ripple, delays, ascent * smoothstep(0.0, 0.48, supply), flank);
 			// Store coverage and its type moment together. A weak new neighbour
 			// cannot borrow a tall profile from a different, drier location.
 			root = max(root, support * feeder);
 
 			const float maturity = smoothstep(0.50, 0.69, development);
-			const float glaciation = maturity * lerp(lerp(0.20, 0.88, jitter.x), 1.0, shear);
+			// Shear controls the aspect ratio, not whether ice can form.
+			const float glaciation = maturity * lerp(0.78, 1.0, jitter.y);
 			const float spreading = glaciation * smoothstep(0.0, 0.72, Organization.w) * lerp(0.68, 1.0, moisture);
 			const float retainedIce = spreading * (1.0 - smoothstep(regional ? 0.90 : 0.84, 1.0, age));
 			if (vigor <= 0.0 && retainedIce <= 0.0)
 				continue;
 			// The upper updraft lags behind its low-level source. Its youngest
 			// neighbours stop in the lower layer instead of reaching ice level.
-			// Roughly five minutes of differential wind, capped to keep the
-			// upper pulse within reach of its parent even in strong shear.
-			const float drift = min(1.17, ShearSpeed * 310.0 / max(1.0, radius * StormWidth));
-			const float2 lean = drift * flow * rise;
-			const float2 summit = lean + lerp(-0.73, 0.24, shear) * axis;
-			const float2 upper = uvCell - summit;
-			const float2 mid = uvCell - 0.12 * lean;
-			// Rising air spreads across the common base before the strongest
-			// pulse peels away. Weaker shear leaves a broader group of turrets.
-			const float2 core = mid - lerp(0.33, 0.09, shear) * inflow + 0.43 * wave.x * side;
-			const float2 newPulse = flank - 0.25 * lean;
-			const float3 lobe = exp2(-float3(dot(core, core), dot(upper, upper), dot(newPulse, newPulse)) * float3(0.75, 1.37, 1.29));
-			const float primary = max(lobe.x, 0.86 * lobe.y);
-			const float subsidiary = lobe.z * delays.y * lerp(0.52, 0.78, jitter.x);
-			const float lift = max(primary, subsidiary);
-			const float body = fall * smoothstep(0.0, 0.24, rise) * smoothstep(0.145, 1.13, lift * (1.0 + 0.32 * wave.x));
+			// Differential advection over a few minutes separates the highest
+			// cell from the flank. Keep intermediate thermals between the two.
+			const float drift = min(1.20, ShearSpeed * 285.0 / max(1.0, radius * StormWidth));
+			const float2 lean = drift * Organization.xy * rise;
+			const float2 summit = lean - (0.26 + 0.38 * jitter.x) * inflow + (jitter.y - 0.5) * side;
+			const float2 head = bent - summit;
+			const float2 bridge = bent - 0.39 * summit + (0.36 * wave.x + 0.12) * side;
+			const float2 nearFlank = flank - 0.12 * lean;
+			const float2 spur = bent + 0.51 * inflow + (0.90 + 0.40 * jitter.x) * side;
+			// Neighbouring pulses rise to different levels. Preserve their
+			// local maxima instead of adding their water into a flat plateau.
+			const float4 distance2 = float4(dot(head, head), dot(bridge, bridge), dot(nearFlank, nearFlank), dot(spur, spur));
+			const float4 pulses = exp2(-distance2 * float4(1.24, 0.82, 1.33, 1.53));
+			const float4 lift = pulses * float4(1.0, lerp(0.71, 0.87, jitter.y), delays.y * lerp(0.48, 0.74, jitter.x), delays.x * lerp(0.40, 0.61, jitter.y));
+			const float strongest = max(max(lift.x, lift.y), max(lift.z, lift.w));
+			const float corridor = 0.41 * dot(lift, 1.0);
+			const float thermal = saturate(max(strongest, corridor) * (1.0 + 0.23 * wave.x));
+			const float body = fall * smoothstep(0.0, 0.24, rise) * smoothstep(0.08, 0.99, thermal);
 
 			float cap = 0.0;
 			[branch] if (retainedIce > 0.0)
 			{
-				const float fray = 0.13 * wave.x + 0.28 * (0.5 - outflowMoisture) + 0.21 * (0.5 - breakup);
+				const float fray = 0.16 * wave.x + 0.06 * ripple + 0.34 * (0.5 - outflowMoisture) + 0.21 * (0.5 - breakup);
 				const float canopy = StormIce(delta - radius * summit, wind, jitter, radius, shear, spreading, fray, shapeSeed);
 				cap = retainedIce * smoothstep(0.02, 0.36, supply) * lerp(0.88, 1.0, saturate(vigor)) * canopy;
 			}
+			// B carries the combined coverage. The rooted fraction
+			// in A lets the renderer recover lift even under opaque outflow.
 			const float localCover = support * (body + (1.0 - body) * cap);
 			if (maturity > 0.0) {
-				// The signed and mature profile families meet at -1 and +1.
-				// Only the strongest part of the displaced updraft keeps that
-				// depth. The flanks turn over below it and the ice has no root.
-				const float buoyancy = smoothstep(0.025, 0.94, max(lobe.y, lobe.x * 0.31) + 0.19 * wave.x);
-				const float rooted = lerp(0.84, 1.0, buoyancy) * smoothstep(0.015, 0.42, lift * (1.0 + 0.20 * wave.x));
-				const float source = lerp(rooted, 1.0, (1.0 - maturity) * saturate(body / max(cap, 1e-6)));
-				const float sourceType = source - (1.0 - fall) * max(0.0, source - 0.5);
 				matureCover = max(matureCover, localCover);
-				matureTower = max(matureTower, sourceType * localCover);
+				matureTower = max(matureTower, support * body);
 			} else if (localCover > youngCover) {
-				const float dome = smoothstep(0.06, 0.95, max(0.63 * lift, lobe.y));
-				const float top = lerp(0.16 + 0.84 * dome, 1.0, smoothstep(0.79, 1.0, rise));
+				const float dome = smoothstep(0.16, 0.91, thermal);
+				const float top = lerp(0.32 + 0.68 * dome, 1.0, smoothstep(0.79, 1.0, rise));
 				youngCover = localCover;
 				youngType = -lerp(0.07, 1.0, rise * top);
 			}
 		}
 	}
 	const float cover = max(matureCover, youngCover);
-	const float type = matureCover >= youngCover ? matureTower / max(matureCover, 1e-8) : youngType;
+	const float type = matureCover > 0.0 && matureCover >= youngCover ? 0.5 + 0.5 * matureTower / max(matureCover, 1e-8) : youngType;
 	return float4(cover, type, root);
 }
 

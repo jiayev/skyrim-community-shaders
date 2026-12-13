@@ -908,6 +908,7 @@ void PhysicalSky::CompileVolumetricShaders()
 	guidedMixed.emplace_back("WEATHER_MIXED_VIEW_GUIDED", "");
 	shaders.Add(weatherViewShaders.mixedGuided, weatherPath, std::move(guidedMixed));
 	addBoundedWeather(weatherViewShaders.profiles, "WEATHER_PROFILES_ONLY");
+	addBoundedWeather(weatherViewShaders.deck, "WEATHER_DECK_ONLY");
 	addBoundedWeather(weatherViewShaders.unlit, "WEATHER_NO_DIRECTIONAL_LIGHT");
 	weatherMap.CompileShaders(shaders);
 	cirrusMapManager.CompileShaders(shaders);
@@ -939,10 +940,10 @@ bool PhysicalSky::UpdateWeatherCloudBounds(const VolumetricCloudCB& a_cloudData)
 	auto* profiles = texWeatherProfileBounds->srv.get();
 	context->CSSetShaderResources(Slots::kWeatherCloudBounds, 1, &profiles);
 	auto* output = texWeatherCloudBounds->uav.get();
-	if (a_cloudData.regionalViewRange > a_cloudData.rayMarchRange) {
-		constexpr UINT zero[4]{};
-		context->ClearUnorderedAccessViewUint(output, zero);
-	}
+	// The shared column holds both the regional storm masks and the
+	// reduction over low cloud types, including maps without distant storms.
+	constexpr UINT zero[4]{};
+	context->ClearUnorderedAccessViewUint(output, zero);
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	context->CSSetShader(csWeatherCloudBounds.get(), nullptr, 0);
 	context->Dispatch(kWeatherCloudBoundsSize, kWeatherCloudBoundsSize, 1);
@@ -1858,6 +1859,8 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 				weatherShader = weather.unlit.get();
 			else if (weatherMap.ColumnsOnly() && weather.columns)
 				weatherShader = weather.columns.get();
+			else if (!a_columns && !a_cloudBody && !a_cloudData.skipShapeNoise && weatherMap.ShallowProfilesOnly() && weather.deck)
+				weatherShader = weather.deck.get();
 			else if (!a_columns && !a_cloudBody && weather.profiles)
 				weatherShader = weather.profiles.get();
 		}
@@ -1911,9 +1914,16 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 			key = 0;
 			if (!middle)
 				addFloats({ c.bottomZ, c.lowCloudBaseAltitude, c.lowCloudTopAltitude, c.cloudCurvatureRadius, c.rayMarchRange, c.regionalViewRange });
-			const float zMinM = (middle ? c.middleLayer.x : c.lowCloudBaseAltitude) * Util::Units::GAME_UNIT_TO_M;
+			float zMinM = (middle ? c.middleLayer.x : c.lowCloudBaseAltitude) * Util::Units::GAME_UNIT_TO_M;
 			const float lowTopGU = weatherMap.ColumnsOnly() ? std::min(c.lowCloudTopAltitude, c.weatherBaseTopAltitude) : c.lowCloudTopAltitude;
-			const float zMaxM = (middle ? c.middleLayer.y : lowTopGU) * Util::Units::GAME_UNIT_TO_M;
+			float zMaxM = (middle ? c.middleLayer.y : lowTopGU) * Util::Units::GAME_UNIT_TO_M;
+			if (!middle && !c.skipShapeNoise && weatherMap.ShallowProfilesOnly()) {
+				// Keep the lit cap and the shaded base in separate cells. Anchor
+				// the solver's minimum 1200 m shell at the ordinary layer base,
+				// even when the unused storm layer starts lower.
+				zMinM += std::max(-c.weatherBaseDeltaMeters, 0.f);
+				zMaxM = zMinM + 576.f;  // WeatherDeckCeiling
+			}
 			const float traceRadiusM = std::max(c.rayMarchRange, c.regionalViewRange) * Util::Units::GAME_UNIT_TO_M;
 			return CloudTransportMedium{
 				materialKey,

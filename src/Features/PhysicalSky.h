@@ -697,7 +697,7 @@ struct PhysicalSky final : public Feature
 	bool middleBoundsDirty = true;
 	struct WeatherViewShaders
 	{
-		winrt::com_ptr<ID3D11ComputeShader> general, bounds, columns, columnsSelected, columnsCached, columnsCachedFast, profiles, unlit;
+		winrt::com_ptr<ID3D11ComputeShader> general, bounds, columns, columnsSelected, columnsCached, columnsCachedFast, profiles, deck, unlit;
 		winrt::com_ptr<ID3D11ComputeShader> columnsGuided, buildGuide, dilateGuide;
 		winrt::com_ptr<ID3D11ComputeShader> cumulusQuality;
 		winrt::com_ptr<ID3D11ComputeShader> mixedGuided, buildMixedGuide;

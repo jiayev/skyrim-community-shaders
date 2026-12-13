@@ -1,4 +1,5 @@
 #include "Common/Game.hlsli"
+#include "PhysicalSky/WeatherCloudBounds.hlsli"
 #include "PhysicalSky/WeatherTransportCommon.hlsli"
 
 // Persistent 3-level 360-degree camera-centered anisotropic 14-direction radiative transport.
@@ -8,6 +9,7 @@
 //   - Medium (t53/u1), Flight (t45/u3), Parent (t54/u4), and live Solved Atlas (u5) use
 //     linear local coordinates for artifact-free hardware trilinear lookup in the main view.
 
+Texture2D<uint> CloudBounds : register(t5);
 Texture3D<float4> Water : register(t43);        // (tauZ_reduced, normSunRGB), 3*64 x 64 x 32, toroidal per level
 Texture3D<float4> Previous : register(t44);     // RGB angular source + prev luma residual, 64x64x(14*32) toroidal
 Texture3D<float4> Flight : register(t45);       // RGB incoming flight per ordinate, linear local coords
@@ -154,7 +156,8 @@ float GammaClumpTau(float tau, float nu, float width)
 // Integrate the receiver chord and continue through its own ring, then
 // outward through parents. Consulting a child here switches the entire
 // outer column when a moving child boundary crosses the exit point.
-float TraceWaterSolarBeam(float2 startXY, float startAlt, uint3 selfCell, float selfTauZ, float selfNu, float3 sunDir, uint selfLevel, float4 zMeta)
+float TraceWaterSolarBeam(float2 startXY, float startAlt, uint3 selfCell, float selfTauZ, float selfNu, float3 sunDir, uint selfLevel, float4 zMeta,
+	out float slabBeam)
 {
 	const float invR2 = rcp(max(zMeta.w * GAME_UNIT_TO_M, 1e6));
 	const float horizSq = dot(sunDir.xy, sunDir.xy);
@@ -180,6 +183,10 @@ float TraceWaterSolarBeam(float2 startXY, float startAlt, uint3 selfCell, float 
 	const float selfTauRaw = selfTauZ * (selfChordM / max(zMeta.x, 1.0)) * TransportSunScale;
 	const float selfTau = GammaClumpTau(selfTauRaw, selfNu, selfLayout.w);
 	const float mtSelf = MeanTransmission(selfTau, exp(-selfTau));
+	// The same quadrature applied to a laterally uniform layer. Continue
+	// from the side exit to the illuminated horizontal face at this density.
+	const float remaining = max(0.0, tzF - tForward);
+	slabBeam = mtSelf * exp(-selfTauZ * TransportSunScale * remaining / zMeta.x);
 
 	float outerTau = 0.0;
 	float sTotal = tForward + 0.05;
@@ -288,10 +295,24 @@ float TraceWaterSolarBeam(float2 startXY, float startAlt, uint3 selfCell, float 
 	const float3 t2 = cross(sunDir, t1);
 	const float3 off = (0.25 * t1 + 0.25 * t2) * float3(stepXY, stepXY, stepZ);
 
-	const float bA = TraceWaterSolarBeam(startXY + off.xy, clamp(startAlt + off.z, zMeta.y + 1.0, zMeta.z - 1.0), p, selfWater.x, selfNu, sunDir, TransportLevel, zMeta);
-	const float bB = TraceWaterSolarBeam(startXY - off.xy, clamp(startAlt - off.z, zMeta.y + 1.0, zMeta.z - 1.0), p, selfWater.x, selfNu, sunDir, TransportLevel, zMeta);
-	const float3 beam = selfWater.yzw * (0.5 * (bA + bB));
-	NewMedium[p] = float4(selfWater.x, beam);
+	float slabA, slabB;
+	const float bA = TraceWaterSolarBeam(startXY + off.xy, startAlt + off.z, p, selfWater.x, selfNu, sunDir, TransportLevel, zMeta, slabA);
+	const float bB = TraceWaterSolarBeam(startXY - off.xy, startAlt - off.z, p, selfWater.x, selfNu, sunDir, TransportLevel, zMeta, slabB);
+	float meanBeam = 0.5 * (bA + bB);
+	[branch] if (WeatherDeckOnly(CloudBounds) && abs(sunDir.z) > 1e-5)
+	{
+		// At grazing incidence both chords can miss the lit skin of a
+		// continuous deck. Replace the slab part of their estimate by its
+		// exact vertical integral, retaining the variation from lateral gaps.
+		// Trace the incident beam at the face so higher banks still shadow it.
+		const float tau = selfWater.x * TransportSunScale / abs(sunDir.z);
+		const float slab = MeanTransmission(tau, exp(-tau));
+		const float face = startAlt + sign(sunDir.z) * (0.5 * stepZ);
+		float unused;
+		const float incident = TraceWaterSolarBeam(startXY, face, p, 0.0, 0.0, sunDir, TransportLevel, zMeta, unused);
+		meanBeam = saturate(meanBeam + incident * (slab - 0.5 * (slabA + slabB)));
+	}
+	NewMedium[p] = float4(selfWater.x, selfWater.yzw * meanBeam);
 }
 
 	// ============================================================================
