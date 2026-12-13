@@ -111,7 +111,8 @@ float2 WeatherLightShellSegment(float3 pos, float3 direction, uint layer, Volume
 {
 	const float top = layer == 0u ? info.weatherBaseTopAltitude : info.weatherStormTopAltitude;
 	const float2 outer = IntersectWeatherCloudBelow(pos, direction, top, info.cloudCurvatureRadius);
-	const float base = info.lowCloudBaseAltitude + WeatherLayerBaseOffsets(info)[layer] * GAME_UNITS_PER_METER;
+	const float allowance = layer == 0u && (FiniteCloudWeather & WeatherHasBody) != 0u ? CumulusBaseAllowance : 0.;
+	const float base = info.lowCloudBaseAltitude + (WeatherLayerBaseOffsets(info)[layer] - allowance) * GAME_UNITS_PER_METER;
 	const float2 inner = IntersectWeatherCloudBelow(pos, direction, base, info.cloudCurvatureRadius);
 	float start = max(outer.x, 0.0);
 	// A grid point below this layer first crosses the inner sphere on exit.
@@ -570,14 +571,16 @@ float SampleWeatherSolarColumnExtinction(float3 pos, CloudLayer cloud, WeatherDe
 		const float3 detailPos = float3(field, relativeAltitude * GAME_UNIT_TO_M);
 		const float3 radial = WeatherNoiseDirection(field);
 		const ConvectiveEnvironment transport = { parameters.weatherFrequency, ProfileOriginUV, -1.0, FiniteCloudWeather };
-		float2 unusedE;
-		if (weather.x > 0.0 && relativeAltitude <= parameters.thickness.x) {
-			const float3 b = SampleWeatherLayer(weather.xy, 0u, parameters.baseOffsetsMeters.x, radial, detailPos, parameters.shaping, 1.6, 1.6, parameters.skipNoise, transport, unusedE);
-			extinction += b.x * WeatherPeakExtinction(float2(b.z, 0.0), weather.y, parameters.peakExtinction).x;
-		}
-		if (weather.z > 0.0 && relativeAltitude <= parameters.thickness.y) {
-			const float3 a = SampleWeatherLayer(weather.zw, 1u, parameters.baseOffsetsMeters.y, radial, detailPos, parameters.shaping, 1.6, 1.6, parameters.skipNoise, transport, unusedE);
-			extinction += a.x * WeatherPeakExtinction(float2(0.0, a.z), weather.y, parameters.peakExtinction).y;
+		[loop] for (uint layer = 0u; layer < 2u; ++layer)
+		{
+			const float2 fieldSample = layer == 0u ? weather.xy : weather.zw;
+			if (fieldSample.x > 0.0 && relativeAltitude <= parameters.thickness[layer]) {
+				float2 erosion;
+				const float3 sample = SampleWeatherLayer(fieldSample, layer, parameters.baseOffsetsMeters[layer], radial, detailPos,
+					parameters.shaping, 1.6, 1.6, parameters.skipNoise, transport, erosion);
+				const float2 peak = WeatherPeakExtinction(sample.zz, weather.y, parameters.peakExtinction);
+				extinction += sample.x * peak[layer];
+			}
 		}
 	}
 #endif
@@ -587,78 +590,13 @@ float SampleWeatherSolarColumnExtinction(float3 pos, CloudLayer cloud, WeatherDe
 	if (column.x <= 0.0 && !bodyAtlas)
 		return extinction;
 	const float z = relativeAltitude * GAME_UNIT_TO_M - parameters.baseOffsetsMeters.x;
-	if (z <= 0.0 || z >= BodyHeight)
+	if (z <= -CumulusBaseAllowance || z >= BodyHeight)
 		return extinction;
 	const float depth = WeatherColumnDepth(column.rgb);
-	const float activity = CloudSourceActivity(column, rcp(max(column.x, 1e-8)), depth);
-	float stratiform = 0.0;
-	[branch] if (activity < 1.0 && column.x > 0.0 && z < depth)
-	{
-		const float billow = saturate(column.z / max(column.x, 1e-8));
-		const float baseWidth = min(0.35 * depth, max(15.0, parameters.shaping.z));
-		const float topWidth = min(0.55 * depth, lerp(115.0, 200.0 + min(1000.0, 0.32 * depth), billow));
-		const float roof = (depth - z) / max(topWidth, 1e-5);
-		const float base = z / max(baseWidth, 1e-5);
-		float m = min(min(2.0 * column.x, roof), base);
-		if (!parameters.skipNoise) {
-			const float3 p = float3(field, z) / float3(3350.0, 3350.0, 2800.0);
-			const float coarse = TexWeatherWorley.SampleLevel(TileableSampler, p, 1.0).r;
-			const float core = smoothstep(0.28, 0.77, coarse);
-			const float macroGain = lerp(0.22, 1.35, billow);
-			const float ascent = smoothstep(0.12, 0.9, z / max(depth, 1e-5));
-			const float flank = 2.0 * column.x - 0.82 * billow * ascent;
-			m = min(base, min(flank, roof) - macroGain * (1.0 - core));
-		}
-		stratiform = column.x * saturate(m) * (1.0 - activity);
-	}
-	const float h = z / max(depth, 1.0);
-	const float inlet = column.x * activity * saturate(1.0 - h * h);
-	const float2 uv = columnMap + 0.5;
-	float supply = inlet;
-	const float3 position = float3(field, z);
-	if (bodyAtlas) {
-		const float2 rim = min(uv, 1.0 - uv) / ColumnFrequency;
-		const float resolved = CloudBodyResolution(rcp(ColumnFrequency), CloudBodyWidth()) * smoothstep(0.0, 450.0, min(rim.x, rim.y));
-		supply = lerp(inlet, BodyAirFraction(uv, z), resolved * lerp(0.36, 1.0, smoothstep(0.0, 380.0, z)));
-	}
-	float condensate = 0.0;
-	if (supply > 0.0) {
-		const float deficit = 72.0 + parameters.shaping.y + 0.28 * z;
-		const float mixingDepth = z + deficit;
-		float surplus = supply * mixingDepth - deficit;
-		float margin = surplus / 410.0;
-		if (!parameters.skipNoise) {
-			const float deep = smoothstep(150.0, 1250.0, z);
-			const float relativeSupply = supply * mixingDepth / deficit;
-			const float mixtureSpread = sqrt(saturate(supply * (1.0 - supply)));
-			const float width = 1.0 + 0.40 * mixtureSpread * mixingDepth / 410.0;
-			const float strength = parameters.shaping.x * saturate(relativeSupply);
-			const float3 radii = CloudLiftRadii(deep, supply, mixingDepth);
-			const float3 p = float3(dot(position, float3(2, -2, 1)), dot(position, float3(1, 2, 2)),
-								 dot(position, float3(-2, -1, 2))) /
-			                 (3.0 * 2860.0);
-			const float parent = TexWeatherWorley.SampleLevel(TileableSampler, p, 3.25);
-			surplus = FoldCloudInterface(surplus, radii.x + 0.5 * radii.y, (parent - 0.548) / 0.255);
-			margin = surplus / 410.0;
-			if (strength > 0.0 && margin < 1.0 && margin > -width) {
-				const float3 nuv = position / WeatherDetailPeriod;
-				const float billow = smoothstep(0.44, 1.45, relativeSupply);
-				const float4 nc = NoiseVoxel.SampleLevel(TileableSampler, nuv * 0.16, 0.0);
-				const float xc = margin / width;
-				const float prof = 0.5 + 0.5 * xc;
-				const float lobe = 1.44 * (0.39 - lerp(nc.b, nc.a, prof));
-				const float mixf = 1.0 - smoothstep(0.20, 0.85, billow);
-				const float disp = strength * lerp(lobe, lobe - 0.35, mixf);
-				margin = width * (xc + disp) / (1.0 + disp * xc);
-				const float wet = saturate(margin);
-				const float gain = strength * lerp(1.0, 5.0, billow);
-				margin += (wet * (1.0 - wet) * gain) / (1.0 + wet * gain);
-			}
-		}
-		const float water = saturate(min(z / 410.0, margin)) * smoothstep(0.0, max(1.0, parameters.shaping.z), z);
-		condensate = (1.0 - stratiform) * water;
-	}
-	return extinction + (stratiform + condensate) * parameters.peakExtinction.y;
+	const ConvectiveEnvironment columns = { ColumnFrequency, ColumnOriginUV, TransportPhase, FiniteCloudWeather };
+	return extinction + parameters.peakExtinction.y * SampleWeatherColumnLayer(column, depth, float3(field, z),
+														  parameters.shaping, 1.6, 1.6, parameters.skipNoise, columns, false)
+	                                                      .x;
 }
 
 // A long sunward march can step over the first cloud bank at grazing incidence.

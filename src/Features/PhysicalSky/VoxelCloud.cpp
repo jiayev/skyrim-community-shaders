@@ -414,7 +414,7 @@ void VoxelCloudManager::DrawSettings(SceneBlend& selection, const std::string& w
 					return a["weight"].template get<float>() < b["weight"].template get<float>();
 				});
 				try {
-					placements = endpoint->at("value").value("placements", nlohmann::json::array()).get<std::vector<VoxelCloudPlacement>>();
+					placements = endpoint->at("value").value("placements", nlohmann::json::array()).template get<std::vector<VoxelCloudPlacement>>();
 				} catch (const nlohmann::json::exception&) {}
 				if (bound.states.size() > 1)
 					ImGui::TextWrapped("%s", T(TKEY("voxel_edit_mixed"), "A scene transition is active. Editing uses the cloud configuration with the highest current weight."));

@@ -116,12 +116,12 @@ void StoreVoxelCloudSample(uint2 tid, float3 voxelRadiance, float voxelTransmiss
 					const float depthWeight = transmission * opacity;
 					depthSum += depthWeight * (distance + 0.5 * step);
 					weightSum += depthWeight;
-#	ifdef CLOUD_VOXEL_SINGLE
 					const float lightDepth = TraceVoxelLighting(position, metres) * info.sunExtinction;
+#	ifdef CLOUD_VOXEL_SINGLE
 					const float multiple = CloudMultipleScattering(density, context.ndf, msProfile);
 					float3 source = ShadeCloudLighting(position, context.ndf, density, opticalDepth, opacity, phase, lightDepth, multiple);
 #	else
-					float3 source = CloudLighting(position, direction, context.ndf, density, opticalDepth, opacity, metres, 0.0, phase);
+					float3 source = ShadeCloudLighting(position, context.ndf, density, opticalDepth, opacity, phase, lightDepth);
 #	endif
 					source += opacity * Lightning::ActiveMask(Lightning::CloudMask(position + float3(0, 0, info.bottomZ), context.ndf.height_fraction, context.ndf.dimension_profile)) * Lightning::Color();
 					if (info.ambientStrength > 0.0) {

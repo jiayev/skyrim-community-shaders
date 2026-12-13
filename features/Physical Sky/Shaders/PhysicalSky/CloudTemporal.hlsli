@@ -66,8 +66,8 @@ float3 CloudSampleDisplacement(float3 ray, float4 metadata, float opacity, float
 	float lowDepth = DecodeCloudDepth(metadata.x);
 	float2 projectionWeights = float2(1.0 - cirrusFraction, cirrusFraction);
 	if (cirrusFraction > 0.0 && cirrusFraction < 0.99) {
-		const float3 planetEye = float3(0, 0, FrameBuffer::CameraPosAdjust.z - info.bottomZ + info.planetRadius);
-		const float2 shell = IntersectSpherePair(planetEye, ray, info.planetRadius + info.cirrusAltitude);
+		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+		const float2 shell = IntersectWeatherCloudBelow(eye, ray, info.cirrusAltitude, info.cloudCurvatureRadius);
 		const float cirrusDepth = shell.x >= 0.0 ? shell.x : shell.y;
 		if (cirrusDepth > 0.0) {
 			lowDepth = max((lowDepth - cirrusFraction * cirrusDepth) / (1.0 - cirrusFraction), 0.0);
@@ -84,14 +84,14 @@ float3 CloudSampleDisplacement(float3 ray, float4 metadata, float opacity, float
 	const float stormWeight = saturate(stormFraction / max(1.0 - cirrusFraction, 1e-6));
 	const float3 stormDisplacement = stormMotion.xyz / max(stormMotion.w, 1e-6);
 	const float stormUncertainty = stormWeight * (1.0 - stormWeight) * length(stormDisplacement - lowDisplacement);
-	lowDisplacement = lerp(lowDisplacement, stormDisplacement, stormWeight);
-	const float2 currentRelativeXY = ray.xy * lowDepth;
-	const float2 previousRelativeXY = currentRelativeXY + FrameBuffer::CameraPosAdjust.xy - info.previousCamera.xy - lowDisplacement.xy;
+	// Weather height is measured on a world-fixed shell. Only advection or a
+	// change of shell radius moves the corresponding point vertically.
+	const float3 current = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ) + ray * lowDepth;
 	const float previousRadius = info.noisePadding.x > 0.0 ? info.noisePadding.x : info.cloudCurvatureRadius;
-	const float curvatureDisplacement = (1.0 - stormWeight) *
-	                                    (dot(previousRelativeXY - currentRelativeXY, previousRelativeXY + currentRelativeXY) / info.cloudCurvatureRadius +
-											dot(previousRelativeXY, previousRelativeXY) / previousRadius * ((info.cloudCurvatureRadius - previousRadius) / info.cloudCurvatureRadius));
-	lowDisplacement.z += curvatureDisplacement;
+	const float3 previous = ShiftWeatherCloudPosition(current, -lowDisplacement.xy, info.cloudCurvatureRadius, previousRadius);
+	lowDisplacement.z = current.z - previous.z;
+	const float curvatureDisplacement = (1.0 - stormWeight) * lowDisplacement.z;
+	lowDisplacement = lerp(lowDisplacement, stormDisplacement, stormWeight);
 	const float3 disagreement = lowDisplacement - highDisplacement;
 	const float transverseDisagreement = length(disagreement - ray * dot(disagreement, ray));
 	uncertainty = (1.0 - cirrusFraction) * (abs(curvatureDisplacement) + stormUncertainty) +
@@ -335,7 +335,9 @@ cbuffer CloudDispatch : register(b3) { uint4 StormScreenRect; };
 #else
 #	define CLOUD_MAIN_THREADS 8, 8, 1
 #endif
-#ifdef WEATHER_VIEW_GUIDED
+#if defined(WEATHER_CUMULUS_QUALITY)
+[numthreads(8, 4, 1)]
+#elif defined(WEATHER_VIEW_GUIDED)
 [numthreads(16, 8, 1)]
 #else
 [numthreads(CLOUD_MAIN_THREADS)]
@@ -366,12 +368,7 @@ cbuffer CloudDispatch : register(b3) { uint4 StormScreenRect; };
 		const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 :
 		                                                        linearDepth / max(abs(mul(FrameBuffer::CameraView, float4(ray, 0)).z), 1e-6);
 		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-#ifdef WEATHER_VIEW
-		const float2 marchJitter = float2(CloudTemporalMarchHash(pixel, info.cloudFrameIndex), CloudSpatialMarchHash(pixel));
-		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0, float2(0.0, 1.0), marchJitter, tid);
-#else
-		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0);
-#endif
+		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0, float2(0.0, 1.0), tid);
 		RWTexTr[tid] = result.transmittance.x;
 		// The upper composition pass restores opacity after consuming the cirrus prefix.
 		const float opacity = 1.0 - result.transmittance.x;
@@ -644,10 +641,9 @@ groupshared uint UpperTileActive;
 	}
 	if (useHistory || currentValid)
 		result.metadata.y = sceneDepth;
-	// A fully opaque current footprint resolves the disc more reliably than
-	// residual transmission at the coarse march's early-out limit.
-	if (currentValid && current.transmittance == 0.0 && result.transmittance > 0.0 &&
-		result.transmittance <= WeatherCloudTailTransmissionLimit(info) && CloudSolarReconstructionRay(ray, info))
+	// Preserve an opaque current footprint when history only carries residual
+	// transmission from a previous march.
+	if (currentValid && current.transmittance == 0.0 && result.transmittance <= CloudOpaqueTransmission)
 		result.transmittance = 0.0;
 	RWTexTr[pixel] = saturate(result.transmittance);
 	RWTexLum[pixel] = float4(clamp(result.color.rgb, 0.0, 65504.0), saturate(result.color.a));

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Buffer.h"
-#include "CloudSkyResponse.h"
 #include "CloudTransportRefresh.h"
 #include "Utils/AsyncShaderSet.h"
 #include "WeatherTransportPhase.h"
@@ -16,56 +15,30 @@ public:
 	void Bind() const;
 
 private:
-	static constexpr UINT Width = 96;
-	static constexpr UINT Height = 24;
+	static constexpr UINT Width = 64;
+	static constexpr UINT Height = 32;
 	static constexpr UINT SkyWidth = Width / 2;
 	static constexpr UINT SkyHeight = Height / 2;
-	static constexpr UINT Levels = 5;
-	static constexpr UINT BlendFrames = 8;
-	static constexpr UINT RefreshDetailBlendFrames = 16;
-	static constexpr UINT IterationsPerFrame = 1;
-	static constexpr UINT RootIterations = 24;
-	static constexpr UINT RootPreviewIterations = 6;
-	static constexpr UINT SolarChildIterations = 16;
-	static constexpr UINT SkyChildIterations = 8;
-
-	enum class LevelStage
-	{
-		Prepare,
-		SampleWater,
-		BuildMedium,
-		Iterate,
-		PublishSolar,
-		PublishSky,
-		Finish
-	};
+	static constexpr UINT Levels = 3;
 
 	enum Pass : UINT
 	{
-		ObserveReceivers,
-		SelectGrid,
-		SampleWater,
-		SampleRootWater,
+		SampleWaterRegion,
 		RelightWater,
 		BuildNarrowPhase,
 		BuildSkyBoundary,
-		Inject,
-		Material,
-		Seed,
+		InjectMaterial,
+		SeedRegion,
 		Sweep,
 		SweepHorizontal,
 		Scatter,
 		Publish,
 		SkyMaterial,
-		SeedSky,
+		SeedSkyRegion,
 		SweepSky,
 		SweepSkyHorizontal,
 		ScatterSky,
 		PublishSky,
-		GatherSolarDetail,
-		GatherSkyDetail,
-		SmoothSolarDetail,
-		SmoothSkyDetail,
 		PassCount
 	};
 
@@ -73,10 +46,13 @@ private:
 	{
 		WeatherAngular::Operator angular;
 		UINT level;
-		float detailStrength;
 		UINT extrapolate;
 		float sunScale;
+		UINT solveFlags;
+		int originCells[Levels][4];
+		UINT regionRect[4];
 	};
+	static_assert(sizeof(SolveCB) % 16 == 0);
 
 	struct ViewCB
 	{
@@ -88,91 +64,100 @@ private:
 		float4 rootUpdate;
 	};
 
-	struct Field
+	struct StripRect
 	{
-		std::unique_ptr<Texture2D> layout;
-		std::unique_ptr<Texture3D> radiance;
-		std::unique_ptr<Texture3D> sky;
+		UINT x = 0, y = 0, w = 0, h = 0;
+		bool Empty() const { return w == 0 || h == 0; }
 	};
 
-	struct ChannelBuffers
+	struct LevelState
 	{
-		std::array<std::unique_ptr<Texture3D>, 2> source;
-		std::unique_ptr<Texture3D> medium, flight, parent;
-
-		void Allocate(UINT width, UINT height, const char* prefix);
-		void Reset();
-	};
-
-	struct ChannelState
-	{
-		UINT publishedLevels = 0;
-		bool building = false;
-		UINT readyLevels = 0;
-		UINT blendFrames = 0;
-		UINT rootBlendFrames = 0;
-		UINT ping = 0;
-
-		void Reset();
-		void Disable();
-		void Publish(UINT level, UINT fadeFrames)
-		{
-			if (level == 0 && readyLevels == 0)
-				rootBlendFrames = BlendFrames;
-			if (readyLevels != level + 1)
-				blendFrames = fadeFrames;
-			readyLevels = level + 1;
-		}
-		static float Blend(UINT frames, UINT duration = BlendFrames)
-		{
-			const float t = 1.f - float(frames) / duration;
-			return t * t * (3.f - 2.f * t);
-		}
+		int originX = 0;
+		int originY = 0;
+		float stepXY = 0.f;
+		bool initialized = false;
+		bool needFullWater = true;
+		bool needRelight = false;
+		bool needInject = true;
+		bool needSkyMaterial = true;
+		bool needFullSeedSolar = true;
+		bool needFullSeedSky = true;
+		UINT solarConverge = 0;
+		UINT skyConverge = 0;
+		UINT solarIterCount = 0;
+		UINT skyIterCount = 0;
+		UINT bgSlice = 0;
+		UINT pendingSlices = 0;
+		std::array<StripRect, 2> solarStrips{};
+		UINT solarStripCount = 0;
+		std::array<StripRect, 2> skyStrips{};
+		UINT skyStripCount = 0;
 	};
 
 	void EnsureResources();
 	void Dispatch(Pass pass, UINT x, UINT y, UINT z, UINT outputSlot, ID3D11UnorderedAccessView* output);
-	void DispatchSweepPair(ID3D11UnorderedAccessView* output, Pass diagonalPass, UINT diagonalGroups, Pass horizontalPass, UINT horizontalGroups);
-	void PrepareLevel(const float4& phase, float albedo, const float3& direction, float sunExtinction, float viewExtinction, bool hasEmitter, bool hasSky);
-	void SampleLevelWater();
-	void BuildMedium();
-	void StepSolarIterations(UINT count);
-	void StepSkyIterations(UINT count);
-	void PublishChannel(ChannelBuffers& channel, Texture3D& atlas, bool sky);
-	void PublishSolarLevel(Field& field);
-	void PublishSkyLevel(Field& field);
-	void CommitField();
+	void UploadGridLayout(const CloudTransportMedium& medium);
+	void UpdateSolveCB(UINT level, UINT extrapolate, const StripRect& rect = { 0, 0, Width, Width });
+	void SampleWaterStrips(UINT level, const StripRect* rects, UINT count);
+	void RunSolarLevel(UINT level, UINT iterations);
+	void RunSkyLevel(UINT level, UINT iterations);
+	void SweepSolar(UINT level);
+	void SweepSkyLevel(UINT level);
 
 	std::array<winrt::com_ptr<ID3D11ComputeShader>, PassCount> programs;
-	std::array<Field, 2> fields;
-	ChannelBuffers solarBuffers, skyBuffers;
-	std::unique_ptr<Texture3D> solarRoot, skyRoot, detailMoments, smoothedDetail;
-	std::unique_ptr<Texture3D> water, waterDensity, deposits;
-	std::unique_ptr<Texture2D> buildLayout, receivers, narrowPhase, skyBoundary;
-	std::unique_ptr<ConstantBuffer> solveConstants, viewConstants;
+
+	// Live single-buffered display atlas & layout (zero multi-frame staging delay).
+	std::unique_ptr<Texture2D> gridLayout;
+	std::unique_ptr<Texture3D> solarAtlas;
+	std::unique_ptr<Texture3D> skyAtlas;
+
+	// Persistent toroidal world-anchored ring buffers (3 levels).
+	std::unique_ptr<Texture3D> water;         // 3*64 x 64 x 32 RGBA16F: (tauZ, normSunRGB)
+	std::unique_ptr<Texture3D> waterDensity;  // 3*64 x 64 x 32 RG16F: tauZ and relative variance
+	std::array<std::unique_ptr<Texture3D>, Levels> solarSource;
+	std::unique_ptr<Texture3D> solarSourceScratch;
+	std::array<std::unique_ptr<Texture3D>, Levels> skySource;
+	std::unique_ptr<Texture3D> skySourceScratch;
+
+	// Persistent parent flight caches (levels 0..Levels-2) in linear local coordinates.
+	std::array<std::unique_ptr<Texture3D>, Levels - 1> solarParent;
+	std::array<std::unique_ptr<Texture3D>, Levels - 1> skyParent;
+
+	// Persistent per-level medium buffers (linear local coords, never shared across levels).
+	std::array<std::unique_ptr<Texture3D>, Levels> solarMedium;
+	std::array<std::unique_ptr<Texture3D>, Levels> skyMedium;
+
+	// Shared single-level scratch flight buffers for active level solve.
+	std::unique_ptr<Texture3D> solarFlight;
+	std::unique_ptr<Texture3D> skyFlight;
+
+	std::unique_ptr<Texture2D> narrowPhase;
+	std::unique_ptr<Texture2D> skyBoundary;
+	std::unique_ptr<ConstantBuffer> solveConstants;
+	std::unique_ptr<ConstantBuffer> viewConstants;
 
 	SolveCB solve{};
+	WeatherAngular::ScatterMatrix cellScatter{};
 	std::array<float, WeatherAngular::kCapPhaseLutSize> capPhaseLut{};
 	float3 narrowKey{ -1.f, -1.f, -1.f };
 	float2 capPhaseKey{ -1.f, -1.f };
 	float skyBroadMean = 0.f;
 
-	ChannelState solarState, skyState;
-	CloudTransportRefresh refresh;
-	CloudSkyResponse skyResponse;
-	winrt::com_ptr<ID3D11ComputeShader> publishSkyBasis;
-	UINT current = 0, buildingField = 0, level = 0;
-	UINT solarIteration = 0, skyIteration = 0;
-	LevelStage levelStage = LevelStage::Prepare;
-	bool refreshPending = false;
-	bool fastRoot = false;
-	bool publishingPreview = false;
-	bool previewPublished = false;
+	std::array<LevelState, Levels> levels{};
+	float shellZMin = 0.f;
+	float shellZMax = 0.f;
+	float shellStepZ = 0.f;
+	float3 lastSunDir{ 0.f, 0.f, 1.f };
+	float lastAlbedo = -1.f;
+	float4 lastPhase{ -1.f, -1.f, -1.f, -1.f };
+	float lastSunExt = -1.f;
+	float lastViewExt = -1.f;
+	uint64_t lastRevision = 0;
+	bool hadEmitter = false;
+	bool hadSky = false;
+	bool hasValidHistory = false;
+	UINT publishedSolarLevels = 0;
+	UINT publishedSkyLevels = 0;
+	UINT frameTick = 0;
 	bool allocationFailed = false;
-	CloudTransportMedium waterMedium, solveMedium;
-	uint64_t solveSkyVersion = 0;
-	float waterExtinction = 0.f, solveExtinction = 0.f;
-	bool reuseWater = false;
-	bool reuseSkyLayout = false;
-	bool waterComplete = false;
 };

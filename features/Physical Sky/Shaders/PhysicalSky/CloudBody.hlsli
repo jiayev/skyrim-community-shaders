@@ -47,6 +47,7 @@ float4 SampleCloudColumnMoments(Texture2D<float4> field, SamplerState state, Clo
 static const uint BodyLevels = 63u;
 static const float BodyHeight = 5700.0;
 static const float BodyMaxLift = 520.0;
+static const float BodyFeederSpacing = 1320.0;
 static const uint WeatherHasBody = 8u;
 
 uint2 BodyTile(uint level, uint width) { return uint2(level & 7u, level >> 3u) * width; }
@@ -64,9 +65,17 @@ float BodySampleIndex(float z)
 	return 0.5 * BodyLevels * (sqrt(1.0 + 8.0 * max(z, 0.0) / BodyHeight) - 1.0) - 0.5;
 }
 
-float CloudBodyResolution(float2 span, uint width)
+float SampleBodyAir(Texture2D<float> atlas, SamplerState state, uint width, float2 uv, float z)
 {
-	return 1.0 - smoothstep(320.0, 700.0, max(span.x, span.y) / width);
+	const float layer = clamp(BodySampleIndex(z), 0.0, float(BodyLevels - 1u));
+	const uint lo = uint(layer);
+	const float2 texel = clamp(uv * width, 0.5, float(width) - 0.5);
+	const float invSize = 1.0 / (8.0 * width);
+	const float a = atlas.SampleLevel(state, (BodyTile(lo, width) + texel) * invSize, 0);
+	const float b = atlas.SampleLevel(state, (BodyTile(min(lo + 1u, BodyLevels - 1u), width) + texel) * invSize, 0);
+	const float lowZ = BodySampleHeight(lo + 0.5);
+	const float dz = BodySampleHeight(lo + 1.5) - lowZ;
+	return lerp(a, b, saturate((z - lowZ) / dz));
 }
 
 // Zero extension across the half-texel rim of the published inlet.
@@ -76,13 +85,6 @@ float4 ReadCloudSource(Texture2D<float4> field, SamplerState state, float2 uv)
 	field.GetDimensions(size.x, size.y);
 	const float2 fade = saturate(min(uv, 1.0 - uv) * (2.0 * size));
 	return SampleCloudColumnMoments(field, state, MakeCloudColumnFilter(uv, size)) * (fade.x * fade.y);
-}
-
-float CloudSourceActivity(float4 column, float invFootprint, float depth)
-{
-	const float billow = column.z * invFootprint;
-	const float headroom = BodyHeight * column.w * invFootprint;
-	return smoothstep(0.30, 0.60, billow) * smoothstep(0.0, max(8.0, 0.08 * depth), headroom);
 }
 
 // RGB encodes upstream displacement in units of the periodic simulation

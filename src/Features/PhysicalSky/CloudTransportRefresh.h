@@ -8,21 +8,34 @@
 struct CloudTransportMedium
 {
 	uint64_t revision = 0;
-	float3 receiver{};
-	float3 viewDirection{ 0.f, 0.f, 1.f };
+	uint64_t layoutRevision = 0;
+	float3 receiver{};  // (camera - wind) in metres
+	float3 cameraMeters{};
+	float2 windOffsetGU{};
+	float curvatureRadiusGU = 0.f;
+	float zMinM = 0.f;
+	float zMaxM = 0.f;
+	float traceRadiusM = 32000.f;
 	bool stable = false;
+
+	bool CoversReceiver(const CloudTransportMedium& other) const
+	{
+		const float3 delta = receiver - other.receiver;
+		return layoutRevision == other.layoutRevision && delta.Dot(delta) <= 128.f * 128.f;
+	}
 
 	bool Matches(const CloudTransportMedium& other) const
 	{
-		const float3 delta = receiver - other.receiver;
-		return stable && other.stable && revision == other.revision && delta.Dot(delta) <= 128.f * 128.f &&
-		       viewDirection.Dot(other.viewDirection) >= 0.9781476f;  // Twelve degrees.
+		return stable && other.stable && revision == other.revision && CoversReceiver(other);
 	}
 };
 
 class CloudTransportRefresh
 {
 public:
+	static constexpr float EmitterRefreshCosine = 0.9999905f;  // a quarter degree since the last injection
+	static constexpr float EmitterCutCosine = 0.9961947f;      // five degrees
+
 	bool Observe(const float4& phase, float albedo, const float3& direction, float sunExtinction, float viewExtinction, bool mediumCut)
 	{
 		const auto changed = [](float a, float b) {
@@ -31,7 +44,7 @@ public:
 		// Measure changes between updates. Continuous weather and movement can
 		// accumulate over a solve without continuously restarting the root.
 		const bool cut = valid && ((mediumCut && !mediumCutSeen) ||
-									  emitter.Dot(direction) < 0.9961947f ||  // five degrees
+									  emitter.Dot(direction) < EmitterCutCosine ||
 									  std::abs(scatterAlbedo - albedo) > 0.025f ||
 									  changed(optics.y, phase.y) || changed(optics.z, phase.z) || changed(optics.w, phase.w) ||
 									  changed(sun, sunExtinction) || changed(view, viewExtinction));

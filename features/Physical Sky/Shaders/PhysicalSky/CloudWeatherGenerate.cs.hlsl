@@ -23,11 +23,12 @@ cbuffer CloudWeatherParameters : register(b1)
 	uint FinitePaint;
 	float CoverageReduction;  // Zero in older layout buffers.
 	float FragmentShear;
-	float2 ColumnSpacing;              // World metres per cell for the mixed low-cloud layout.
+	float2 ColumnSpacing;              // World metres per weather cell or wave.
 	float2 ColumnOrigin, PaintOrigin;  // Centres in wind-relative metres.
-	float2 PaddingBeforeLift;
+	float InversionHeightMeters, CellularOpening;
 	float LiftedLayerDepthMeters;
-	float3 RegionAlignment;
+	float2 LowWind;
+	float RegionAlignment;
 	RegionalWeather Region;
 	float2 ProfileSpan, ProfileOrigin;
 };
@@ -47,6 +48,10 @@ static const uint HasPreviousWeather = 1u;
 static const uint ColumnPainting = 2u;
 static const uint GenerateColumns = 4u;
 static const uint PaintedConvectiveDepth = 8u;
+static const uint ColumnThermalNoise = 16u;
+static const uint AlligatorDeckNoise = 32u;
+static const float AlligatorDeckCells = 4.0;  // NDF base frequency.
+static const float DeckNoiseCells = 8.0;      // Matches the generated deck textures in UpdateLayoutNoiseInputs.
 
 Texture2D<float4> ColumnViewSource : register(t86);
 SamplerState ColumnViewSampler : register(s3);
@@ -172,38 +177,148 @@ float CoverageResponse(float field, float amount, float width)
 	return smoothstep(center - 0.5 * width, center + 0.5 * width, field);
 }
 
-// X is the signed distance to the nearest cell edge. Y is the difference
-// between the two nearest signed distances; it vanishes on their shared seam.
-float2 StratocumulusFootprints(float2 uv, uint2 grid, uint seed, float phase)
+float ColumnBand(float2 p, uint seed, uint epoch = 0u);
+float ColumnMoisture(float2 p, uint seed, float phase);
+
+// -----------------------------------------------------------------------------
+// Isotropic world-space atmospheric noise primitives (zero grid alignment)
+// -----------------------------------------------------------------------------
+float2 WeatherHash2D(int2 cell, uint seed)
 {
-	const float2 p = frac(uv) * grid;
-	const int2 origin = int2(p);
-	// Outside this signed distance a site has no influence. Even the
-	// largest site beyond the 3x3 neighbourhood is farther away.
-	float nearest = 0.54;
-	float secondNearest = 0.54;
-	const uint epoch = uint(phase);
-	const float t = smoothstep(0.0, 1.0, frac(phase));
-	[unroll] for (int y = -1; y <= 1; ++y)
+	const uint2 q = asuint(cell) * uint2(1597334677u, 3812015801u);
+	uint h1 = (q.x ^ q.y ^ seed) * 0x27d4eb2du;
+	h1 = (h1 ^ (h1 >> 15u)) * 0x85ebca6bu;
+	uint h2 = (h1 ^ (q.x * 0x9e3779b9u) ^ (q.y * 0x7feb352du)) * 0xc2b2ae35u;
+	h2 = h2 ^ (h2 >> 16u);
+	return float2(h1 >> 8u, h2 >> 8u) * (1.0 / 16777216.0);
+}
+
+// Quintic 2D gradient noise with analytic derivative (returns value in [-1, 1], d/dx, d/dy).
+// Lattice gradients rotate smoothly with phase at exact periodic harmonics of 4096.
+float3 WeatherGrad2D(float2 p, uint seed, float phase)
+{
+	const int2 i = int2(floor(p));
+	const float2 f = frac(p);
+	const float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+	const float2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+	const float phaseAngle = 6.2831853 * frac(phase * 0.0625);
+
+	float2 g[4];
+	float v[4];
+	[unroll] for (uint k = 0u; k < 4u; ++k)
 	{
-		[unroll] for (int x = -1; x <= 1; ++x)
+		const int2 off = int2(k & 1u, k >> 1u);
+		const float2 h = WeatherHash2D(i + off, seed);
+		const float spin = h.y < 0.5 ? -1.0 : 1.0;
+		const float a = 6.2831853 * h.x + spin * phaseAngle;
+		g[k] = float2(cos(a), sin(a));
+		v[k] = dot(g[k], f - float2(off));
+	}
+
+	const float k0 = v[0];
+	const float k1 = v[1] - v[0];
+	const float k2 = v[2] - v[0];
+	const float k3 = v[0] - v[1] - v[2] + v[3];
+	const float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+	const float2 dG = g[0] + (g[1] - g[0]) * u.x + (g[2] - g[0]) * u.y + (g[0] - g[1] - g[2] + g[3]) * (u.x * u.y);
+	const float2 grad = dG + du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+	return float3(val, grad) * 1.41421356;
+}
+
+// Rotated multi-octave gradient fBm in [0, 1]. Persistence ~0.58-0.64 yields Hurst H~0.65 (fractal D~1.35).
+float WeatherFbm2D(float2 p, uint seed, float phase, uint octaves, float persistence)
+{
+	float sum = 0.0;
+	float amp = 1.0;
+	float norm = 0.0;
+	float2 q = p;
+	[loop] for (uint o = 0u; o < octaves; ++o)
+	{
+		sum += amp * WeatherGrad2D(q, seed ^ (o * 0x9e3779b9u), phase * (1.0 + 0.5 * float(o))).x;
+		norm += amp;
+		amp *= persistence;
+		q = float2(0.8 * q.x - 0.6 * q.y, 0.6 * q.x + 0.8 * q.y) * 2.03 + float2(17.3, -11.7);
+	}
+	return saturate(0.5 + 0.5 * (sum / max(norm, 1e-6)));
+}
+
+// Loop-free 2-octave rotated gradient fBm for fast FXC compilation inside chooseStormParent.
+float WeatherFbm2Fast(float2 p, uint seed, float phase, float persistence)
+{
+	const float a = WeatherGrad2D(p, seed, phase).x;
+	const float2 q = float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.03 + float2(17.3, -11.7);
+	const float b = WeatherGrad2D(q, seed ^ 0x9e3779b9u, phase * 1.5).x;
+	return saturate(0.5 + 0.5 * ((a + persistence * b) / (1.0 + persistence)));
+}
+
+// Divergence-free 2D curl advection field normalized to unit-scale displacements.
+float2 WeatherCurl2D(float2 p, uint seed, float phase)
+{
+	const float3 a = WeatherGrad2D(p, seed, phase);
+	const float2 p2 = float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.07 + float2(7.1, 13.4);
+	const float3 b = WeatherGrad2D(p2, seed ^ 0x51a7c3u, phase * 1.5);
+	const float2 gradB = float2(0.8 * b.y + 0.6 * b.z, -0.6 * b.y + 0.8 * b.z);
+	const float2 totalGrad = a.yz + 0.38 * gradB;
+	return float2(totalGrad.y, -totalGrad.x) * 0.26;
+}
+
+// Exact Euclidean Voronoi border metric (Inigo Quilez bisector distance).
+// Returns (edgeDist, f1Dist, cellHash, tripleJunction) for cellular convection.
+float4 WeatherVoronoi2D(float2 p, uint seed, float phase)
+{
+	const int2 n = int2(floor(p));
+	const float2 f = frac(p);
+	const float orbit = 6.2831853 * frac(phase * 0.015625);
+
+	int2 bestOff = int2(0, 0);
+	float2 bestR = 0.0;
+	float bestD2 = 8.0;
+	float bestHash = 0.5;
+	[unroll] for (int j = -1; j <= 1; ++j)
+	{
+		[unroll] for (int i = -1; i <= 1; ++i)
 		{
-			const int2 offset = int2(x, y);
-			const uint2 id = uint2(origin + offset + int2(grid)) % grid;
-			const float2 centre = 0.18 + 0.64 * float2(WeatherLattice(id, 0u, seed), WeatherLattice(id, 0u, seed ^ 0x39f73u));
-			const float size = WeatherLattice(id, 0u, seed ^ 0x6f2b9u);
-			const float growth = lerp(WeatherLattice(id, epoch, seed ^ 0x1d55bu), WeatherLattice(id, epoch + 1u, seed ^ 0x1d55bu), t);
-			const float2 delta = frac(p) - offset - centre;
-			const float distance = length(delta) - (0.22 + 0.31 * size + 0.10 * growth);
-			if (distance < nearest) {
-				secondNearest = nearest;
-				nearest = distance;
-			} else {
-				secondNearest = min(secondNearest, distance);
+			const int2 off = int2(i, j);
+			const float2 h = WeatherHash2D(n + off, seed);
+			const float2 jitter = 0.16 + 0.68 * (0.5 + 0.5 * sin(6.2831853 * h + orbit * float2(1.0, -1.0)));
+			const float2 r = float2(off) + jitter - f;
+			const float d2 = dot(r, r);
+			if (d2 < bestD2) {
+				bestD2 = d2;
+				bestR = r;
+				bestOff = off;
+				bestHash = h.x;
 			}
 		}
 	}
-	return float2(nearest, secondNearest - nearest);
+
+	float dEdge = 8.0;
+	float dEdge2 = 8.0;
+	[unroll] for (int jj = -1; jj <= 1; ++jj)
+	{
+		[unroll] for (int ii = -1; ii <= 1; ++ii)
+		{
+			const int2 off = int2(ii, jj);
+			if (all(off == bestOff))
+				continue;
+			const float2 h = WeatherHash2D(n + off, seed);
+			const float2 jitter = 0.16 + 0.68 * (0.5 + 0.5 * sin(6.2831853 * h + orbit * float2(1.0, -1.0)));
+			const float2 r = float2(off) + jitter - f;
+			const float2 diff = r - bestR;
+			const float len = length(diff);
+			if (len > 1e-4) {
+				const float d = dot(0.5 * (bestR + r), diff / len);
+				if (d < dEdge) {
+					dEdge2 = dEdge;
+					dEdge = d;
+				} else if (d < dEdge2) {
+					dEdge2 = d;
+				}
+			}
+		}
+	}
+	const float triple = saturate(1.0 - dEdge2 / 0.28);
+	return float4(max(dEdge, 0.0), sqrt(max(bestD2, 0.0)), bestHash, triple);
 }
 
 // Sample an elongated random field in a periodic oblique lattice.
@@ -247,100 +362,169 @@ float ApplyWeatherTypeSpread(float growth)
 	return Weather.y + spread * clamped;
 }
 
-float2 GenerateStratocumulus(float2 uv, float2 rough, float wet, float phase, float amount)
+float2 GenerateStratusSheet(float2 metres, float grain, float mixing, float phase, float amount, float deepSheet)
 {
-	const float grain = Fragments.SampleLevel(WeatherSampler, uv, 1) - 0.50;
-	const float edge = Shape.x - 0.18;
-	// Bend a whole bank over several cells. A separate, shorter displacement
-	// deforms the edges without scattering the cloud groups.
-	const uint3 patternSeeds = uint3(0x31de7u, 0x64b2bu, 0xf8593u);
-	const uint seed = Base.z ^ patternSeeds[Base.w];
-	const float2 bend = float2(WeatherSlice(uv, uint2(3, 3), 0u, seed ^ 0x218dbu),
-							WeatherSlice(frac(uv + 0.37), uint2(2, 3), 0u, seed ^ 0x7372du)) -
-	                    0.5;
-	const float2 flow = uv + 0.16 * bend;
-	const float supply = 0.5 + 0.70 * (WeatherField(frac(flow), uint2(3, 2), seed ^ 0x198d3u, phase) -
-										  WeatherField(frac(flow + float2(0.37, 0.5)), uint2(3, 2), seed ^ 0x198d3u, phase));
+	const uint seed = Base.z;
+	const float speed = length(LowWind);
+	const float2 wind = speed > 0.05 ? LowWind / speed : float2(cos(6.2831853 * WeatherLattice(0u, 0u, seed)), sin(6.2831853 * WeatherLattice(0u, 0u, seed)));
+	const float2 across = float2(-wind.y, wind.x);
+	const float2 baseScale = max(ColumnSpacing, 8000.0);
+	const float2 p = metres / baseScale;
+
+	// Divergence-free synoptic advection bends stratus banks into sweeping
+	// organic coastlines instead of axis-aligned grid blocks.
+	const float2 advect = WeatherCurl2D(p * 1.15, seed ^ 0x66af0du, phase * 0.25);
+	const float2 warped = p + lerp(0.32, 0.22, deepSheet) * advect;
+	const float synoptic = WeatherFbm2D(warped * 1.35, seed ^ 0x1a93bu, phase * 0.25, 4u, 0.56);
+
+	// Gentle wind-aligned stratus banks (1.5:1) for shallow stratus; broad
+	// mesoscale rainbands for deep nimbostratus.
+	const float2 aligned = float2(dot(metres, wind), dot(metres, across));
+	const float2 bankCoord = lerp(aligned / float2(14000.0, 9200.0), aligned / float2(26000.0, 16500.0), deepSheet) + 0.24 * advect;
+	const float bank = WeatherFbm2D(bankCoord, seed ^ 0x2bd6b1u, phase * 0.25, 4u, 0.58);
+	const float fineEdge = WeatherFbm2D(metres / 2600.0 + 0.45 * advect, seed ^ 0x74c19u, phase * 0.5, 3u, 0.55);
+
+	// Stratus maintains a smooth, serene broad overcast veil with gentle
+	// optical-depth variations (no harsh dark blotches at high coverage) and
+	// sweeps smoothly along curved synoptic margins as coverage decreases.
+	// Nimbostratus builds a deep continuous overcast deck with broad rainbands.
+	const float moisture = lerp(0.64 * synoptic + 0.28 * bank + 0.08 * fineEdge,
+		0.66 * synoptic + 0.28 * bank + 0.06 * fineEdge, deepSheet);
+	const float contrast = lerp(0.58, 0.85, deepSheet);
+	const float smoothMoisture = 0.5 + contrast * (moisture - 0.5);
+	const float surplus = smoothMoisture + 1.28 * (amount - lerp(0.70, 0.56, deepSheet)) + 0.025 * (grain - 0.5);
+	const float rim = saturate(1.0 - 3.0 * abs(surplus - 0.52));
+	const float localWater = surplus + (1.0 - deepSheet) * rim * (0.12 * (fineEdge - 0.5) + 0.05 * (mixing - 0.5));
+	const float cover = smoothstep(lerp(0.30, 0.14, deepSheet), lerp(0.74, 0.86, deepSheet), localWater) * smoothstep(0.0, 0.20, amount);
+	const float thickness = lerp(0.24 * (bank - 0.5) + 0.14 * (synoptic - 0.5),
+		0.72 * (0.55 - synoptic) + 0.34 * (0.5 - bank), deepSheet);
+	return float2(cover, ApplyWeatherTypeSpread(thickness));
+}
+
+float2 GenerateStratocumulus(float2 metres, float2 uv, float phase, float amount)
+{
+	const uint seed = Base.z ^ 0x31de7u;
+	const bool wave = Base.w == 2u && CellularOpening < 0.0;
+	const float2 scale = max(ColumnSpacing, 1800.0);
+	// Humidity under a wave train keeps its world scale as wave spacing changes.
+	const float2 p = metres / (wave ? float2(6800.0, 6800.0) : scale);
+	const float2 rotated = float2(dot(p, float2(0.80, 0.60)), dot(p, float2(-0.60, 0.80)));
+	const float2 detailUV = rotated / DeckNoiseCells;
+
+	// Smooth synoptic moisture envelope (strictly 4096-periodic dyadic phase rates).
+	const float2 macroWarp = WeatherCurl2D(metres / 34000.0, seed ^ 0x198d3u, phase * 0.25);
+	const float bankNoise = Systems.SampleLevel(WeatherSampler, 0.39 * detailUV + float2(0.23, 0.64), 1);
+	const float supply = 0.45 * bankNoise + 0.55 * WeatherFbm2D(metres / 28000.0 + 0.18 * macroWarp, seed ^ 0x4b12du, phase * 0.25, 3u, 0.55);
+
 	float cover;
 	float structure;
-	[branch] if (Base.w == 2u)
+	[branch] if (wave)
 	{
-		// Broad bands organise packets of shorter crests. Their directions and spacing differ.
-		const float angle = 6.2831853 * WeatherLattice(0u, 0u, seed);
-		const float crossing = lerp(1.09, 1.70, WeatherLattice(0u, 1u, seed));
-		const float2 fineUV = uv + 0.17 * bend + (0.38 * rough + 0.33 * grain) / Base.xy;
-		const float carrier = StratocumulusBand(fineUV, Base.xy * 1.58, angle, 0.29, seed);
-		const float swell = StratocumulusBand(flow, Base.xy * 0.32, angle + crossing, 0.29, seed ^ 0xcc45bu);
-		const float pack = smoothstep(-0.67, 0.81, swell + 0.74 * (supply - 0.5));
-		const float bank = smoothstep(0.12, 0.63, supply + 0.36 * wet);
-		const float tips = StratocumulusBand(fineUV + 0.26 * rough / Base.xy, Base.xy * 2.6, angle + 0.19, 0.39, seed ^ 0xdd7a3u);
-		// In part of the deck a longer, coherent wave train modulates the cellular background.
-		const float packet = smoothstep(0.50, 0.84, supply + 0.38 * wet);
-		// Integer wave counts close across the weather tile. Bend the fronts by
-		// a fraction of a wavelength, independent of the size of the map.
-		const int2 waveVector = int2(round(float2(cos(angle), sin(angle)) * Base.xy));
-		const float wavePhase = dot(uv, waveVector) + 0.72 * bend.x + 0.28 * rough.y;
-		const float wave = cos(6.2831853 * wavePhase);
-		const float ripples = (carrier + 0.37 * tips) * (0.062 + 0.21 * pack) * lerp(0.65, 1.15, bank);
-		cover = (0.79 + 0.085 * swell + (0.22 + 0.28 * packet) * wave + ripples + 0.23 * wet + 0.24 * grain) * lerp(0.77, 1.0, bank) +
-		        1.30 * (amount - 0.75) + 0.16 * edge;
-		structure = -0.40 + bank * (0.22 + 0.21 * swell + 0.30 * packet * wave + (0.26 + 0.52 * pack) * carrier + 0.19 * rough.y) + 0.26 * wet;
-	}
-	else if (Base.w == 1u)
-	{
-		const float2 drift = float2(WeatherSlice(frac(flow), Base.xy, 0u, seed ^ 0x31a9u),
-								 WeatherSlice(frac(flow), Base.xy, 0u, seed ^ 0x8234u)) -
-		                     0.5;
-		const float2 pocketUV = flow + (0.40 * drift + 0.39 * rough + 0.19 * grain) / Base.xy;
-		const float2 pocket = StratocumulusFootprints(pocketUV, Base.xy, seed, phase);
-		const float rim = 1.0 - smoothstep(0.02, 0.54, pocket.y);
-		const float wall = rim * smoothstep(-0.40, -0.04, pocket.x + 0.16 * (supply - 0.5));
-		const uint2 smallCells = min(Base.xy * 2u, 96u);
-		const float2 small = StratocumulusFootprints(flow + 0.46 * rough / smallCells, smallCells, seed ^ 0x794d7u, phase);
-		const float smallWall = (1.0 - smoothstep(0.0, 0.55, small.y)) * smoothstep(-0.28, 0.16, small.x);
-		const float heads = ThermalCoverage(uv + (0.32 * drift + 0.16 * rough) / smallCells, min(4u * Base.xy, 96u), seed ^ 0x4a517u);
-		const float feeding = smoothstep(0.24, 0.84, supply + 0.42 * wet + 0.22 * rough.y);
-		const float wallFeed = WeatherField(frac(pocketUV), min(Base.xy * 2u, 64u), seed ^ 0xd9341u, phase);
-		// Smaller, broken arcs extend into a pocket where moisture reaches it.
-		const float young = smallWall * (0.05 + 0.44 * feeding);
-		const float walls = max(wall * (0.78 + 0.22 * smallWall), young);
-		// Compact cloud heads interrupt the bright crest while the thinner shared wall persists.
-		const float tufts = WeatherSlice(frac(pocketUV), min(8u * Base.xy, 128u), 0u, seed ^ 0x7e15bu);
-		const float crest = heads * smoothstep(0.16, 0.82, tufts + 0.31 * grain);
-		cover = 0.04 + walls * (0.20 + 0.18 * heads + 0.20 * crest + (0.22 + 0.34 * heads + 0.38 * crest) * smoothstep(0.28, 0.80, wallFeed) + 0.46 * grain) +
-		        0.14 * wet + 0.09 * (feeding - 0.45) + 0.15 * heads * smallWall * (1.0 - wall) + 1.30 * (amount - 0.61) + 0.20 * edge;
-		// Cloud detrained from the active rim spreads into a shallower shelf.
-		// Its reach varies with the supply at the rim, leaving dry centres open.
-		const float skirt = (1.0 - smoothstep(0.10, 0.82, pocket.y)) * smoothstep(-0.48, -0.14, pocket.x + 0.22 * (feeding - 0.5));
-		const float shelf = skirt * lerp(0.26, 0.68, smoothstep(0.22, 0.80, wallFeed + 0.32 * wet));
-		cover += (1.0 - saturate(cover)) * shelf;
-		// Active rims grow slightly deeper than the thin detrained shelves flanking them.
-		structure = 0.72 * (walls - 0.42) + 0.55 * (heads - 0.45) - 0.48 * shelf * (1.0 - walls);
+		// Gravity-wave stratocumulus undulatus: gentle wave lift displaces a
+		// nearly saturated stratocumulus sheet so crests thicken into soft
+		// billowing rolls while troughs stay hazy/translucent or open smoothly
+		// in drier sectors (matching MISR wave trains and ground photos).
+		const float offset = WeatherLattice(0u, 0u, seed ^ 0xf8593u);
+		const float calmAngle = 6.2831853 * offset;
+		const float2 calm = float2(cos(calmAngle), sin(calmAngle));
+		const float speed = length(LowWind);
+		const float2 wind = LowWind / max(0.001, speed);
+		const float2 aligned = dot(calm, wind) < 0.0 ? -wind : wind;
+		const float2 normal = normalize(lerp(calm, aligned, smoothstep(0.4, 3.0, speed)));
+		const float2 tangent = float2(-normal.y, normal.x);
+		const float2 frame = float2(dot(metres, normal), dot(metres, tangent));
+		const float2 q = frame / scale;
+
+		// Soft multi-scale cloudy texture along crests & humid sheet (no Voronoi dots).
+		const float fringe = Systems.SampleLevel(WeatherSampler, frame / (float2(1500.0, 2400.0) * DeckNoiseCells) + 0.33, 0) - 0.5;
+		const float localHumidity = WeatherFbm2D(frame / float2(2600.0, 3400.0) + 0.16 * macroWarp, seed ^ 0x418du, phase * 0.25, 4u, 0.58) - 0.5;
+
+		// Smooth isotropic phase curvature + localized oblique wave packets (matching MISR).
+		const float bend = WeatherFbm2D(q / float2(4.8, 3.8), seed ^ 0x582du, phase * 0.125, 3u, 0.52) - 0.5;
+		const float primaryCrest = cos(6.2831853 * (q.x + 2.45 * bend + 0.16 * fringe + offset - frac(phase)));
+		const float2 qRot = float2(0.94 * q.x + 0.34 * q.y, -0.34 * q.x + 0.94 * q.y);
+		const float bendB = WeatherFbm2D(qRot / float2(5.4, 4.4), seed ^ 0x37c3u, phase * 0.125, 2u, 0.5) - 0.5;
+		const float secondaryCrest = cos(6.2831853 * (qRot.x * 1.08 + 1.90 * bendB + 0.14 * fringe + 0.37 - frac(phase)));
+
+		const float packetA = smoothstep(0.32, 0.78, WeatherFbm2D(q / float2(4.2, 5.2) + 0.24 * macroWarp, seed ^ 0x71e9u, phase * 0.25, 3u, 0.52));
+		const float packetB = smoothstep(0.42, 0.84, WeatherFbm2D(qRot / float2(4.8, 5.8) - 0.20 * macroWarp, seed ^ 0x82b1u, phase * 0.25, 2u, 0.52));
+		const float waveLift = 0.42 * lerp(packetA * primaryCrest, packetB * secondaryCrest, 0.34 * packetB);
+
+		const float humidity = amount + 0.90 * (supply - 0.5) + 0.56 * fringe + 0.44 * localHumidity;
+		cover = smoothstep(0.14, 0.88, humidity + waveLift);
+		structure = clamp(1.25 * waveLift + 0.85 * (humidity - 0.54) + 0.46 * localHumidity, -0.82, 0.82);
 	}
 	else
 	{
-		// Filled cell centres share a cloud deck. Moist seams remain cloudy; dry seams open first.
-		const uint2 plates = max(2u, (Base.xy + 1u) / 2u);
-		const float2 plate = StratocumulusFootprints(flow + (0.54 * rough / plates), plates, seed, phase);
-		const float interior = smoothstep(0.010, 0.30, plate.y);
-		const float dry = smoothstep(0.16, 0.82, 0.95 - supply - 0.62 * wet);
-		const float joining = smoothstep(-0.04, 0.30, plate.x);
-		const float trough = (1.0 - interior) * (0.30 + 0.64 * dry) * (0.50 + 0.50 * joining);
-		const uint2 fineCells = min(8u * Base.xy, 96u);
-		const float angle = 6.2831853 * WeatherLattice(0u, 0u, seed);
-		const float2 fineUV = uv + 0.09 * bend + (0.81 * rough + 0.49 * grain) / fineCells;
-		const float lobes = StratocumulusBand(fineUV, 1.20 * fineCells, angle, 0.36, seed);
-		const float tips = StratocumulusBand(fineUV + 0.36 * rough / fineCells, 2.45 * fineCells, angle - 0.21, 0.48, seed ^ 0xdd7a3u);
-		const float ripples = lobes + 0.59 * tips;
-		// Broad filled cells keep rounded interiors in the moist part of a bank.
-		const float rippleStrength = 0.031 + 0.092 * dry + 0.077 * (1.0 - interior);
-		const float heads = ThermalCoverage(flow + 0.26 * rough / Base.xy, min(2u * Base.xy, 96u), seed ^ 0x794d7u);
-		cover = 0.93 + 0.064 * interior + (0.16 + 0.14 * interior) * (heads - 0.59) + 0.30 * wet + 0.41 * grain - trough + 0.12 * rough.y + rippleStrength * ripples +
-		        1.45 * (amount - 0.91) + 0.19 * edge;
-		const float bank = smoothstep(0.48, 0.86, supply + 0.39 * wet + 0.17 * (interior - 0.5));
-		structure = -0.15 + bank * (0.15 + 0.68 * heads + 0.32 * lobes) + 0.12 * wet - 0.35 * trough;
+		const float opening = CellularOpening >= 0.0 ? saturate(CellularOpening + 0.22 * (0.5 - supply)) : float(Base.w == 1u);
+		const bool hasAlligator = (FieldFlags & AlligatorDeckNoise) != 0u;
+		const float2 cellWarp = WeatherCurl2D(p * 1.05, seed ^ 0x73f1u, phase * 0.25);
+		const float2 fineWarp = WeatherCurl2D(p * 2.40 + 0.18 * cellWarp, seed ^ 0x29a7u, phase * 0.25);
+		const float fractal = WeatherFbm2D(metres / lerp(2400.0, 2800.0, opening) + 0.26 * fineWarp, seed ^ 0x61bdu, phase * 0.25, 4u, 0.60);
+		const float fineLace = WeatherFbm2D(metres / 850.0 + 0.20 * fineWarp, seed ^ 0xa451u, phase * 0.5, 4u, 0.62);
+
+		// Multi-scale organic Alligator cloud billows provide bright puffy convective texture.
+		const float2 alligUV = rotated / AlligatorDeckCells + float2(0.56, 0.29) + 0.032 * cellWarp;
+		const float alligBroad = hasAlligator ? Fragments.SampleLevel(WeatherSampler, alligUV, 1.2) : fractal;
+		const float alligMid = hasAlligator ? Fragments.SampleLevel(WeatherSampler, alligUV * 2.25 + float2(0.31, 0.17), 0.8) : fineLace;
+		const float alligFine = hasAlligator ? Fragments.SampleLevel(WeatherSampler, alligUV * 4.5 + float2(0.73, 0.41), 0.3) : fineLace;
+
+		// --- Closed-cell stratocumulus (MODIS tightly packed rounded cauliflower pillows) ---
+		// Built from two-scale packed rounded domes (1 - f1) + multi-scale Alligator billows —
+		// ZERO straight Voronoi bisector crack lines! Bright pillow domes contrast against
+		// soft rounded inter-cell valleys for crisp satellite & cobblestone ground relief.
+		const float2 closedPos = p * 2.85 + 0.20 * cellWarp + 0.06 * fineWarp;
+		const float4 pillowA = WeatherVoronoi2D(closedPos, seed ^ 0x4d31u, phase * 0.5);
+		const float4 pillowB = WeatherVoronoi2D(closedPos * 2.15 + 0.15 * fineWarp, seed ^ 0x9c83u, phase);
+		const float domeA = smoothstep(0.80, 0.10, pillowA.y + 0.15 * (fractal - 0.5) + 0.08 * (fineLace - 0.5));
+		const float domeB = smoothstep(0.82, 0.12, pillowB.y + 0.12 * (fineLace - 0.5));
+		const float alligPillow = 0.62 * smoothstep(0.05, 0.60, alligBroad) + 0.38 * smoothstep(0.06, 0.64, alligMid);
+		const float pillowHeight = saturate(0.46 * domeA + 0.26 * domeB + 0.28 * alligPillow);
+		const float cellBright = 0.88 + 0.12 * pillowA.z;
+		const float valleyFloor = saturate(0.22 + 0.20 * supply + 0.12 * (fractal - 0.5));
+		const float closedCover = saturate(lerp(valleyFloor, 1.0, smoothstep(0.08, 0.72, pillowHeight)) * cellBright + 0.09 * (alligFine - 0.45));
+		const float closedRelief = clamp(0.95 * (pillowHeight - 0.45) + 0.38 * (domeB - 0.45) + 0.26 * (alligMid - 0.45), -0.82, 0.82);
+
+		// --- Open-cell stratocumulus (MODIS irregular cold-pool basins + beaded convective arcs) ---
+		// Expanding irregular cold pools squeeze moisture into curved convergence corridors and
+		// triple-junction collision clusters; high-contrast multi-scale Alligator puffs populate
+		// those corridors as bright frothy beaded cumuliform walls instead of flat grey sheets.
+		const float2 openFrame = float2(rotated.x * 1.18, rotated.y * 0.85);
+		const float2 openPos = openFrame * 1.24 + 0.42 * cellWarp + 0.14 * fineWarp;
+		const float4 poolA = WeatherVoronoi2D(openPos, seed ^ 0x51a3u, phase * 0.5);
+		const float4 poolB = WeatherVoronoi2D(openPos * 1.72 + float2(4.1, -2.7), seed ^ 0xe27bu, phase * 0.5);
+		const float radiusA = lerp(0.30, 0.64, poolA.z) * lerp(1.10, 0.86, supply);
+		const float radiusB = lerp(0.20, 0.46, poolB.z) * lerp(1.08, 0.82, supply);
+		const float coastNoise = 0.32 * (fractal - 0.5) + 0.18 * (fineLace - 0.5);
+		const float distA = poolA.y + coastNoise - radiusA;
+		const float distB = poolB.y + 0.85 * coastNoise - radiusB;
+		const float clearA = smoothstep(0.14, -0.18, distA);
+		const float clearB = smoothstep(0.12, -0.16, distB);
+		const float clearing = saturate(max(clearA, 0.82 * clearB));
+		const float wallCorridor = 1.0 - clearing;
+
+		// Convergent outflow rims and triple-junction nodes intensify convective beading.
+		const float wallRim = smoothstep(-0.10, 0.10, distA) * (1.0 - smoothstep(0.14, 0.38, distA));
+		const float arcMod = 0.62 + 0.38 * smoothstep(0.22, 0.74, 0.60 * supply + 0.40 * fractal);
+		const float beads = smoothstep(0.04, 0.56, 0.40 * alligBroad + 0.36 * alligMid + 0.24 * alligFine);
+		const float junctionBoost = 0.26 * poolA.w * smoothstep(0.05, 0.45, wallCorridor + wallRim);
+		const float wallSignal = (wallCorridor * 0.88 + 0.48 * wallRim + junctionBoost) * arcMod +
+		                         0.50 * (beads - 0.38) + 0.22 * (fineLace - 0.50);
+		const float wallCore = saturate(smoothstep(0.18, 0.68, wallSignal) * (0.56 + 0.58 * beads));
+		// Shredded feathery outflow veils streaming off active arcs into the dark cold pools.
+		const float outflowVeil = smoothstep(0.02, 0.32, wallCorridor + 0.5 * wallRim) * (1.0 - wallCore) *
+		                          smoothstep(0.44, 0.76, 0.45 * alligMid + 0.30 * fractal + 0.25 * fineLace) * 0.56;
+		// Crisp scattered small cumulus beads inside the wide open clearings.
+		const float interiorPuffs = smoothstep(0.42, 0.86, clearing) *
+		                            smoothstep(0.58, 0.80, 0.46 * alligFine + 0.32 * alligMid + 0.22 * fineLace);
+		const float openCover = saturate(max(max(wallCore, outflowVeil), 0.82 * interiorPuffs));
+		const float openRelief = clamp(wallCore * (0.28 + 0.66 * beads + 0.22 * wallRim) - 0.24 + 0.24 * interiorPuffs, -0.78, 0.78);
+
+		const float2 deck = lerp(float2(closedCover, closedRelief), float2(openCover, openRelief), opening);
+		cover = deck.x + 1.25 * (amount - lerp(0.88, 0.60, opening));
+		structure = deck.y;
 	}
-	return float2(saturate(cover) * smoothstep(0.0, 0.20, amount), ApplyWeatherTypeSpread(structure));
+	return float2(saturate(cover + 0.45 * (Shape.x - 0.18)) * smoothstep(0.0, 0.20, amount), ApplyWeatherTypeSpread(structure));
 }
 
 float StormAgeOffset(uint2 cell)
@@ -393,24 +577,79 @@ int2 RegionalStormFirstCell(float spacing)
 	return int2(floor((ProfileOrigin - 0.5 * ProfileSpan) / spacing)) - 2;
 }
 
-float3 GenerateConvection(float2 uv, float breakup, bool regional)
+float2 StormInflow(float2 bent, float2 inflow, float2 jitter, float variation, float2 delays, float ascent, out float2 flank)
+{
+	// The old core, leading flank, younger tail and crosswind neighbour
+	// share a cloud base. Only the flank can join the deep updraft.
+	const float2 side = float2(-inflow.y, inflow.x);
+	const float bend = 1.45 * (jitter.y - 0.5);
+	flank = bent - (1.04 + 0.48 * jitter.x) * inflow - bend * side;
+	const float2 tail = bent - (2.10 + 0.63 * jitter.x) * inflow - (1.65 * bend - 0.37) * side;
+	const float2 spur = bent + 0.48 * inflow + (0.9 + 0.4 * jitter.x) * side;
+	const float2 lower = bent - 0.18 * dot(bent, inflow) * inflow;
+	const float4 distances = float4(dot(lower, lower), dot(flank, flank), dot(tail, tail), dot(spur, spur));
+	const float4 pulses = exp2(-distances * float4(0.58, 0.95, 1.42, 1.18));
+	const float4 feeders = pulses * float4(1.0, delays.x * lerp(0.76, 1.0, jitter.x), delays.y * 0.79, delays.x * lerp(0.62, 0.93, jitter.y));
+	const float foot = max(max(feeders.x, feeders.y), max(feeders.z, feeders.w));
+	const float breadth = max(foot, 0.50 * dot(feeders, float4(1.0, 1.0, 1.0, 1.0)));
+	const float feeder = ascent * smoothstep(0.165, 1.02, breadth * (1.0 + 0.34 * variation));
+	const float strongest = max(0.83 * feeders.x, max(0.93 * feeders.y, 0.78 * feeders.w));
+	const float depth = 0.14 + 0.47 * saturate(strongest + 0.43 * variation) * ascent;
+	return float2(feeder, feeder * depth);
+}
+
+float StormIce(float2 offset, float2 wind, float2 jitter, float radius, float shear, float spreading, float fray, uint shapeSeed)
+{
+	// Ice spreads from the displaced summit, independently of the
+	// inflow line. Wind stretches its distal edge into filaments.
+	const float along = dot(offset, wind);
+	const float across = dot(offset, float2(-wind.y, wind.x));
+	// Until the ice is dense enough to survive mixing, keep its fringe
+	// above the source. A thin early plume can otherwise break away.
+	const float expansion = lerp(0.42, 1.0, smoothstep(0.23, 0.88, spreading));
+	const float reach = max(0.25, AnvilLength / StormWidth * Organization.w * spreading * expansion);
+	const float spread = lerp(0.24, 0.62, jitter.x) * lerp(1.0, 0.72, shear);
+	const float width = (radius + spread * spreading) * expansion;
+	const float lengthwise = along > 0.0 ? max(width, lerp(width, reach, shear)) : width * (1.0 - 0.67 * shear);
+	const float flare = 1.0 + 0.36 * smoothstep(0.0, reach, along) * shear;
+	const float rim = length(float2(along / lengthwise, across / (width * flare)));
+	float canopy = 0.0;
+	// Beyond the widest possible frayed rim, skip both filament octaves.
+	[branch] if (rim <= 2.6)
+	{
+		const float2 filaments = float2(along, across) * StormWidth / float2(5250.0, 910.0) + jitter * 4.0;
+		const float streaks = lerp(0.5, WeatherFbm2Fast(filaments, shapeSeed ^ 0x3b71u, Phase * 0.125, 0.58), shear);
+		fray += 0.94 * (streaks - 0.5);
+		const float ice = 1.0 - smoothstep(0.10, 1.14 + 0.47 * Shape.y, rim + smoothstep(0.14, 0.88, rim) * fray);
+		const float dilute = lerp(1.0, lerp(0.42, 1.0, streaks), smoothstep(0.20, 0.83, rim));
+		canopy = ice * dilute;
+	}
+	return canopy;
+}
+
+// XY is storm coverage and signed profile type. ZW carries low-cloud
+// coverage and coverage-weighted type through the local/regional blend.
+float4 GenerateConvection(float2 uv, float breakup, bool regional)
 {
 	const float2 cells = StormGrid();
 	const int2 activeCells = int2(ceil(cells));
-	const float isolation = 1.0 - smoothstep(1.0, 2.0, max(cells.x, cells.y));
 	const float2 metres = (uv - 0.5) * SpanMeters;
 	const float spacing = regional ? RegionalStormSpacing() : 1.0;
 	const float2 grid = regional ? metres / spacing : uv * cells;
 	const int2 firstCell = regional ? RegionalStormFirstCell(spacing) : 0;
 	const int2 cell = int2(floor(grid));
-	const float2 flow = Organization.xy * (regional ? smoothstep(0.5, 10.0, ShearSpeed) : 1.0);
+	// Calm air spreads ice around the summit. A stronger differential
+	// wind progressively favours a narrower, longer downwind plume.
+	const float shear = smoothstep(1.0, 12.0, ShearSpeed);
+	const float2 flow = Organization.xy * shear;
 	const float outflowMoisture = ConvectiveSystems.SampleLevel(WeatherSampler, uv, 0);
 	float matureCover = 0.0, matureTower = 0.0;
 	float youngCover = 0.0, youngType = 0.0;
-	float precursor = 0.0;
+	float2 root = 0.0;
 	// Each anvil belongs to an active parent updraft. Sample moisture at the
 	// parent centre so a displaced canopy cannot become a second tower.
-	const int2 neighbors = regional ? int2(1, 1) : min(activeCells - 1, int2(ceil((2.4 * StormWidth + AnvilLength * Organization.w) * cells / SpanMeters)));
+	const float extent = regional ? spacing : 2.4 * StormWidth + AnvilLength * Organization.w;
+	const int2 neighbors = regional ? int2(1, 1) : min(activeCells - 1, int2(ceil(extent * cells / SpanMeters)));
 	[loop] for (int y = -neighbors.y; y <= neighbors.y; ++y)
 	{
 		[loop] for (int x = -neighbors.x; x <= neighbors.x; ++x)
@@ -419,23 +658,24 @@ float3 GenerateConvection(float2 uv, float breakup, bool regional)
 			if (!regional && (any(candidate < 0) || any(candidate >= activeCells)))
 				continue;
 			const uint2 id = uint2(candidate);
-			const uint shapeSeed = regional ? Storm.z ^ Region.seed : Storm.z;
-			const float2 jitter = float2(WeatherLattice(id, 0, shapeSeed), WeatherLattice(id, 0, shapeSeed ^ 0x37d91u));
 			const int2 cache = regional ? candidate - firstCell + int2(64, 0) : candidate;
 			const float4 parent = StormParents.Load(int3(cache, 0));
 			if ((regional ? parent.z : max(parent.z, parent.w)) <= 0.0)
 				continue;
-			const float2 separation = metres - parent.xy;
-			const float support = regional ? 1.0 - smoothstep(0.82, 1.0, length(separation) / spacing) : 1.0;
+			// Taper before a parent leaves the neighbour search at a cell
+			// boundary, including wide inflow lines with little outflow.
+			const float2 separation = regional ? metres - parent.xy : (uv - parent.xy) * SpanMeters;
+			const float support = 1.0 - smoothstep(0.82, 1.0, length(separation) / extent);
 			if (support <= 0.0)
 				continue;
-			const float age = regional ? parent.w : frac(Phase * 0.125 + StormAgeOffset(id));
+			const float clock = regional ? parent.w : Phase * 0.125 + StormAgeOffset(id);
+			const float age = frac(clock);
 			const float supply = regional ? parent.z : max(parent.z, parent.w * smoothstep(0.76, 0.84, age));
 			if (supply <= 0.0)
 				continue;
 			const float activeFraction = parent.z / supply;
 			const float2 anchor = regional ? parent.xy / SpanMeters + 0.5 : parent.xy;
-			const float2 delta = regional ? (metres - parent.xy) / StormWidth : (uv - anchor) * SpanMeters / StormWidth;
+			const float2 delta = separation / StormWidth;
 			// A weakly supplied thermal can spend its whole life below the
 			// ice level. Give it time to deepen before it can export any ice.
 			// A sustained moist parent can reach the inversion over a range of
@@ -443,131 +683,87 @@ float3 GenerateConvection(float2 uv, float breakup, bool regional)
 			const float development = age * StormDevelopmentRate(supply);
 			const float rise = smoothstep(0.31, 0.50, development);
 			const float fall = activeFraction * (1.0 - smoothstep(0.76, 0.90, age));
-			const float life = rise * fall;
-			const float vigor = supply * life;
-			// Moist ascent first deepens an existing ordinary cumulus on its
-			// own footprint. The glaciated extension follows later in BA.
-			const float ascent = activeFraction * smoothstep(0.02, 0.31, development) * (1.0 - smoothstep(0.90, 1.0, age));
-			const float2 tilt = Organization.xy * min(0.42, 0.5 * ShearSpeed * 4300.0 / (8.0 * StormWidth));
-			const float2 upperFeeder = delta - tilt * 0.45 * ascent;
-			const float plume = exp2(-dot(upperFeeder, upperFeeder) / lerp(0.022, 0.11, ascent));
-			precursor = max(precursor, support * smoothstep(0.0, 0.42, supply) * ascent * plume *
-										   (1.0 - smoothstep(0.38, 0.64, length(delta))));
-			// Outflow begins after the rooted ice tower reaches its mature
-			// profile (A = -1 and +1 meet at the same physical height).
-			const float maturity = smoothstep(0.50, 0.62, development);
-			// Ice already exported aloft disperses later than the active updraft.
-			const float retainedIce = maturity * (1.0 - smoothstep(regional ? 0.90 : 0.84, 1.0, age));
+			const float vigor = supply * rise * fall;
+			// A persistent source feeds a line of successively younger turrets.
+			// Turn the line towards inflow as shear strengthens. The transverse
+			// component keeps separate cells from lining up on a single axis.
+			const uint shapeSeed = regional ? (Storm.z ^ Region.seed) : (Storm.z ^ ((uint(clock) & 511u) * 0x85ebca6bu));
+			const float2 jitter = float2(WeatherLattice(id, 0u, shapeSeed), WeatherLattice(id, 0u, shapeSeed ^ 0x37d91u));
+			const float angle = 6.2831853 * WeatherLattice(id, 0u, shapeSeed ^ 0x90673u);
+			const float2 axis = float2(cos(angle), sin(angle));
+			const float2 wind = ShearSpeed >= 1.0 ? Organization.xy : axis;
+			const float2 crosswind = float2(-wind.y, wind.x);
+			const float2 inflow = lerp(axis, (-wind + (1.65 * jitter.x - 0.825) * crosswind) * 0.92, shear);
+			const float2 side = float2(-inflow.y, inflow.x);
+
+			// A marginal source supports a smaller family of turrets.
+			const float moisture = saturate(supply);
+			const float radius = lerp(0.29, 0.52, Shape.z) * lerp(0.85, 1.14, jitter.y) * sqrt(moisture) * lerp(0.76, 1.0, moisture);
+			const float2 uvCell = delta / max(radius, 0.055);
+			const float3 wave = WeatherGrad2D(delta * StormWidth / float2(4200.0, 3100.0) + anchor * 3.0, shapeSeed ^ 0x91c3u, Phase * 0.125);
+			const float2 bent = uvCell + float2(wave.x, 0.17 * wave.y) * smoothstep(0.1, 1.1, length(uvCell)) * 0.39;
+			const float2 delays = smoothstep(float2(0.14, 0.21), float2(0.38, 0.50), development);
+			const float ascent = activeFraction * smoothstep(0.025, 0.28, development) * (1.0 - smoothstep(0.75, 0.98, age));
+			float2 flank;
+			const float2 feeder = StormInflow(bent, inflow, jitter, wave.x, delays, ascent * smoothstep(0.0, 0.48, supply), flank);
+			// Store coverage and its type moment together. A weak new neighbour
+			// cannot borrow a tall profile from a different, drier location.
+			root = max(root, support * feeder);
+
+			const float maturity = smoothstep(0.50, 0.69, development);
+			const float glaciation = maturity * lerp(lerp(0.20, 0.88, jitter.x), 1.0, shear);
+			const float spreading = glaciation * smoothstep(0.0, 0.72, Organization.w) * lerp(0.68, 1.0, moisture);
+			const float retainedIce = spreading * (1.0 - smoothstep(regional ? 0.90 : 0.84, 1.0, age));
 			if (vigor <= 0.0 && retainedIce <= 0.0)
 				continue;
-			// The cross-sectional area of a rounded thermal grows gradually as its
-			// turret rises, broadening rapidly only as it approaches the tropopause.
-			// A glaciated cell loses condensate as its supply fades. Its ice
-			// outflow does not retract into a growing liquid turret again.
-			const float area = supply * rise * lerp(0.45, 1.0, smoothstep(0.35, 1.0, rise));
-			const float matureRadius = lerp(0.32, 0.60, Shape.z) * lerp(0.90, 1.53, jitter.y);
-			// Glaciation starts across the existing turret. Its sampled flanks
-			// set the source width before deep ice and outflow spread beyond it.
-			const float liquidRadius = min(0.35 * matureRadius, ParentProbeRadius() / StormWidth * lerp(0.55, 1.40, saturate(parent.z)));
-			const float radius = sqrt(lerp(liquidRadius * liquidRadius, matureRadius * matureRadius, area));
-			const float roughEdge = 0.08 * (breakup - 0.5);
-			// Younger thermals grow alongside the mature column at unequal
-			// heights. They feed the same canopy without duplicating its peak.
-			const float angle = 6.2831853 * WeatherLattice(id, 0, shapeSeed ^ 0x90673u);
-			const float2 axis = float2(cos(angle), sin(angle));
-			const float2 centre = delta + 0.15 * radius * axis;
-			const float coreDistance2 = dot(centre, centre) / (radius * radius);
+			// The upper updraft lags behind its low-level source. Its youngest
+			// neighbours stop in the lower layer instead of reaching ice level.
+			// Roughly five minutes of differential wind, capped to keep the
+			// upper pulse within reach of its parent even in strong shear.
+			const float drift = min(1.17, ShearSpeed * 310.0 / max(1.0, radius * StormWidth));
+			const float2 lean = drift * flow * rise;
+			const float2 summit = lean + lerp(-0.73, 0.24, shear) * axis;
+			const float2 upper = uvCell - summit;
+			const float2 mid = uvCell - 0.12 * lean;
+			// Rising air spreads across the common base before the strongest
+			// pulse peels away. Weaker shear leaves a broader group of turrets.
+			const float2 core = mid - lerp(0.33, 0.09, shear) * inflow + 0.43 * wave.x * side;
+			const float2 newPulse = flank - 0.25 * lean;
+			const float3 lobe = exp2(-float3(dot(core, core), dot(upper, upper), dot(newPulse, newPulse)) * float3(0.75, 1.37, 1.29));
+			const float primary = max(lobe.x, 0.86 * lobe.y);
+			const float subsidiary = lobe.z * delays.y * lerp(0.52, 0.78, jitter.x);
+			const float lift = max(primary, subsidiary);
+			const float body = fall * smoothstep(0.0, 0.24, rise) * smoothstep(0.145, 1.13, lift * (1.0 + 0.32 * wave.x));
 
-			// Preserve a broad, upright liquid core under the spreading ice.
-			const float2 side = float2(-axis.y, axis.x);
-			const float primary = sqrt(saturate(1.0 - coreDistance2));
-			// New thermals form along the inflow side of the cluster. Their
-			// unequal radii and spacing survive projection from the ground.
-			const float2 inflow = regional ? -flow : 0.0;
-			const float2 flank = delta - radius * ((regional ? 1.1 + 0.8 * jitter.x : 0.91) * axis + 0.35 * side + inflow);
-			const float2 growing = delta + radius * (0.61 * axis + (regional ? 1.10 + 0.60 * jitter.y : 0.93) * side - inflow);
-			const float reach = max(0.5, AnvilLength / StormWidth * Organization.w * max(maturity, vigor));
-			const float2 wind = length(flow) > 0.001 ? normalize(flow) : axis;
-			const float along = dot(delta, wind);
-			const float2 lateral = delta - along * wind;
-			const float width = 1.23 * radius + lerp(0.18, regional ? 0.83 : 0.60, maturity);
-			const float drift = 0.47 * reach * maturity * saturate(length(flow));
-			const float2 advected = lateral / width + (along - drift) * wind / (along > drift ? max(reach - drift + 0.40 * width, width) : 0.53 * width + drift);
-			const float2 capPosition = lerp(delta / width, advected, saturate(length(flow)));
-			const float rim = length(capPosition);
-			const float mixing = smoothstep(0.22, 0.95, rim);
-			const float2 direction = capPosition / max(rim, 0.5);
-			const float azimuth = dot(direction, axis);
-			const float across = dot(direction, float2(-axis.y, axis.x));
-			const float alongSquared = azimuth * azimuth;
-			// Broad lobes on the spreading shoulder, oriented per parent updraft.
-			const float lobes = 0.10 * azimuth * (4.0 * alongSquared - 3.0) +
-			                    0.05 * across * (16.0 * alongSquared * alongSquared - 12.0 * alongSquared + 1.0);
-			const float outflowEdge = 0.36 * (0.5 - outflowMoisture) + isolation * 0.24 * (0.5 - breakup);
-			// Advected condensate forms streaks along the outflow. Measure the
-			// fluctuations in the parent's frame so each anvil keeps its scale.
-			const float2 crosswind = float2(-wind.y, wind.x);
-			const float2 offsetMetres = float2(along, dot(delta, crosswind)) * StormWidth;
-			const float2 filaments = offsetMetres / float2(5600.0, 1200.0) + jitter;
-			const float streaks = ConvectiveSystems.SampleLevel(WeatherSampler, filaments, 0);
-			const float pockets = ConvectiveSystems.SampleLevel(WeatherSampler, 0.47 * filaments + anchor, 0);
-			const float fray = mixing * (0.58 * (streaks - 0.5) + 0.36 * (pockets - 0.5));
-			const float coverAtRim = 1.0 - smoothstep(0.16, 1.23 + 0.18 * Shape.y, rim + fray + mixing * (roughEdge / reach + outflowEdge - lobes));
-			const float dilute = lerp(1.0, lerp(0.42, 0.90, streaks), smoothstep(0.08, 0.68, rim));
-			const float cap = retainedIce * smoothstep(0.02, 0.36, supply) * lerp(regional ? 0.81 : 0.64, 1.0, vigor) * coverAtRim * dilute;
-			const float parentEdge = 1.0 - smoothstep(1.75, 2.4, length(delta));
-			// Keep the rising Cb calvus dome-shaped around the main updraft with
-			// lower flanking turrets rather than a wide flat-topped cylinder.
-			const float flankScale = lerp(0.62, 0.84, maturity);
-			const float growScale = lerp(0.52, 0.75, maturity);
-			const float coreFalloff = lerp(1.10, 0.66, maturity);
-			const float footprint = parentEdge * max(exp2(-coreFalloff * coreDistance2), max(
-																							 flankScale * exp2(-1.15 * dot(flank, flank) / (radius * radius)), growScale * exp2(-1.60 * dot(growing, growing) / (radius * radius))));
-			// Feed the rounded edge profile with fresh outflow. The outer,
-			// depleted part of the same canopy blends into the low trail type.
-			const float2 upper = centre - min(0.8 * radius, 0.5 * ShearSpeed * 8000.0 / (14.0 * StormWidth)) * flow;
-			const float deepFeed = exp2(-dot(upper, upper) / (lerp(0.68, 0.90, maturity) * radius * radius));
-			const float column = max(exp2(-coreDistance2) * (0.94 + 0.06 * primary), 0.88 * deepFeed);
-			const float sideFeed = exp2(-dot(flank, flank) / (1.40 * radius * radius));
-			const float secondaryFeed = exp2(-dot(growing, growing) / max(0.62 * radius * radius, 1e-6));
-			const float shoulder = regional ? (1.0 - column) * max((0.68 + 0.15 * jitter.x) * sideFeed,
-																   (0.55 + 0.19 * jitter.y) * secondaryFeed) :
-			                                  0.41 * (1.0 - column) * sideFeed;
-			const float feederType = parentEdge * (column + shoulder);
-			// Ramp core coverage smoothly while the rooted tower is still submerged
-			// inside the congestus precursor, then deepen the profile height via A in [-1, 0).
-			const float bodyFade = smoothstep(0.0, 0.14, rise);
-			const float body = bodyFade * fall * lerp(0.84, 1.0, smoothstep(0.0, 0.66, vigor)) *
-			                   max(footprint, 0.81 * deepFeed) * smoothstep(0.18, 0.56, feederType);
-			const float localCover = support * max(body, cap);
+			float cap = 0.0;
+			[branch] if (retainedIce > 0.0)
+			{
+				const float fray = 0.13 * wave.x + 0.28 * (0.5 - outflowMoisture) + 0.21 * (0.5 - breakup);
+				const float canopy = StormIce(delta - radius * summit, wind, jitter, radius, shear, spreading, fray, shapeSeed);
+				cap = retainedIce * smoothstep(0.02, 0.36, supply) * lerp(0.88, 1.0, saturate(vigor)) * canopy;
+			}
+			const float localCover = support * (body + (1.0 - body) * cap);
 			if (maturity > 0.0) {
-				// The rooted flank below the ice shoulder retains a column of
-				// condensate; detached outflow locations follow the trail profile.
-				const float rootedType = lerp(feederType, 1.0, 0.58 * sideFeed * smoothstep(0.10, 0.64, body));
-				// The first ice beyond the tower is already an elevated sheet.
-				// Within the tower start at A=1 to meet the rising core continuously.
-				const float towerFraction = saturate(body / max(cap, 1e-6));
-				const float growingType = lerp(rootedType, 1.0, (1.0 - maturity) * towerFraction);
-				// Once ascent dies, even the former core only carries the elevated ice profile.
-				const float sourceType = growingType - (1.0 - fall) * max(0.0, growingType - 0.5);
+				// The signed and mature profile families meet at -1 and +1.
+				// Only the strongest part of the displaced updraft keeps that
+				// depth. The flanks turn over below it and the ice has no root.
+				const float buoyancy = smoothstep(0.025, 0.94, max(lobe.y, lobe.x * 0.31) + 0.19 * wave.x);
+				const float rooted = lerp(0.84, 1.0, buoyancy) * smoothstep(0.015, 0.42, lift * (1.0 + 0.20 * wave.x));
+				const float source = lerp(rooted, 1.0, (1.0 - maturity) * saturate(body / max(cap, 1e-6)));
+				const float sourceType = source - (1.0 - fall) * max(0.0, source - 0.5);
 				matureCover = max(matureCover, localCover);
 				matureTower = max(matureTower, sourceType * localCover);
-			} else if (localCover > 0.0) {
-				// Keep the rising Cb calvus dome-shaped around the central updraft,
-				// flattening naturally into A = -1 as the tower reaches the tropopause lid.
-				const float dome = lerp(smoothstep(0.18, 0.95, feederType), 1.0, smoothstep(0.76, 1.0, rise));
-				const float heightStage = rise * lerp(0.55, 1.0, dome);
-				const float coreA = -lerp(0.18, 1.0, heightStage);
-				if (localCover > youngCover) {
-					youngCover = localCover;
-					youngType = coreA;
-				}
+			} else if (localCover > youngCover) {
+				const float dome = smoothstep(0.06, 0.95, max(0.63 * lift, lobe.y));
+				const float top = lerp(0.16 + 0.84 * dome, 1.0, smoothstep(0.79, 1.0, rise));
+				youngCover = localCover;
+				youngType = -lerp(0.07, 1.0, rise * top);
 			}
 		}
 	}
 	const float cover = max(matureCover, youngCover);
 	const float type = matureCover >= youngCover ? matureTower / max(matureCover, 1e-8) : youngType;
-	return float3(cover, type, precursor);
+	return float4(cover, type, root);
 }
 
 float2 OrdinaryCumulus(float2 uv, out float4 inputs, out float moisture, out float secondaryCoverage, out float2 thermalUV, out float feederRadius, out float evolution, float phase, float amount)
@@ -709,7 +905,7 @@ float2 CumulusGroups(float2 uv, float moisture, float phase, float amount)
 	return group;
 }
 
-float2 GenerateBackgroundWeather(float2 uv, float phase, float amount)
+float2 GenerateBackgroundWeather(float2 uv, float2 metres, float phase, float amount, bool includeStratiformDecks = true)
 {
 	float4 inputs;
 	float moisture, secondaryCoverage, feederRadius, evolution;
@@ -717,6 +913,15 @@ float2 GenerateBackgroundWeather(float2 uv, float phase, float amount)
 	const float2 ordinary = OrdinaryCumulus(uv, inputs, moisture, secondaryCoverage, thermalUV, feederRadius, evolution, phase, amount);
 	float coverage = ordinary.x, baseType = ordinary.y;
 	coverage = lerp(coverage, 0.83 + 0.17 * saturate(moisture + evolution), smoothstep(0.90, 1.0, amount));
+	const float deepSheet = smoothstep(0.15, 0.62, -Weather.y);
+	const float sheet = UpdraftOrganization == 0.0 && FragmentShear == 0.0 ? max(1.0 - smoothstep(0.014, 0.060, abs(Weather.y)), deepSheet) : 0.0;
+	[branch] if (includeStratiformDecks && sheet > 0.0 && Organization.z < 1.0)
+	{
+		const float grain = Fragments.SampleLevel(WeatherSampler, uv, 1);
+		const float2 deck = GenerateStratusSheet(metres, grain, inputs.y, phase, amount, deepSheet);
+		coverage = lerp(coverage, deck.x, sheet);
+		baseType = lerp(baseType, deck.y, sheet);
+	}
 	[branch] if (FragmentShear > 0.0)
 	{
 		const float2 spacing = SpanMeters / Base.xy;
@@ -739,16 +944,22 @@ float2 GenerateBackgroundWeather(float2 uv, float phase, float amount)
 		coverage = lerp(coverage, remnant * moistPatch * smoothstep(0.0, 0.2, amount), FragmentShear);
 		baseType *= lerp(1.0, lerp(0.80, 1.20, saturate(0.5 + 0.5 * tatters)), FragmentShear);
 	}
-	[branch] if (Organization.z > 0.0)
+	[branch] if (includeStratiformDecks && Organization.z > 0.0)
 	{
-		const float2 deck = GenerateStratocumulus(uv, inputs.xy - 0.5, moisture - 0.5 + evolution, phase, amount);
+		const float2 deck = GenerateStratocumulus(metres, uv, phase, amount);
 		const float secondaryDeck = secondaryCoverage * (0.97 * smoothstep(0.0, 0.20, amount));
 		coverage = lerp(coverage, max(deck.x, secondaryDeck), Organization.z);
 		baseType = lerp(baseType, deck.y, Organization.z);
 	}
 	[branch] if (RegionalCoverageStrength > 0.0)
 	{
-		const float regionalMoisture = WeatherField(uv, RegionalCells.xx, Base.z ^ 0x976e21b7u, phase);
+		float regionalMoisture = WeatherField(uv, RegionalCells.xx, Base.z ^ 0x976e21b7u, phase);
+		const float deckStrength = lerp(sheet, 1.0, Organization.z);
+		[branch] if (deckStrength > 0.0)
+		{
+			const float deckMoisture = ColumnMoisture(metres / (39000.0 / max(2u, RegionalCells)), Base.z ^ 0x976e21b7u, phase);
+			regionalMoisture = lerp(regionalMoisture, deckMoisture, deckStrength);
+		}
 		const float regionalGain = lerp(0.16, 1.35, smoothstep(0.19, 0.83, regionalMoisture));
 		coverage = saturate(coverage * lerp(1.0, regionalGain, RegionalCoverageStrength));
 	}
@@ -781,6 +992,14 @@ float2 GenerateBackgroundWeather(float2 uv, float phase, float amount)
 		coverage = lerp(coverage, footprint, supplyWeight);
 		const float flankType = clamp(Weather.y - Weather.z, 0.0, max(0.0, baseType));
 		baseType -= max(0.0, baseType - flankType) * (1.0 - rising * smoothstep(0.20, 0.65, footprint)) * supplyWeight;
+		// A deep profile needs a broad source. The thermal and the larger
+		// group vary smoothly across the same footprint, while high-frequency
+		// moisture still controls the ragged part of the condensation edge.
+		const float support = 0.50 * inputs.w + 0.37 * group.x + 0.13 * inputs.x;
+		const float sustained = smoothstep(0.12, 1.10, support) * lerp(0.74, 1.0, group.x);
+		const float convective = smoothstep(0.20, 0.57, Weather.y) * smoothstep(0.0, 0.65, organized);
+		coverage += (1.0 - coverage) * convective * sustained * smoothstep(0.28, 0.68, coverage) * 0.39;
+		baseType -= max(0.0, baseType - 0.20) * convective * (1.0 - sustained);
 		baseType = lerp(baseType, max(baseType, group.y), TowerGrowth * organized);
 	}
 	return float2(coverage * (1.0 - CoverageReduction), clamp(baseType, -1.0, 1.0));
@@ -819,13 +1038,9 @@ float4 SamplePaintedWeather(float2 uv)
 	return painted;
 }
 
-float ColumnBand(float2 p, uint seed, uint epoch = 0u)
+float ColumnBand(float2 p, uint seed, uint epoch)
 {
-	const uint2 cell = asuint(int2(floor(p)));
-	const float2 t = smoothstep(0.0, 1.0, frac(p));
-	const float a = lerp(WeatherLattice(cell, epoch, seed), WeatherLattice(cell + uint2(1, 0), epoch, seed), t.x);
-	const float b = lerp(WeatherLattice(cell + uint2(0, 1), epoch, seed), WeatherLattice(cell + 1u, epoch, seed), t.x);
-	return lerp(a, b, t.y);
+	return saturate(0.5 + 0.5 * WeatherGrad2D(p, seed ^ ((epoch & 4095u) * 0xc2b2ae35u), 0.0).x);
 }
 
 float ColumnMoisture(float2 p, uint seed, float phase)
@@ -842,8 +1057,28 @@ struct LowCloudParcel
 	float convectiveSupply;
 };
 
-// Sample moisture on fixed world lattices. All cloud boundaries are
-// crossings of the local condensation threshold on this continuous field.
+// Compact radial kernels on a triangular lattice. Each vertex has the same
+// gradient in all neighbouring triangles, including across the weather clock wrap.
+float ColumnSimplex(float2 p, uint seed, float phase)
+{
+	const float skew = 0.3660254, unskew = 0.2113249;
+	const int2 cell = int2(floor(p + (p.x + p.y) * skew));
+	const float2 f = p - (float2(cell) - (cell.x + cell.y) * unskew);
+	const int2 middle = f.x > f.y ? int2(1, 0) : int2(0, 1);
+	float value = 0.0;
+	[unroll] for (uint k = 0; k < 3; ++k)
+	{
+		const int2 corner = k == 0 ? int2(0, 0) : (k == 1 ? middle : int2(1, 1));
+		const float2 delta = f - float2(corner) + (corner.x + corner.y) * unskew;
+		const float2 hash = WeatherHash2D(cell + corner, seed);
+		const float angle = 6.2831853 * (hash.x + (hash.y < 0.5 ? -1.0 : 1.0) * frac(phase / 16.0));
+		float weight = max(0.0, 0.5 - dot(delta, delta));
+		weight *= weight;
+		value += weight * weight * dot(delta, float2(cos(angle), sin(angle)));
+	}
+	return 0.5 + 38.0 * value;
+}
+
 LowCloudParcel GenerateLowColumn(float2 metres, float phase)
 {
 	float coverage = Weather.x;
@@ -856,99 +1091,160 @@ LowCloudParcel GenerateLowColumn(float2 metres, float phase)
 	}
 	if (coverage <= 0.0)
 		return (LowCloudParcel)0;
-	const uint seed = Base.z;
-	const float region = ColumnBand(metres / 7300.0, seed);
-	const float instability = saturate(0.5 + 0.5 * Weather.y + 2.0 * Weather.z * (region - 0.5) + instabilityBias);
-	const float2 p = metres / ColumnSpacing;
-	const float eddySpacing = 620.0;
-	const float2 bend = float2(ColumnBand(p * 0.78, seed ^ 0x38a1u), ColumnBand(p * 0.78, seed ^ 0x157bu)) - 0.5;
-	const float2 parcel = p + 1.35 * bend;
-	const float2 across = float2(0.8 * parcel.x + 0.6 * parcel.y, -0.6 * parcel.x + 0.8 * parcel.y);
-	const float broad = ColumnBand(parcel, seed ^ 0x17d3u);
-	const float cluster = ColumnBand(2.36 * across, seed ^ 0x94d7u);
-	const float curl = ColumnBand(metres / eddySpacing + bend, seed ^ 0x4673u);
-	const float2 fringeAxis = float2(0.6 * metres.x + 0.8 * metres.y, -0.8 * metres.x + 0.6 * metres.y);
-	const float fringe = ColumnBand(fringeAxis / 270.0 + bend, seed ^ 0x7af3u);
-	const float moistureSpacing = 3200.0;
-	const float2 supply = metres / moistureSpacing + 47.36;
-	const float moisture = ColumnMoisture(supply, seed ^ 0xad9bu, phase);
-	const float previousPhase = (phase < 0.35 ? phase + 4096.0 : phase) - 0.35;
-	const float earlier = ColumnMoisture(supply, seed ^ 0xad9bu, previousPhase);
 
-	// A moist layer stays connected. Shallow mixing gathers water along
-	// sinuous convergence bands. Deeper mixing favours broad moist updrafts.
-	const float plume = 0.51 * broad + 0.30 * cluster + 0.19 * curl;
-	const float convergence = 1.0 - smoothstep(0.02, 0.33, abs(broad - cluster + 0.35 * (curl - 0.5)));
-	const float sheet = 0.68 + 0.48 * (plume - 0.5);
-	const float bank = lerp(sheet, 0.21 + 0.53 * convergence + 0.24 * plume, smoothstep(0.08, 0.45, instability));
-	const float support = lerp(bank, 0.43 + 1.65 * (plume - 0.5), smoothstep(0.34, 0.70, instability));
-	const float threshold = lerp(1.06, 0.22, coverage);
-	const float cap = smoothstep(0.45, 0.94, instability);
-	const float persistentMoisture = min(earlier, moisture);
-	// A broad feeder supplies the lower cloud, while smaller thermals rise
-	// out of it. Only a surplus sustained across the feeder can survive the
-	// lateral mixing accumulated during a deep ascent.
-	const float reserve = 0.54 + 0.92 * (broad - 0.5) + 0.30 * (cluster - 0.5) + 0.42 * (persistentMoisture - 0.5);
-	const float edgeWater = support + 0.43 * (moisture - 0.5) + 0.14 * (fringe - 0.5);
-	const float lowerCloud = reserve + 0.025 + 0.10 * (curl - 0.5) + 0.07 * (fringe - 0.5);
-	const float parcelSpacing = min(ColumnSpacing.x, ColumnSpacing.y);
-	const float sourceScale = min(moistureSpacing, parcelSpacing);
-	const float mixingLength = sourceScale * (2.2 + 3.2 * cluster * persistentMoisture);
-	const float sustainedRise = mixingLength * max(0.0, reserve - threshold);
-	const float ceiling = cap * cap * 4900.0;
-	// Within a fair-weather bank, rising eddies share a humidity reservoir.
-	// The intervening descending air can stay clear even over a moist region.
-	const float clusterWater = 0.46 + 0.30 * (broad - 0.5) + 0.75 * (cluster - 0.5) + 0.33 * (moisture - 0.5);
-	const float pulseWater = clusterWater + 0.80 * (curl - 0.5) + 0.14 * (fringe - 0.5);
-	const float localWater = lerp(edgeWater, pulseWater, smoothstep(0.23, 0.54, instability));
+	const uint seed = Base.z;
 	const float sourceStrength = 1.0 - CoverageReduction;
-	// With room for ascent over several local eddies, deep convection can
-	// draw on their common reservoir. Its coverage still needs moist air.
-	const float sharedBase = smoothstep(0.80 * sourceScale, 1.45 * sourceScale, ceiling * sourceStrength);
-	const float water = lerp(localWater, edgeWater + cap * max(0.0, lowerCloud - edgeWater), sharedBase);
-	const float footprint = sourceStrength * smoothstep(threshold - Shape.x, threshold + Shape.x, water) * smoothstep(0.0, 0.24, coverage);
-	const float feederWidth = max(broad - 0.32, 0.0) * parcelSpacing;
-	const float widthSupport = smoothstep(160.0, 1000.0, feederWidth);
-	// Anchor a storm generation to persistent broad feeders in preferentially
-	// unstable regions. Changes to bulk weather grow or weaken the same cell.
+	const float dilution = 1.0 - smoothstep(0.42, 0.78, sourceStrength);
+	const float parcelSpacing = max(500.0, min(ColumnSpacing.x, ColumnSpacing.y));
+
+	// Dyadic phase rates keep the regional and local fields continuous
+	// when the 4096-unit weather clock wraps.
+	const float region = WeatherFbm2Fast(metres / 11000.0, seed ^ 0x17d3u, phase * 0.125, 0.52);
+	const float instability = saturate(0.5 + 0.5 * Weather.y + 1.8 * Weather.z * (region - 0.5) + instabilityBias);
+
+	const float2 macroCurl = WeatherCurl2D(metres / 12000.0, seed ^ 0x38a1u, phase * 0.125);
+	const float2 cloudCurl = WeatherCurl2D(metres / 2600.0 + 0.16 * macroCurl, seed ^ 0x91e7u, phase * 0.25);
+	const float bankScale = 39000.0 / max(2u, RegionalCells);
+	const float wetRegion = WeatherFbm2Fast(metres / bankScale + 0.16 * macroCurl, seed ^ 0x66af0du, phase * 0.125, 0.55);
+	const float wetPatch = WeatherFbm2Fast(metres / (0.42 * bankScale) + 0.12 * macroCurl, seed ^ 0x2bd6b1u, phase * 0.125, 0.58);
+	const float humidity = smoothstep(0.24, 0.78, 0.72 * wetRegion + 0.28 * wetPatch) - 0.5;
+
+	const float moisture = WeatherFbm2Fast(metres / 4200.0 + 0.14 * macroCurl, seed ^ 0xad9bu, phase * 0.25, 0.55);
+	const float previousPhase = (phase < 0.40 ? phase + 4096.0 : phase) - 0.40;
+	const float earlier = WeatherFbm2Fast(metres / 4200.0 + 0.14 * macroCurl, seed ^ 0xad9bu, previousPhase * 0.25, 0.55);
+	const float persistentMoisture = min(earlier, moisture);
+
+	// The parent footprint, thermal tile and edge eddies have different
+	// correlation lengths. Only the parent follows the full large-scale flow.
+	const float2 parentPos = metres + 1050.0 * macroCurl + 360.0 * cloudCurl;
+	const float2 localPos = metres + 370.0 * macroCurl - 260.0 * cloudCurl;
+	const float2 fringePos = float2(0.6 * localPos.x + 0.8 * localPos.y, -0.8 * localPos.x + 0.6 * localPos.y);
+	const float banks = ColumnSimplex(parentPos / 5300.0, seed ^ 0x5c3bu, phase * 0.25);
+	const float shoulders = ColumnSimplex(fringePos / 2350.0 + 0.47, seed ^ 0x334bu, phase * 0.375);
+	const float cloudBody = 0.67 * banks + 0.33 * shoulders;
+	const float fringe = ColumnSimplex(fringePos / 1250.0, seed ^ 0x7af3u, phase * 0.5);
+
+	// Fallback stratiform/mixed field for stable low-instability air (mixedLowClouds).
+	const float sheetField = 0.52 * wetRegion + 0.30 * wetPatch + 0.12 * moisture + 0.06 * fringe;
+	const float sheetThreshold = lerp(0.92, 0.36, coverage);
+	float condensation = smoothstep(sheetThreshold - Shape.x, sheetThreshold + Shape.x, sheetField);
+
+	const float thermalBlend = (FieldFlags & ColumnThermalNoise) != 0u ? smoothstep(0.32, 0.50, instability) : 0.0;
+	const float deepGrowth = smoothstep(0.54, 0.92, instability);
+	float thermalLift = 0.5;
+	float thermalWidth = 1.0;
+	float parentCore = 0.0;
+	float localBreadth = 0.5;
+	float lobeBreadth = 0.5;
+	[branch] if (thermalBlend > 0.0)
+	{
+		const float thermalSupport = saturate(coverage + 1.15 * RegionalCoverageStrength * humidity + 0.24 * (persistentMoisture - 0.5));
+		const float2 grid = (metres + 680.0 * cloudCurl) / sqrt(ColumnSpacing * float2(1000.0, 875.0));
+		const float2 uv = grid / 23.0 + 0.5;
+		const float feeder = Clusters.SampleLevel(WeatherSampler, 0.29 * uv + float2(0.31, 0.52), 2);
+		const float lobes = Clusters.SampleLevel(WeatherSampler, uv, 0);
+		// Mixed columns bind the seeded thermal tile at t3. Read a rotated,
+		// finer band of that tile for the ragged part of the same footprint.
+		const float fringeNoise = Clusters.SampleLevel(WeatherSampler, fringePos / 4800.0 + float2(0.39, 0.72), 0);
+		// Alligator measures the difference between its two largest
+		// contributions. Use those troughs to vary the mixing boundary.
+		const float edgeVariation = 0.26 * (lobes - 0.32) + 0.24 * (fringe - 0.5) + 0.14 * (fringeNoise - 0.32);
+		const float feederWater = 0.54 * (feeder - 0.495) + 0.46 * (cloudBody - 0.515) +
+		                          0.57 * (thermalSupport - 0.535) - 0.08 * dilution;
+		const float attachment = smoothstep(-0.07, 0.23, feederWater);
+		localBreadth = attachment;
+		lobeBreadth = smoothstep(0.22, 0.66, max(cloudBody, 0.72 * feeder));
+
+		const float parentBulk = feederWater + 0.26 * (cloudBody - 0.495) - 0.08;
+		const float parentWater = parentBulk + edgeVariation * (1.0 - smoothstep(0.04, 0.26, abs(parentBulk - 0.15)));
+		// Widen both transitions about their condensation thresholds.
+		// The unfiltered water still determines where an updraft can form.
+		const float edgeScale = Shape.x / 0.18;
+		const float parentWidth = 0.13 * edgeScale;
+		const float parentCloud = smoothstep(0.15 - parentWidth, 0.15 + parentWidth, parentWater) * (0.78 + 0.22 * cloudBody) *
+		                          lerp(0.15, 1.0, deepGrowth) * (1.0 - 0.85 * dilution);
+		parentCore = parentCloud * smoothstep(0.06, 0.36, parentWater);
+
+		const float shallowSupply = lerp(coverage, thermalSupport, 0.54) + 0.46 * (persistentMoisture - 0.5);
+		const float shallowBulk = 0.58 * (shallowSupply - 0.41) + 0.40 * (feeder - 0.40) +
+		                          0.60 * (cloudBody - 0.50) - 0.13 + 0.075 * dilution;
+		const float moistMargin = smoothstep(-0.16, 0.21, feederWater);
+		const float deepSupply = 0.52 * thermalSupport + 0.48 * moistMargin;
+		const float lobeBulk = 0.65 * (cloudBody - 0.5) - 0.21 + 0.55 * (deepSupply - 0.475) + 0.15 * attachment;
+		const float bulk = lerp(shallowBulk, max(lobeBulk, shallowBulk - 0.08), deepGrowth);
+		const float pulseThreshold = 0.05 + 0.08 * dilution;
+		const float edgeMix = 1.0 - smoothstep(0.035, 0.23, abs(bulk - pulseThreshold));
+		const float pulseWater = bulk + edgeMix * edgeVariation;
+		const float pulseWidth = (0.06 + 0.08 * dilution) * edgeScale;
+		const float pulseCloud = smoothstep(pulseThreshold - pulseWidth, pulseThreshold + pulseWidth, pulseWater) * lerp(1.0, 0.67 + 0.33 * attachment, deepGrowth);
+
+		const float footprintWater = lerp(parentCloud, 1.0, pulseCloud);
+		condensation = lerp(condensation, footprintWater, thermalBlend);
+		const float crownWater = parentWater + 0.37 * (cloudBody - 0.47) + 0.16 * (fringe - 0.48);
+		const float pulse = smoothstep(0.0, 0.34, pulseWater);
+		thermalLift = max(pulse * lerp(0.45, 0.90, attachment), smoothstep(0.02, 0.50, crownWater));
+		thermalWidth = lerp(1.0, lerp(0.76, 1.24, attachment), deepGrowth);
+	}
+
+	// Heavily entrained Cu fractus stays connected, ragged & translucent, while Cu humilis+ keeps crisp solid cores.
+	const float fractusAiriness = lerp(1.0, 0.52 + 0.48 * condensation, dilution);
+	const float footprint = saturate(lerp(0.74, 1.0, sourceStrength) * condensation * fractusAiriness * smoothstep(0.0, 0.20, coverage));
+
+	// Environmental buoyancy ceiling & broad equilibrium cloud-top depth.
+	// Real fair-weather Cu humilis is broader than tall (~220-380 m thick, H/W ~0.42-0.50),
+	// while wind-torn Cu fractus stays genuinely shallow & wispy (~120-210 m, H/W ~0.28-0.38).
+	const float envStage = smoothstep(0.49, 0.94, instability);
+	const float ceiling = 300.0 + 5030.0 * pow(abs(envStage), 1.48) * lerp(0.76, 1.18, region);
+	const float clusterPlateau = saturate((thermalLift - 0.04) * 3.33);
+	const float broadSupport = saturate((max(localBreadth, 0.85 * lobeBreadth) - 0.05) * 2.86);
+	const float regionalTopVar = lerp(0.84, 1.16, region);
+	const float fractusHeightMod = lerp(1.0, 0.64 + 0.36 * fringe, dilution);
+	const float shallowBase = (220.0 + 195.0 * saturate((instability - 0.32) * 2.5)) *
+	                          lerp(0.56, 1.0, sourceStrength) * regionalTopVar * fractusHeightMod;
+	const float shallowDepth = shallowBase * lerp(1.0, lerp(0.78, 1.08, clusterPlateau) * lerp(0.84, 1.06, broadSupport), thermalBlend);
+	const float sourceScale = min(3200.0, parcelSpacing);
+	const float thermalRiseLength = sourceScale * (0.26 + 0.96 * smoothstep(0.58, 0.78, instability) + 1.48 * smoothstep(0.74, 0.96, instability));
+	// Broad plateaued convective ascent requires genuine wide feeder & footprint support so narrow
+	// peripheral specks cannot extrude into thin vertical chimneys while broad cluster hearts reach full height.
+	const float coreBuoyancy = saturate((thermalLift - 0.12) * 3.125) * saturate((localBreadth - 0.16) * 2.5) *
+	                           saturate((lobeBreadth - 0.14) * 2.78) * smoothstep(0.28, 0.72, footprint);
+	const float ascent = lerp(0.45 * ceiling * condensation,
+		thermalRiseLength * sourceStrength * sourceStrength * coreBuoyancy * thermalWidth * regionalTopVar, thermalBlend);
+	const float naturalRise = ascent * ceiling * rsqrt(max(1.0, ascent * ascent + ceiling * ceiling));
+	const float buoyantDepth = InversionHeightMeters > 0.0 ? min(ascent, max(0.0, InversionHeightMeters - shallowDepth)) : naturalRise;
+	const float depth = min(5650.0, InversionHeightMeters > 0.0 ? min(shallowDepth + buoyantDepth, InversionHeightMeters) : shallowDepth + buoyantDepth);
+
+	// Available headroom contributes to the lift that a wet inlet can sustain.
+	const float freeDepth = shallowDepth + ceiling * lerp(0.32, 1.12, coreBuoyancy) * lerp(0.70, 1.05, localBreadth) * sourceStrength;
+	const float deepGate = saturate((depth - 560.0) * 0.00333);
+	const float shallowRelief = 0.45 * shallowDepth * saturate((instability - 0.54) * 4.17);
+	const float naturalHeadroom = min(5700.0 - depth, max(shallowRelief, freeDepth - depth) * (1.0 - 0.78 * dilution) * deepGate);
+	const float headroom = max(0.0, InversionHeightMeters > 0.0 ? min(naturalHeadroom, InversionHeightMeters - depth) : naturalHeadroom);
+
+	// Buoyant, well-supplied cores contribute more billow to the inlet mixture.
+	const float arrested = InversionHeightMeters > 0.0 ? smoothstep(0.0, max(220.0, 0.45 * sourceScale), shallowDepth + ascent - InversionHeightMeters) : 0.0;
+	const float growingSide = saturate(0.60 + 2.4 * (moisture - earlier));
+	const float coreDensity = smoothstep(0.14, 0.56, footprint);
+	const float deepCoreFloor = smoothstep(540.0, 1050.0, depth) * smoothstep(0.22, 0.55, footprint);
+	const float cumulusBillow = max(0.68 * deepCoreFloor,
+		lerp(0.50, 0.94, smoothstep(260.0, 1200.0, depth)) *
+			lerp(0.72, 1.04, growingSide) * lerp(0.74, 1.0, coreDensity) *
+			(1.0 - 0.80 * dilution) * (1.0 - 0.44 * arrested));
+	const float billow = saturate(lerp(0.42 * instability, cumulusBillow, thermalBlend));
+
+	// Anchor Cumulonimbus storms directly on the strongest active Alligator congestus cores.
 	LowCloudParcel parcelState;
-	parcelState.feederSite = widthSupport * plume * lerp(0.25, 1.0, region) * lerp(0.5, 1.0, persistentMoisture);
-	// The inversion and the feeder set the rise available to a thermal.
-	// A dry opening between thermals removes condensate locally without
-	// forcing the inversion itself to dip to the ground.
-	const float parcelLayer = smoothstep(0.30, 0.59, instability) * (1.0 - sharedBase);
-	const float riseSupply = lerp(footprint, sourceStrength, parcelLayer);
-	const float shallowDepth = smoothstep(0.0, 0.74, riseSupply) * (100.0 + 320.0 * instability * support + 140.0 * moisture);
-	// When only a small eddy reaches saturation, its source width limits
-	// its rise. Moisture supported on the cluster scale admits larger heads.
-	const float broadWet = smoothstep(threshold - Shape.x, threshold + Shape.x, max(clusterWater, reserve));
-	const float pulseRise = lerp(0.5 * eddySpacing, 0.48 * sourceScale, broadWet) * riseSupply * riseSupply;
-	const float recharge = lerp(broadWet * riseSupply, sourceStrength, sharedBase);
-	const float ascent = max((1.0 - sharedBase) * pulseRise, recharge * sustainedRise);
-	// The inversion limits even an undiluted parcel. An unsustained source
-	// can run out of buoyancy first. Both distances are in metres.
-	const float buoyantDepth = ascent * ceiling * rsqrt(max(1.0, ascent * ascent + ceiling * ceiling));
-	const float depth = shallowDepth + buoyantDepth;
-	parcelState.convectiveSupply = footprint * smoothstep(450.0, 1800.0, buoyantDepth);
-	const float billow = saturate(1.3 * instability * (0.62 + 0.56 * plume));
-	// The regional stability limits undiluted ascent. Local moisture and
-	// entrainment determine the mean rise, independently of that ceiling.
-	const float freeDepth = shallowDepth + cap * cap * lerp(3500.0, 5100.0, region);
-	const float shallowRelief = 0.4 * shallowDepth * smoothstep(0.32, 0.70, instability);
-	const float headroom = min(5700.0 - depth, max(shallowRelief, freeDepth - depth));
+	parcelState.convectiveSupply = footprint * smoothstep(380.0, 1550.0, buoyantDepth + 0.50 * headroom) * smoothstep(0.35, 0.70, billow);
+	parcelState.feederSite = max(parentCore, parcelState.convectiveSupply) * (0.45 + 0.55 * localBreadth) * lerp(0.55, 1.0, persistentMoisture);
+
 	float4 column = footprint * float4(1.0, depth / 5700.0, billow, headroom / 5700.0);
 	[branch] if (LiftedLayerDepthMeters > 0.0)
 	{
-		// Widespread ascent can saturate a deep layer even in stable air.
-		// Only the broad moisture supply controls this contribution; fine
-		// footprint noise would extrude individual fragments into spires.
-		const float regionalHumidity = ColumnBand(fringeAxis / 18000.0 + 0.12 * bend, seed ^ 0x9bc5u);
-		const float humidity = lerp(regionalHumidity, min(earlier, moisture), 0.38);
+		const float regionalHumidity = WeatherFbm2Fast(metres / 18000.0 + 0.15 * macroCurl, seed ^ 0x9bc5u, phase * 0.125, 0.54);
+		const float humidity = lerp(regionalHumidity, persistentMoisture, 0.35);
 		const float supplyFraction = smoothstep(0.12, 1.0, coverage * (0.5 + 0.5 * humidity));
 		const float layer = supplyFraction * (LiftedLayerDepthMeters / 5700.0);
 		column.x += (1.0 - column.x) * layer;
-		// Fill the remaining depth up to the lifted fraction of the shell.
-		// Newly covered area is stratiform and adds no billow moment.
 		column.y += (column.x - column.y) * layer;
 		column.w *= 1.0 - layer;
 	}
@@ -990,7 +1286,7 @@ float ParentSupply(float2 uv, float phase, bool locate)
 		const LowCloudParcel parcel = GenerateLowColumn(metres, phase);
 		ordinary = locate ? parcel.feederSite : parcel.convectiveSupply;
 	} else {
-		ordinary = GenerateBackgroundWeather(uv, phase, Weather.x).x;
+		ordinary = GenerateBackgroundWeather(uv, metres, phase, Weather.x, false).x;
 	}
 	if (Shape.w <= 0.0)
 		return ordinary;
@@ -1011,7 +1307,9 @@ float SampledFeederStrength(uint first)
 	const float core = ParentCandidates[first + 12u].z;
 	const float previousCore = ParentCandidates[first + 13u].z;
 	const float feed = min(areaMean, 0.5 * (core + previousCore));
-	return smoothstep(0.18, 0.45, feed) * smoothstep(0.28, 0.45, core);
+	// Keep the breadth of a sustained source after it passes the trigger.
+	const float trigger = smoothstep(0.18, 0.45, feed) * smoothstep(0.28, 0.45, core);
+	return trigger * lerp(0.65, 1.0, saturate(feed));
 }
 
 [numthreads(8, 8, 1)] void chooseRegionalStormParent(uint2 cell : SV_GroupID, uint2 tid : SV_GroupThreadID, uint index : SV_GroupIndex) {
@@ -1038,7 +1336,7 @@ float SampledFeederStrength(uint first)
 		const LowCloudParcel parcel = GenerateLowColumn(probe, birth);
 		feeder = (1.0 - CoverageReduction) * max(parcel.convectiveSupply, parcel.feederSite * smoothstep(0.0, 0.18, moisture));
 	} else {
-		feeder = GenerateBackgroundWeather(RegionalDetailUV(probe, SpanMeters, Region), birth, moisture).x;
+		feeder = GenerateBackgroundWeather(RegionalDetailUV(probe, SpanMeters, Region), probe, birth, moisture).x;
 	}
 	const float weight = feeder * feeder * feeder;
 	ParentCandidates[index] = float3(delta * weight, weight);
@@ -1078,7 +1376,10 @@ float SampledFeederStrength(uint first)
 	// neighbourhood. A hard winner between two wet sites can jump kilometres
 	// when their coverages cross during a slider edit.
 	const float2 local = (float2(tid) + 0.25 + 0.5 * jitter) / 8.0;
-	const float2 preferred = lerp(0.25, 0.75, float2(WeatherLattice(cell, generation, Storm.z), WeatherLattice(cell, generation, Storm.z ^ 0x217fu)));
+	const float isolation = 1.0 - smoothstep(1.0, 2.0, max(cells.x, cells.y));
+	// Reserve space around a single parent for the inflow and ice.
+	const float probeMargin = lerp(0.08, 0.32, isolation);
+	const float2 preferred = lerp(0.34, 0.66, float2(WeatherLattice(cell, generation, Storm.z), WeatherLattice(cell, generation, Storm.z ^ 0x217fu)));
 	float2 site = 0.5;
 	float radius = 0.41;
 	const float cellTexels = 512.0 / min(cells.x, cells.y);
@@ -1086,7 +1387,7 @@ float SampledFeederStrength(uint first)
 	const float outflowPhase = frac((birthPhase + 8.0 * 0.62) / 4096.0) * 4096.0;
 	[loop] for (uint scale = 0u; scale < 5u && radius * cellTexels >= 1.0; ++scale)
 	{
-		const float2 probe = clamp(site + (2.0 * local - 1.0) * radius, 0.08, 0.92);
+		const float2 probe = clamp(site + (2.0 * local - 1.0) * radius, probeMargin, 1.0 - probeMargin);
 		const float2 uv = frac((cell + probe) / cells);
 		const float water = ParentSupply(uv, outflowPhase, true);
 		ParentCandidates[index].z = water;
@@ -1100,7 +1401,7 @@ float SampledFeederStrength(uint first)
 		if (scale == 0u) {
 			const float early = ParentSupply(uv, birthPhase, true);
 			const float2 drift = probe - preferred;
-			weight *= early * exp2(-8.0 * dot(drift, drift));
+			weight *= early * exp2(-16.0 * dot(drift, drift));
 		}
 		ParentCandidates[index] = float3((probe - site) * weight, weight);
 		GroupMemoryBarrierWithGroupSync();
@@ -1139,7 +1440,6 @@ float SampledFeederStrength(uint first)
 		const float2 border = min(site, 1.0 - site) * cells;
 		const float availability = smoothstep(0.0, 0.12, min(border.x, border.y));
 		const float humidity = ConvectiveSystems.SampleLevel(WeatherSampler, site, 3);
-		const float isolation = 1.0 - smoothstep(1.0, 2.0, max(cells.x, cells.y));
 		const float current = availability * SampledFeederStrength(0u) * StormSupplyFactor(cell, Phase, humidity, isolation);
 		float exportSupply = 0.0;
 		if (age > 0.76) {
@@ -1150,15 +1450,15 @@ float SampledFeederStrength(uint first)
 	}
 }
 
-float3 GenerateStormWeather(float2 uv)
+float4 GenerateStormWeather(float2 uv)
 {
 	const float2 border = min(uv, 1.0 - uv);
 	const float fade = smoothstep(0.005, 0.12, min(border.x, border.y));
 	if (fade <= 0.0)
 		return 0.0;
 	const float breakup = ConvectiveSystems.SampleLevel(WeatherSampler, uv + float2(0.41, 0.23), 0);
-	const float3 storm = GenerateConvection(uv, breakup, false);
-	return float3(storm.x * fade, storm.x > 0.0 ? storm.y : 0.0, storm.z * fade);
+	const float4 storm = GenerateConvection(uv, breakup, false);
+	return float4(storm.x * fade, storm.x > 0.0 ? storm.y : 0.0, storm.zw * fade);
 }
 
 float4 AccumulateWeather(float4 field, Texture2D<float4> previous, uint2 pixel)
@@ -1191,23 +1491,28 @@ float4 AccumulateWeather(float4 field, Texture2D<float4> previous, uint2 pixel)
 				amount = RegionalCoverage(amount, RegionalEnvironment(metres, Region).x, Region.strength);
 				detailUV = RegionalDetailUV(metres, SpanMeters, Region);
 			}
-			field.xy = GenerateBackgroundWeather(detailUV, Phase, amount);
+			field.xy = GenerateBackgroundWeather(detailUV, metres, Phase, amount);
 		}
 		if (GenerateStorm != 0u) {
-			float3 storm = 0.0;
+			float4 storm = 0.0;
 			if (Region.strength < 1.0)
 				storm = GenerateStormWeather(uv);
 			if (Region.strength > 0.0) {
 				const float breakup = ConvectiveSystems.SampleLevel(WeatherSampler, uv + float2(0.41, 0.23), 0);
-				const float3 cell = GenerateConvection(uv, breakup, true);
+				const float4 cell = GenerateConvection(uv, breakup, true);
 				const float2 contributions = float2((1.0 - Region.strength) * storm.x, Region.strength * cell.x);
 				const float total = contributions.x + contributions.y;
-				storm = float3(total, lerp(storm.y, cell.y, contributions.y / max(total, 1e-10)), lerp(storm.z, cell.z, Region.strength));
+				storm = float4(total, lerp(storm.y, cell.y, contributions.y / max(total, 1e-10)), lerp(storm.zw, cell.zw, Region.strength));
 			}
 			field.zw = storm.xy;
-			const float growth = storm.z * smoothstep(0.28, 0.54, field.x);
+			// RG carries the low feeder even when the ordinary background
+			// lives entirely in the column atlas. Preserve signed rain decks.
+			const float feed = storm.z;
+			const float localType = storm.w / max(feed, 1e-6);
+			const float joined = max(field.x, feed);
+			field.x = joined + 0.44 * (1.0 - joined) * min(field.x, feed);
 			if (field.y >= 0.0)
-				field.y = lerp(field.y, 1.0, growth);
+				field.y = lerp(field.y, max(field.y, localType), smoothstep(0.0, 0.64, feed / max(field.x, 1e-6)));
 		}
 	}
 	[branch] if ((FieldFlags & ColumnPainting) != 0u)

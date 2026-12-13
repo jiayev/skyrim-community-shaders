@@ -9,20 +9,22 @@ Texture2D<float4> ReferenceSkyBoundary : register(t46);
 
 // Four angular bands, each split into two overlapping altitude ramps. Their
 // sum is one at every boundary sample. Each solution has unit RGB radiance.
-float SkyResponseWeight(uint mode, uint ray, uint slice)
+float SkyResponseWeight(uint mode, uint ray, uint slice, uint slices)
 {
 	const int3 axis = TransportAxis[ray];
 	const uint band = axis.z < 0 ? 3u : axis.z == 0    ? 0u :
 	                                (axis.x || axis.y) ? 1u :
 	                                                     2u;
-	const float height = float(slice) / (SKY_RESPONSE_HEIGHT - 1u);
+	const float height = float(slice) / max(1u, slices - 1u);
 	const float density = dot(ReferenceSkyBoundary.Load(int3(ray, slice, 0)).rgb, TransportLumaWeights);
 	return band == (mode & 3u) ? density * ((mode & 4u) ? height : 1.0 - height) : 0.0;
 }
 
 RWTexture2D<float4> OutputBasis : register(u3);
 [numthreads(14, 1, 1)] void BuildSkyResponse(uint2 p : SV_DispatchThreadID) {
-	OutputBasis[p] = float4(SkyResponseWeight(SkyResponseIndex, p.x, p.y).xxx, 0.0);
+	uint rays, slices;
+	ReferenceSkyBoundary.GetDimensions(rays, slices);
+	OutputBasis[p] = float4(SkyResponseWeight(SkyResponseIndex, p.x, p.y, slices).xxx, 0.0);
 }
 
 Texture2D<float4> RequestedSkyBoundary : register(t43);
@@ -32,14 +34,16 @@ Texture2D<float4> LastSkyBoundary : register(t47);
 RWTexture2D<float4> SkyResponseFit : register(u0);
 groupshared float3 ErrorAndEnergy[4];
 [numthreads(4, 1, 1)] void FitSkyResponse(uint band : SV_GroupIndex) {
+	uint rays, slices;
+	ReferenceSkyBoundary.GetDimensions(rays, slices);
 	float aa = 0.0, ab = 0.0, bb = 0.0;
 	float3 av = 0.0, bv = 0.0;
-	[loop] for (uint z = 0; z < SKY_RESPONSE_HEIGHT; ++z)
+	[loop] for (uint z = 0; z < slices; ++z)
 	{
 		[loop] for (uint ray = 0; ray < TransportDirections; ++ray)
 		{
-			const float a = SkyResponseWeight(band, ray, z);
-			const float b = SkyResponseWeight(band + 4u, ray, z);
+			const float a = SkyResponseWeight(band, ray, z, slices);
+			const float b = SkyResponseWeight(band + 4u, ray, z, slices);
 			const float weight = TransportQuadWeights[ray];
 			const float3 v = RequestedSkyBoundary.Load(int3(ray, z, 0)).rgb;
 			aa += weight * a * a;
@@ -57,12 +61,12 @@ groupshared float3 ErrorAndEnergy[4];
 	SkyResponseFit[uint2(band, 0)] = float4(lower, 0.0);
 	SkyResponseFit[uint2(band + 4u, 0)] = float4(upper, 0.0);
 	float3 residual = 0.0;
-	[loop] for (uint z2 = 0; z2 < SKY_RESPONSE_HEIGHT; ++z2)
+	[loop] for (uint z2 = 0; z2 < slices; ++z2)
 	{
 		[loop] for (uint k = 0; k < TransportDirections; ++k)
 		{
-			const float a = SkyResponseWeight(band, k, z2);
-			const float b = SkyResponseWeight(band + 4u, k, z2);
+			const float a = SkyResponseWeight(band, k, z2, slices);
+			const float b = SkyResponseWeight(band + 4u, k, z2, slices);
 			const int3 axis = TransportAxis[k];
 			const uint kBand = axis.z < 0 ? 3u : axis.z == 0    ? 0u :
 			                                 (axis.x || axis.y) ? 1u :
@@ -97,12 +101,15 @@ groupshared float4 MixWeights[9];
 	GroupMemoryBarrierWithGroupSync();
 	if (MixWeights[8].x <= 0.0)
 		return;
-	const uint3 lower = p + uint3(SKY_RESPONSE_WIDTH, 0, 0);
+	uint packedWidth, height, depth;
+	NewSkyResponse.GetDimensions(packedWidth, height, depth);
+	const uint width = packedWidth / 2u;
+	const uint3 lower = p + uint3(width, 0, 0);
 	float3 top = 0.0, bottom = 0.0;
 	float2 flux = 0.0;
 	[unroll] for (uint i = 0; i < 8u; ++i)
 	{
-		const float4 response = SkyResponseAtlas.Load(int4(p + uint3(i * SKY_RESPONSE_WIDTH, 0, 0), 0));
+		const float4 response = SkyResponseAtlas.Load(int4(p + uint3(i * width, 0, 0), 0));
 		const float3 w = MixWeights[i].rgb;
 		top += response.x * w;
 		bottom += response.y * w;

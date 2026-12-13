@@ -94,7 +94,7 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 		for (uint k = lane; k < size.x * size.y; k += 64u) {
 			const int2 p = int2(first + uint2(k % size.x, k / size.x)) - 1;
 			const int2 texel = int2(BodyTile(BodyLevels, width)) + clamp(p, 0, int(width) - 1);
-			lo.z = min(lo.z, -TexCloudBody.Load(int3(texel, 0)));
+			lo.z = min(lo.z, -TexCloudBody.Load(int3(texel, 0)).r);
 		}
 	}
 	CloudWeatherMax[lane] = hi;
@@ -121,7 +121,8 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 		const float2 bases = WeatherLayerBaseOffsets(info);
 		const float2 anvil = (metres - bases.y) / WeatherLayerDepthMeters.y + padding;
 		const float2 low = (metres - bases.x) / WeatherLayerDepthMeters.x + padding;
-		const bool columnOccupied = minFields.z < 0.0 && low.y >= 0.0 && low.x * WeatherLayerDepthMeters.x <= -minFields.z;
+		const float columnBottom = (FiniteCloudWeather & WeatherHasBody) != 0u ? -CumulusBaseAllowance : 0.;
+		const bool columnOccupied = minFields.z < 0.0 && low.y * WeatherLayerDepthMeters.x >= columnBottom && low.x * WeatherLayerDepthMeters.x <= -minFields.z;
 		const bool profileOccupied = (anvil.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.z, stormType, anvil, 1u)) ||
 		                             (low.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.x, float2(type.x, coverage.y), low, 0u));
 		const uint bit = 1u << lane;

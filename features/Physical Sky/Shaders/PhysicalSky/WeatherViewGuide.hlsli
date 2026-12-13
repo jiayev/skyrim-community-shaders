@@ -1,12 +1,20 @@
 #ifndef PHYSICAL_SKY_WEATHER_VIEW_GUIDE
 #define PHYSICAL_SKY_WEATHER_VIEW_GUIDE
 
-static const uint WeatherGuideTile = 4u;  // Trace pixels per tile on each axis.
+static const uint WeatherGuideTile = 4u;
+static const uint WeatherGuideBinStride = 2u;
+static const uint WeatherGuideSamples = 1u;
+static const uint WeatherGuideHalo = 2u;
+static const float WeatherGuideRate = 0.011;
+static const float WeatherGuideOffset = (3.0 / (60.0 / 16384.0)) / GAME_UNIT_TO_M;
 static const uint WeatherGuideWords = 32u;
 static const uint WeatherGuideRim = 8u;
 static const uint WeatherGuideBuildHalo = 6u;
-static const float WeatherGuideRate = 0.011;
-static const float WeatherGuideOffset = (3.0 / (60.0 / 16384.0)) / GAME_UNIT_TO_M;
+
+uint2 WeatherGuideSize()
+{
+	return (uint2(VolumetricCloudBuffer[0].lowFrameDim) + WeatherGuideTile - 1u) / WeatherGuideTile;
+}
 
 uint WeatherGuideBin(float distance)
 {
@@ -29,6 +37,8 @@ struct WeatherGuideCursor
 
 bool WeatherGuideClear(uint2 pixel, float begin, float end, inout WeatherGuideCursor cursor)
 {
+	if (begin >= WeatherGuideDistance(32u * WeatherGuideWords - 1u))
+		return false;
 	if (end < cursor.clearEnd)
 		return true;
 	if (begin < cursor.runEnd)
@@ -66,11 +76,6 @@ bool WeatherGuideClear(uint2 pixel, float begin, float end, inout WeatherGuideCu
 Texture3D<uint> RawWeatherViewGuide : register(t121);
 RWTexture3D<uint> RWWeatherViewGuide : register(u7);
 
-uint2 WeatherGuideSize()
-{
-	return (uint2(VolumetricCloudBuffer[0].lowFrameDim) + WeatherGuideTile - 1u) / WeatherGuideTile;
-}
-
 // Each group covers one mask word. Horizon tiles with longer intervals can
 // run their words concurrently instead of serializing the entire column.
 [numthreads(8, 8, 1)] void buildWeatherViewGuide(uint3 id : SV_DispatchThreadID) {
@@ -96,24 +101,31 @@ uint2 WeatherGuideSize()
 	if (nearHit || farHit) {
 		const uint lo = max(first, nearHit ? nearBins.x : farBins.x);
 		const uint hi = min(last, farHit ? farBins.y : nearBins.y);
-		[loop] for (uint bin = lo; bin <= hi; bin += 2u)
+		[loop] for (uint bin = lo; bin <= hi; bin += WeatherGuideBinStride)
 		{
-			const float distance = (exp2((float(bin) + 1.0) * WeatherGuideRate) - 1.0) * WeatherGuideOffset;
-			const float3 pos = eye + distance * ray;
-			[branch] if (!CloudWeatherEmptyAt(pos, layer, info, parameters))
+			[loop] for (uint sub = 0u; sub < WeatherGuideSamples; ++sub)
 			{
-				float4 weather;
-				float3 body, anvil;
-				float2 peak, height;
-				const float margin = min(0.32, 0.04 + distance * GAME_UNIT_TO_M * 0.000005 * WeatherGuideTile);
-				const WeatherOpticalSample sample = SampleWeatherOptics(pos, layer, parameters, 1.6, 3u,
-					weather, body, anvil, peak, height, 8.0, true, -margin);
+				const float node = float(bin) + (float(sub) + 0.5) * (float(WeatherGuideBinStride) / WeatherGuideSamples);
+				const float distance = (exp2(node * WeatherGuideRate) - 1.0) * WeatherGuideOffset;
+				const float3 pos = eye + distance * ray;
+				[branch] if (!CloudWeatherEmptyAt(pos, layer, info, parameters))
+				{
+					float4 weather;
+					float3 body, anvil;
+					float2 peak, height;
+					const float margin = min(0.32, 0.04 + distance * GAME_UNIT_TO_M * 0.000005 * WeatherGuideTile);
+					const WeatherOpticalSample sample = SampleWeatherOptics(pos, layer, parameters, 1.6, 3u,
+						weather, body, anvil, peak, height, 8.0, true, -margin, true);
 #	ifdef WEATHER_COLUMNS_ONLY
-				if (sample.extinction.x > 0.0 || sample.edge.x >= -margin)
+					if (sample.extinction.x > 0.0 || sample.edge.x >= -margin)
 #	else
-				if (any(sample.extinction > 0.0) || any(sample.edge >= -margin))
+					if (any(sample.extinction > 0.0) || any(sample.edge >= -margin))
 #	endif
-					bits |= (3u << (bin - first));
+					{
+						bits |= ((1u << WeatherGuideBinStride) - 1u) << (bin - first);
+						break;
+					}
+				}
 			}
 		}
 	}
@@ -121,7 +133,6 @@ uint2 WeatherGuideSize()
 }
 
 static const uint WeatherGuideGroupWidth = 8u;
-static const uint WeatherGuideHalo = 2u;
 static const uint WeatherGuideSharedWidth = WeatherGuideGroupWidth + 2u * WeatherGuideHalo;
 groupshared uint WeatherGuideShared[WeatherGuideSharedWidth * WeatherGuideSharedWidth];
 

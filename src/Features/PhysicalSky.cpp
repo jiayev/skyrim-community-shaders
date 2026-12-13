@@ -1085,7 +1085,7 @@ void PhysicalSky::DrawCloudLayerProfile()
 {
 	const auto& low = settings.cloudLayer.low;
 	const auto& cirrus = settings.cloudLayer.cirrus;
-	const float2 altitudeKm = low.GetAltitudeRangeKm();
+	const float2 altitudeKm = low.GetAltitudeRangeKm(weatherMap.CumulusBaseAllowanceKm());
 	const float cirrusKm = cirrus.GetAltitudeKm();
 	const auto middleAltitude = settings.cloudLayer.middle.GetAltitudeRange(settings.cloudWeather.region.strength);
 	const float scale = Util::GetUIScale();
@@ -1466,7 +1466,8 @@ void PhysicalSky::DrawLowCloudSection()
 		ImGui::DragFloat(T(TKEY("weather_cloud_base_altitude"), "Ordinary cloud base altitude"), &low.baseAltitude, 1.f, 0.f, 20000.f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::DragFloat(T(TKEY("weather_cloud_storm_base_altitude"), "Storm cloud base altitude"), &low.stormBaseAltitude, 1.f, 0.f, 20000.f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
 		ImGui::SliderFloat(T(TKEY("weather_cloud_base_variation"), "Cloud base height variation"), &low.baseHeightVariation, 0.f, 450.f, "%.0f m");
-		ImGui::SliderFloat2(T(TKEY("weather_cloud_map_size"), "Weather Map Size"), &low.weatherSize.x, 4.f, 64.f, "%.2f km");
+		ImGui::SliderFloat2(T(TKEY("weather_cloud_map_size"), "Weather map span"), &low.weatherSize.x, 4.f, 64.f, "%.2f km");
+		Util::AddTooltip(T(TKEY("weather_cloud_map_span_desc"), "Rolling weather maps grow to cover the cloud view distance. Imported maps with a recorded extent use their own span."));
 
 		DrawWeatherMapSection();
 	}
@@ -2030,7 +2031,7 @@ void PhysicalSky::Reset()
 	UpdateCloudStorm(worldspaceID);
 	const bool volumetricCloudsActive = IsActive() && VolumetricCloudsEnabled() && EnsureVolumetricScreenResources();
 	voxelCloudManager.Update(settings.voxelClouds, worldspaceID, volumetricCloudsActive);
-	const float2 lowAltitudeRange = VisibleLow().GetAltitudeRangeKm();
+	const float2 lowAltitudeRange = VisibleLow().GetAltitudeRangeKm(weatherMap.CumulusBaseAllowanceKm());
 	float lowCloudBaseKm = lowAltitudeRange.x;
 	float lowCloudTopKm = lowAltitudeRange.y;
 	if (cloudStormManager.Count()) {
@@ -2392,8 +2393,12 @@ void PhysicalSky::Prepass()
 			}
 			const float2 airPosition{ cameraMeters.x - static_cast<float>(volWind.lowOffset[0]), cameraMeters.y - static_cast<float>(volWind.lowOffset[1]) };
 			UpdateWeatherScene(cloudSettingsChanged);
-			const bool mapChanged = weatherMap.Update(VisibleWeather(), cloudTextures, volWind.phase, settings.cloudLayer.wind.VelocityShear(), VisibleLow().weatherSize, airPosition, settings.rayMarchRange);
-			const bool bodyChanged = weatherMap.UpdateBody(convectiveTransportSrv.get(), TransportPhase());
+			const bool mapChanged = weatherMap.Update(VisibleWeather(), cloudTextures, volWind.phase, settings.cloudLayer.wind.VelocityShear(),
+				settings.cloudLayer.wind.LowVelocity(), VisibleLow().weatherSize, airPosition, settings.rayMarchRange);
+			auto* billowy = VisibleLow().nvdfDetail > 0.f ? voxelCloudManager.Noise() : nullptr;
+			const bool bodyChanged = weatherMap.UpdateBody({ convectiveTransportSrv.get(), billowy,
+															   baseShapeNoiseSrv.get(), CumulusParentNoise(), cloudProfileLutSrv.get(), cloudAdjustmentLutSrv.get() },
+				TransportPhase(), VisibleLow().nvdfDetail, settings.cloudNoise.skipShapeNoise);
 			if (mapChanged || bodyChanged) {
 				++lowTransportMapRevision;
 				cloudCrossSectionDirty = true;
@@ -2404,8 +2409,11 @@ void PhysicalSky::Prepass()
 			if (settings.cloudLayer.cirrus.enabled)
 				cirrusMapManager.Update(settings.cloudLayer.cirrus, cloudTextures, weatherMap);
 			const float2 midAirPosition{ cameraMeters.x - static_cast<float>(volWind.middleOffset[0]), cameraMeters.y - static_cast<float>(volWind.middleOffset[1]) };
+			const float2 layerWindDelta{ static_cast<float>(volWind.middleOffset[0] - volWind.lowOffset[0]),
+				static_cast<float>(volWind.middleOffset[1] - volWind.lowOffset[1]) };
 			if (VisibleMiddle().enabled && midCloudMapManager.Update(VisibleMiddle(), cloudTextures, volWind.phase, midAirPosition,
-											   VisibleWeather().region, { static_cast<float>(volWind.middleOffset[0] - volWind.lowOffset[0]), static_cast<float>(volWind.middleOffset[1] - volWind.lowOffset[1]) })) {
+											   VisibleWeather().region, layerWindDelta, weatherMap,
+											   VisibleLow().GetLayerRangeKm(false).x * 1000.f, weatherLightWorldspace)) {
 				++middleTransportMapRevision;
 				middleBoundsDirty = true;
 			}

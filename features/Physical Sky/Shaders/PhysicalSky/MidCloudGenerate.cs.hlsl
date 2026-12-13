@@ -36,6 +36,11 @@ cbuffer MidCloudGenerationParams : register(b1)
 	float StabilityBias;
 	uint PixelOffsetY;
 	RegionalWeather Region;
+	float LayerLiftMeters;
+	float CumulusOutflow;
+	float2 OutflowPadding;
+	float4 OutflowRects[3];
+	float4 OutflowStates[3];  // Phase age, low cloud base relative to middle base, available.
 };
 
 Texture2D<float4> TexPaintedGeo : register(t0);
@@ -44,6 +49,7 @@ Texture2D<float4> TexPreviousGeo : register(t2);
 Texture2D<float4> TexPreviousMat : register(t3);
 Texture2D<float> TexPaintedVirga : register(t4);
 Texture2D<float> TexPreviousVirga : register(t5);
+Texture2D<float4> TexOutflowColumns[3] : register(t6);
 RWTexture2D<float4> OutputGeo : register(u0);
 RWTexture2D<float4> OutputMat : register(u1);
 RWTexture2D<float> OutputVirga : register(u2);
@@ -604,7 +610,10 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	const float waveResponse = smoothstep(0.05, 0.55, stability);
 	const float rollWeight = roll.y * waveResponse * smoothstep(0.34, 0.78, bandStrength) * smoothstep(0.32, 0.70, cloudForm);
 	const float deficit = 0.54 - moistureField - (coverage - 0.52) * 1.24;
-	const float backgroundSurplus = 0.19 * regionalAscent - deficit;
+	// Broad displacement fills the existing moist layer. Its depth still
+	// limits how far the layer can fill, including between wave crests.
+	const float bulkLift = LayerLiftMeters / max(baseThickness, 240.0);
+	const float backgroundSurplus = 0.19 * (regionalAscent + bulkLift) - deficit;
 	const float displacement = lerp(0.42 * waveSignal, 0.48 * roll.x * roll.y, rollWeight);
 	const float surplus = backgroundSurplus + bandStrength * waveResponse * (displacement + 0.17 * (wavePacket - 0.48));
 	const float mixingWidth = edgeSoft * (1.0 + 0.65 * waveMixing * rollWeight);
@@ -888,6 +897,62 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	matMoment = float4(footprint * erosion, footprint * cumuliform, footprint * virgaAmount, footprint * glaciation);
 }
 
+float OutflowContact(Texture2D<float4> columns, float2 uv, float baseOffset)
+{
+	if (any(uv <= 0.0) || any(uv >= 1.0))
+		return 0.0;
+	const float4 column = columns.SampleLevel(ClampSampler, uv, 0);
+	const float depth = 5700.0 * column.y / max(column.x, 1e-6);
+	// An active tower has reached the middle-layer base and has little
+	// remaining headroom. The shallow boundary layer cannot feed this layer.
+	const float headroom = 5700.0 * column.w / max(column.x, 1e-6);
+	return smoothstep(0.35, 0.80, column.x) * smoothstep(540.0, 950.0, depth) *
+	       (1.0 - smoothstep(90.0, 280.0, abs(baseOffset + depth))) *
+	       (1.0 - smoothstep(60.0, 300.0, headroom));
+}
+
+float SampleCumulusOutflow(Texture2D<float4> columns, float2 worldM, float4 rect, float3 state)
+{
+	float cover = 0.0;
+	[branch] if (state.z > 0.0)
+	{
+		const float age = state.x;
+		const float weight = smoothstep(0.0, 0.09, age) * (1.0 - smoothstep(0.14, 0.30, age));
+		const float2 uv = worldM * rect.zw + rect.xy;
+		const float2 spread = lerp(180.0, 800.0, saturate(age / 0.30)) * rect.zw;
+		// Retained cloud spreads laterally with age and remains in the
+		// middle-layer air frame stored when the source tower fed it.
+		const float centre = OutflowContact(columns, uv, state.y);
+		const float rim = OutflowContact(columns, uv + float2(spread.x, 0.0), state.y) +
+		                  OutflowContact(columns, uv - float2(spread.x, 0.0), state.y) +
+		                  OutflowContact(columns, uv + float2(0.0, spread.y), state.y) +
+		                  OutflowContact(columns, uv - float2(0.0, spread.y), state.y);
+		cover = weight * (0.36 * centre + 0.16 * rim);
+	}
+	return cover;
+}
+
+void EvaluateCumulusOutflow(float2 worldM, float texelMeters, inout float4 geo, inout float4 mat)
+{
+	const float outflow = SampleCumulusOutflow(TexOutflowColumns[0], worldM, OutflowRects[0], OutflowStates[0].xyz) +
+	                      SampleCumulusOutflow(TexOutflowColumns[1], worldM, OutflowRects[1], OutflowStates[1].xyz) +
+	                      SampleCumulusOutflow(TexOutflowColumns[2], worldM, OutflowRects[2], OutflowStates[2].xyz);
+	[branch] if (outflow <= 0.0 || geo.x >= 1.0) return;
+	const float spacing = max(Cells.x, 150.0);
+	const float cellWeight = NyquistWeight(spacing, texelMeters);
+	float2 cell = float2(0.52, 0.5);
+	if (cellWeight > 1e-3)
+		cell = lerp(cell, OrganicPuffs(worldM / spacing, PaintControl.y * 0.35, 1.0, 0.24, Seed + 1103u).xy, cellWeight);
+	// Outflow supplies a shallow veil. Local cloudlets thicken the retained
+	// condensate and leave gaps between their crowns as the veil dissipates.
+	const float deck = saturate(outflow);
+	const float pattern = lerp(lerp(0.22, 1.0, smoothstep(0.12, 0.65, cell.x)), 1.0, 0.42 * deck);
+	const float coverage = (1.0 - geo.x) * CumulusOutflow * deck * pattern;
+	const float thickness = lerp(120.0, 360.0, saturate(0.36 * deck + 0.64 * cell.y)) / MidHeightScaleMeters;
+	geo += coverage * float4(1.0, 0.5, thickness, thickness * 0.60);
+	mat += coverage * float4(0.52, 0.72, 0.0, 0.0);
+}
+
 void EvaluateMiddleMoments(float2 worldM, float4 subpixelWave, out float4 geoMoment, out float4 matMoment, out float virgaMoment)
 {
 	geoMoment = 0.0;
@@ -902,6 +967,8 @@ void EvaluateMiddleMoments(float2 worldM, float4 subpixelWave, out float4 geoMom
 			const float source = matMoment.z / max(geoMoment.x * Microphysics.z, 1e-6);
 			virgaMoment = geoMoment.x * VirgaDepth * smoothstep(0.0, 0.65, source);
 		}
+		if (CumulusOutflow > 0.0)
+			EvaluateCumulusOutflow(worldM, max(MidShapeTexelMeters, subpixelWave.w), geoMoment, matMoment);
 	}
 
 	if (paintedWeight > 0.0) {

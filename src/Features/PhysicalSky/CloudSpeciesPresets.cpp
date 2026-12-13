@@ -16,7 +16,10 @@ namespace
 		std::array<float, 3> wavelengths;
 		std::array<int, 3> noiseTypes;
 		float regional = .45f;
+		int regionalCells = 3;
 		float peakCoverage = 1.f;
+		float baseEdge = .18f;
+		float inversionHeightMeters = 0.f;
 		std::array<float, 3> coverageWeights;
 		float secondaryCoverage, updraftOrganization;
 		float cellular = 0.f;
@@ -31,27 +34,27 @@ namespace
 	// Coverage selects how much of the field condenses. Peak coverage is the
 	// amplitude written to R, so a shallow deck can still cover most of the sky.
 	constexpr CloudSpeciesPreset stratus{
-		.coverage = .96f,
+		.coverage = .94f,
 		.cloudType = 0.f,
-		.typeVariation = .008f,
-		.spacing = { 18000, 24000 },
+		.typeVariation = .010f,
+		.spacing = { 30000, 38000 },
 		.wavelengths = { 36000, 7000, 1600 },
-		.noiseTypes = { 1, 1, 1 },
-		.regional = .32f,
-		.peakCoverage = .50f,
+		.noiseTypes = { 1, 1, 0 },
+		.regional = .24f,
+		.peakCoverage = .54f,
 		.coverageWeights = { .78f, .18f, .04f },
 		.secondaryCoverage = .06f,
 		.updraftOrganization = 0.f,
 	};
 	constexpr CloudSpeciesPreset stratocumulus{
-		.coverage = .88f,
-		.cloudType = .045f,
-		.typeVariation = .035f,
-		.spacing = { 7500, 7500 },
+		.coverage = .87f,
+		.cloudType = .028f,
+		.typeVariation = .030f,
+		.spacing = { 32000, 32000 },
 		.wavelengths = { 22000, 2400, 700 },
 		.noiseTypes = { 1, 2, 0 },
 		.regional = .14f,
-		.peakCoverage = .68f,
+		.peakCoverage = .96f,
 		.coverageWeights = { .42f, .50f, .08f },
 		.secondaryCoverage = 0.f,
 		.updraftOrganization = 0.f,
@@ -59,22 +62,23 @@ namespace
 	};
 	constexpr CloudSpeciesPreset stratocumulusOpen = [] {
 		auto preset = stratocumulus;
-		preset.coverage = .65f;
-		preset.cloudType = .058f;
-		preset.typeVariation = .045f;
-		preset.peakCoverage = .65f;
-		preset.regional = .12f;
-		preset.spacing = { 12500, 12500 };
+		preset.coverage = .765f;
+		preset.cloudType = .033f;
+		preset.typeVariation = .044f;
+		preset.peakCoverage = .73f;
+		preset.regional = .32f;
+		preset.spacing = { 28000, 28000 };
 		preset.stratocumulusPattern = 1u;
 		return preset;
 	}();
 	constexpr CloudSpeciesPreset stratocumulusRolls = [] {
 		auto preset = stratocumulus;
-		preset.coverage = .71f;
-		preset.cloudType = .045f;
-		preset.typeVariation = .035f;
-		preset.peakCoverage = .66f;
-		preset.spacing = { 4200, 3800 };
+		preset.coverage = .56f;
+		preset.cloudType = .026f;
+		preset.typeVariation = .025f;
+		preset.peakCoverage = .91f;
+		preset.spacing = { 6800, 6800 };
+		preset.noiseTypes = { 1, 1, 1 };
 		preset.stratocumulusPattern = 2u;
 		return preset;
 	}();
@@ -84,24 +88,27 @@ namespace
 		.typeVariation = .32f,
 		.spacing = { 28000, 30000 },
 		.wavelengths = { 45000, 12000, 2400 },
-		.noiseTypes = { 1, 1, 2 },
+		.noiseTypes = { 1, 1, 0 },
 		.regional = .20f,
 		.peakCoverage = .96f,
 		.coverageWeights = { .86f, .12f, .02f },
 		.secondaryCoverage = .05f,
 		.updraftOrganization = 0.f,
 	};
-	// The same supply field grows under different stability and dilution.
-	constexpr CloudSpeciesPreset Cumulus(float instability, float supply)
+	// All cumulus species share one physical world spacing and mesoscale
+	// organization so clouds grow continuously in place from fractus through
+	// humilis and mediocris into towering congestus as moisture and instability rise.
+	constexpr CloudSpeciesPreset CumulusStage(float coverage, float instability, float typeVar, float supply, float baseEdge = .17f, float inversionHeightMeters = 0.f)
 	{
-		return { .coverage = .59f, .cloudType = instability, .typeVariation = .10f, .spacing = { 3200.f, 2800.f }, .peakCoverage = supply, .mixedColumns = true };
+		return { .coverage = coverage, .cloudType = instability, .typeVariation = typeVar, .spacing = { 2100.f, 1950.f }, .regional = .61f, .regionalCells = 5, .peakCoverage = supply, .baseEdge = baseEdge, .inversionHeightMeters = inversionHeightMeters, .mixedColumns = true };
 	}
-	constexpr auto fractus = Cumulus(.14f, .46f);
-	constexpr auto humilis = Cumulus(.14f, .92f);
-	constexpr auto mediocris = Cumulus(.42f, .92f);
-	constexpr auto congestus = Cumulus(.83f, 1.f);
+	constexpr auto fractus = CumulusStage(.50f, .065f, .14f, .42f, .32f);
+	constexpr auto humilis = CumulusStage(.55f, .13f, .08f, .80f);
+	// A shallow inversion limits feeder ascent in moderately developed cumulus.
+	constexpr auto mediocris = CumulusStage(.57f, .37f, .11f, .90f, .17f, 1650.f);
+	constexpr auto congestus = CumulusStage(.58f, .90f, .16f, 1.f);
 	constexpr CloudSpeciesPreset cumulonimbus{
-		.convection = .45f,
+		.convection = .52f,
 		.coreFraction = .48f,
 		.stormOutflow = .92f,
 		.stormCells = { 1, 1 }
@@ -125,13 +132,14 @@ namespace
 				{ "stormWidthMeters", 8000.f }, { "anvilLengthMeters", 20000.f }, { "stormNoiseWavelengthMeters", 18000.f }, { "stormNoiseType", -1 } };
 		} else if (preset.mixedColumns) {
 			shape = { { "mixedColumns", true }, { "cellSpacingMeters", preset.spacing }, { "peakCoverage", preset.peakCoverage },
-				{ "baseEdge", .18f }, { "liftedLayerDepthMeters", 0.f } };
+				{ "baseEdge", preset.baseEdge }, { "regionalCoverageStrength", preset.regional }, { "regionalCells", preset.regionalCells },
+				{ "liftedLayerDepthMeters", 0.f }, { "inversionHeightMeters", preset.inversionHeightMeters } };
 		} else {
 			shape = { { "mixedColumns", preset.mixedColumns }, { "cellSpacingMeters", preset.spacing }, { "noiseWavelengthMeters", preset.wavelengths },
-				{ "noiseTypes", preset.noiseTypes }, { "baseEdge", .18f }, { "coverageWeights", preset.coverageWeights },
+				{ "noiseTypes", preset.noiseTypes }, { "baseEdge", preset.baseEdge }, { "coverageWeights", preset.coverageWeights }, { "regionalCells", preset.regionalCells },
 				{ "secondaryCoverage", preset.secondaryCoverage }, { "regionalCoverageStrength", preset.regional }, { "peakCoverage", preset.peakCoverage },
 				{ "fragmentShear", 0.f },
-				{ "cellular", preset.cellular }, { "stratocumulusPattern", preset.stratocumulusPattern },
+				{ "cellular", preset.cellular }, { "stratocumulusPattern", preset.stratocumulusPattern }, { "cellularOpening", -1.f },
 				{ "updraftOrganization", preset.updraftOrganization }, { "towerGrowth", 0.f } };
 		}
 		for (auto& state : layout.states)

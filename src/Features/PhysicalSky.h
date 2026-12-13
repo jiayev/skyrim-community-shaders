@@ -462,6 +462,10 @@ struct PhysicalSky final : public Feature
 	winrt::com_ptr<ID3D11ShaderResourceView> convectiveTransportSrv;
 	winrt::com_ptr<ID3D11ShaderResourceView> importedAdjustmentLutSrv = nullptr;
 	CloudNoiseGenerator cloudNoiseGenerator;
+	ID3D11ShaderResourceView* CumulusParentNoise() const
+	{
+		return baseShapeNoiseSrv.get() == cloudNoiseGenerator.Shape() ? cloudNoiseGenerator.Parent() : baseShapeNoiseSrv.get();
+	}
 	TextureManager cloudTextures{ "Cloud Map" };
 	CloudWeatherManager weatherMap;
 	// Preserve the visible generation recipe when Skyrim forces a new weather
@@ -651,6 +655,7 @@ struct PhysicalSky final : public Feature
 	float TransportPhase() const { return convectiveTransportSrv ? static_cast<float>(std::fmod(volWind.phase, 1.0)) : -1.f; }
 	float4x4 volHistoryViewProj = {};
 	float3 volHistoryCamera = {};
+	float3 volHistoryLightDirection = {};
 	std::string volCloudSettingsKey;
 	std::string volCloudHistoryKey;
 
@@ -692,8 +697,9 @@ struct PhysicalSky final : public Feature
 	bool middleBoundsDirty = true;
 	struct WeatherViewShaders
 	{
-		winrt::com_ptr<ID3D11ComputeShader> general, bounds, columns, columnsSelected, columnsCached, profiles, unlit;
+		winrt::com_ptr<ID3D11ComputeShader> general, bounds, columns, columnsSelected, columnsCached, columnsCachedFast, profiles, unlit;
 		winrt::com_ptr<ID3D11ComputeShader> columnsGuided, buildGuide, dilateGuide;
+		winrt::com_ptr<ID3D11ComputeShader> cumulusQuality;
 		winrt::com_ptr<ID3D11ComputeShader> mixedGuided, buildMixedGuide;
 	};
 	WeatherViewShaders weatherViewShaders;
@@ -737,7 +743,7 @@ struct PhysicalSky final : public Feature
 	/** @brief Clears every cloud output to white transmittance and black luminance. */
 	void ClearVolumetricToNeutral();
 	bool volumetricNeutralCleared = false;  ///< Disabled-cloud targets already hold neutral values.
-	/** @brief Queues every volumetric cloud shader, including the cloud managers'. */
+	/** @brief Queues volumetric cloud shaders and the cloud managers' programs. */
 	void CompileVolumetricShaders();
 	/// Rebuild the conservative view bounds for the current weather map and layer altitudes.
 	bool UpdateWeatherCloudBounds(const VolumetricCloudCB& a_cloudData);

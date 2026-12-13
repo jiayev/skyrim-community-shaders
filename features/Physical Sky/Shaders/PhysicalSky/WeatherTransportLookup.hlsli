@@ -10,7 +10,6 @@ Texture3D<float4> PreviousTransportField : register(t50);
 Texture2D<float> WeatherNarrowPhase : register(t51);
 Texture3D<float4> WeatherSkyField : register(t52);
 Texture3D<float4> PreviousSkyField : register(t53);
-static const float WeatherTransportGuardCells = 6.0;
 
 cbuffer WeatherTransportView : register(b8)
 {
@@ -22,7 +21,7 @@ cbuffer WeatherTransportView : register(b8)
 	uint WeatherSkyPreviousLevels;
 	float2 WeatherTransportViewPad;
 	float4 WeatherTransportPhaseLut[16];
-	float4 WeatherTransportRootUpdate;  // solar fade, sky fade, rapid refresh enabled
+	float4 WeatherTransportRootUpdate;
 };
 
 struct WeatherSolarDisk
@@ -147,101 +146,67 @@ float3 SampleSkyTransportLevel(Texture3D<float4> skyField, float3 uvRaw, uint le
 float3 WeatherTransportPosition(Texture2D<float4> grid, float3 pos, VolumetricCloudData info)
 {
 	const float4 frame = grid.Load(int3(5, 0, 0));
-	return ShiftWeatherCloudPosition(pos, frame.xy - info.noiseWindOffset, info.cloudCurvatureRadius, frame.z) * GAME_UNIT_TO_M;
+	// Convert curved-Earth world position to wind-frame horizontal XY and curved altitude above shell base.
+	const float3 shifted = ShiftWeatherCloudPosition(pos, frame.xy - info.noiseWindOffset, info.cloudCurvatureRadius, frame.z);
+	const float alt = WeatherCloudAltitude(shifted, frame.z);
+	return float3(shifted.xy, alt) * GAME_UNIT_TO_M;
 }
 
 float4 WeatherTransportCell(Texture2D<float4> grid, float3 world, uint level)
 {
 	const float3 dims = float3(TransportDims);
 	const float4 layout = grid.Load(int3(level, 0, 0));
-	const float3 uv = (world - layout.xyz) / (dims * layout.w);
-	const float3 edge = dims * min(uv, 1.0 - uv);
-	const float verticalScale = max(1.5, 8.0 * WeatherTransportGuardCells / dims.z);
-	const float weight = smoothstep(0.0, level == 0u ? 1.0 : WeatherTransportGuardCells, min(edge.x, min(edge.y, edge.z * verticalScale)));
-	return float4(uv, weight);
-}
-
-float TransportArrival(uint level, uint count, float blend)
-{
-	return level + 1u < count ? 1.0 : level < count ? blend :
-	                                                  0.0;
+	const float4 zMeta = grid.Load(int3(3, 0, 0));
+	const float3 step = float3(layout.w, layout.w, max(zMeta.x, 1.0));
+	const float3 uv = (world - layout.xyz) / (dims * step);
+	// Origins scroll in two-cell increments. Only the address should move
+	// with a scroll. Blend in the continuous camera frame, leaving room for
+	// the 1.5-cell hysteresis and the wider sky reconstruction footprint.
+	const float2 offset = abs(world.xy - grid.Load(int3(6, 0, 0)).xy) / layout.w;
+	const float radius = max(offset.x, offset.y);
+	const float wXY = level == 0u ? 1.0 - smoothstep(30.0, 31.0, radius) :
+	                                1.0 - smoothstep(24.0, 29.0, radius);
+	const float edgeZ = dims.z * min(uv.z, 1.0 - uv.z);
+	const float wZ = level == 0u ? smoothstep(-1.0, 0.5, edgeZ) : 1.0;
+	return float4(uv, wXY * wZ);
 }
 
 void SampleTransportedLight(float3 pos, WeatherSolarDisk disk, bool wantSolar, bool wantSky, out float3 solar, out float3 sky)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const uint2 incoming = uint2(wantSolar ? WeatherPublishedLevels : 0u, wantSky ? WeatherSkyPublishedLevels : 0u);
-	const uint2 prior = uint2(wantSolar ? WeatherPreviousLevels : 0u, wantSky ? WeatherSkyPreviousLevels : 0u);
-	const float2 blend = float2(WeatherTransportBlend, WeatherTransportViewPad.y > 0.0 ? WeatherTransportViewPad.x : WeatherTransportBlend);
-	const uint2 levels = max(incoming, prior);
-	const float3 world = any(incoming > 0u) ? WeatherTransportPosition(WeatherTransportGrid, pos, info) : 0.0;
-	const float3 oldWorld = any(prior > incoming) || (any(prior > 0u) && any(blend < 1.0)) ?
-	                            WeatherTransportPosition(PreviousTransportGrid, pos, info) :
-	                            0.0;
-	float2 remaining = float2(wantSolar, wantSky);
-	float2 oldDetail = 0.0;
+	const uint2 published = uint2(wantSolar ? WeatherPublishedLevels : 0u, wantSky ? WeatherSkyPublishedLevels : 0u);
 	solar = 0.0;
 	sky = 0.0;
-	[loop] for (int i = int(max(levels.x, levels.y)) - 1; i >= 0 && max(remaining.x, remaining.y) > 1e-5; --i)
+	const uint maxLevel = max(published.x, published.y);
+	if (maxLevel == 0u) {
+		if (wantSky)
+			sky = WeatherAmbientSample(pos).rgb;
+		return;
+	}
+	const float3 world = WeatherTransportPosition(WeatherTransportGrid, pos, info);
+	float2 remaining = float2(published > 0u);
+	[loop] for (int i = int(maxLevel) - 1; i >= 0 && any(remaining > 1e-5); --i)
 	{
 		const uint level = uint(i);
-		const float2 arrival = float2(TransportArrival(level, incoming.x, blend.x), TransportArrival(level, incoming.y, blend.y));
-		float2 newWeight = remaining * arrival;
-		float2 oldWeight = remaining * (1.0 - arrival) * float2(level < prior.x, level < prior.y);
-		[branch] if (any(newWeight > 1e-5))
+		float2 weight = remaining * float2(level < published);
+		[branch] if (any(weight > 1e-5))
 		{
 			const float4 cell = WeatherTransportCell(WeatherTransportGrid, world, level);
-			newWeight *= cell.w;
-			if (newWeight.x > 1e-5)
-				solar += newWeight.x * SampleSolarTransportLevel(WeatherTransportField, cell.xyz, level, disk);
-			if (newWeight.y > 1e-5)
-				sky += newWeight.y * SampleSkyTransportLevel(WeatherSkyField, cell.xyz, level, disk);
-		}
-		else
-		{
-			newWeight = 0.0;
-		}
-		[branch] if (any(oldWeight > 1e-5))
-		{
-			const float4 cell = WeatherTransportCell(PreviousTransportGrid, oldWorld, level);
-			oldWeight *= cell.w;
-			if (oldWeight.x > 1e-5)
-				solar += oldWeight.x * SampleSolarTransportLevel(PreviousTransportField, cell.xyz, level, disk);
-			if (oldWeight.y > 1e-5)
-				sky += oldWeight.y * SampleSkyTransportLevel(PreviousSkyField, cell.xyz, level, disk);
-			if (level > 0u)
-				oldDetail += oldWeight;
-		}
-		else
-		{
-			oldWeight = 0.0;
-		}
-		remaining = max(0.0, remaining - newWeight - oldWeight);
-	}
-	// Compare roots at the same world position. Replacing a detailed sample
-	// with a coarse one would also expose the root's spatial approximation.
-	const float2 correction = oldDetail * WeatherTransportRootUpdate.xy * float2(incoming > 0u);
-	[branch] if (WeatherTransportRootUpdate.z > 0.0 && any(correction > 1e-5))
-	{
-		const float4 root = WeatherTransportCell(WeatherTransportGrid, world, 0u);
-		const float4 oldRoot = WeatherTransportCell(PreviousTransportGrid, oldWorld, 0u);
-		const float2 weight = correction * min(root.w, oldRoot.w);
-		if (weight.x > 1e-5) {
-			const float3 change = SampleSolarTransportLevel(WeatherTransportField, root.xyz, 0u, disk) -
-			                      SampleSolarTransportLevel(PreviousTransportField, oldRoot.xyz, 0u, disk);
-			solar = max(0.0, solar + weight.x * change);
-		}
-		if (weight.y > 1e-5) {
-			const float3 change = SampleSkyTransportLevel(WeatherSkyField, root.xyz, 0u, disk) -
-			                      SampleSkyTransportLevel(PreviousSkyField, oldRoot.xyz, 0u, disk);
-			sky = max(0.0, sky + weight.y * change);
+			weight *= cell.w;
+			if (weight.x > 1e-5)
+				solar += weight.x * SampleSolarTransportLevel(WeatherTransportField, cell.xyz, level, disk);
+			if (weight.y > 1e-5)
+				sky += weight.y * SampleSkyTransportLevel(WeatherSkyField, cell.xyz, level, disk);
+			remaining = max(0.0, remaining - weight);
 		}
 	}
 	if (wantSolar)
 		solar *= dot(GetCloudDirectionalLightColor(), TransportLumaWeights);
-	if (wantSky && remaining.y > 1e-5)
-		sky += remaining.y * WeatherAmbientSample(pos).rgb;
+	const float skyFallback = remaining.y + (wantSky && published.y == 0u ? 1.0 : 0.0);
+	if (wantSky && skyFallback > 1e-5)
+		sky += skyFallback * WeatherAmbientSample(pos).rgb;
 }
+
 void SampleTransportedLightAt(float3 solarPos, float3 skyPos, WeatherSolarDisk disk, bool wantSolar, bool wantSky, out float3 solar, out float3 sky)
 {
 	solar = 0.0;
@@ -262,7 +227,7 @@ float3 SampleTransportedSunlight(float3 pos, WeatherSolarDisk disk)
 
 float3 SampleTransportedSky(float3 pos, WeatherSolarDisk disk)
 {
-	if (WeatherSkyPublishedLevels == 0u && WeatherSkyPreviousLevels == 0u)
+	if (WeatherSkyPublishedLevels == 0u)
 		return WeatherAmbientSample(pos).rgb;
 	float3 unusedSolar, sky;
 	SampleTransportedLight(pos, disk, false, true, unusedSolar, sky);

@@ -1,5 +1,8 @@
 #include "MiddleTransport.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace
 {
 	// Solve-time slots mirror WeatherTransport (only bound during MiddleTransport::Update()).
@@ -31,6 +34,8 @@ namespace
 		constexpr UINT kSolveCb = 11;
 	}
 
+	constexpr float kMidLevelStepXY[3] = { 7500.f, 2000.f, 500.f };
+
 	std::unique_ptr<Texture3D> MakeMidVolume(UINT width, UINT height, UINT depth, DXGI_FORMAT format, const char* name)
 	{
 		D3D11_TEXTURE3D_DESC desc{ width, height, depth, 1, format, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS };
@@ -59,35 +64,6 @@ namespace
 	}
 }
 
-void MiddleTransport::ChannelBuffers::Allocate(UINT width, UINT height, const char* prefix)
-{
-	constexpr UINT kDirections = static_cast<UINT>(WeatherAngular::kDirections);
-	const auto name = [prefix](const char* suffix) { return std::string(prefix) + suffix; };
-	for (auto& state : source)
-		state = MakeMidVolume(width, width, kDirections * height, DXGI_FORMAT_R16G16B16A16_FLOAT, name("Iterate").c_str());
-	medium = MakeMidVolume(width, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, name("Medium").c_str());
-	flight = MakeMidVolume(width, width, kDirections * height, DXGI_FORMAT_R16G16B16A16_FLOAT, name("Flight").c_str());
-	parent = MakeMidVolume(width, width, kDirections * height, DXGI_FORMAT_R16G16B16A16_FLOAT, name("Parent").c_str());
-}
-
-void MiddleTransport::ChannelBuffers::Reset()
-{
-	source = {};
-	medium.reset();
-	flight.reset();
-	parent.reset();
-}
-
-void MiddleTransport::ChannelState::Reset()
-{
-	*this = {};
-}
-
-void MiddleTransport::ChannelState::Disable()
-{
-	Reset();
-}
-
 void MiddleTransport::CompileShaders(Util::AsyncShaderSet& shaders, const std::filesystem::path& directory)
 {
 	Invalidate();
@@ -106,51 +82,73 @@ void MiddleTransport::CompileShaders(Util::AsyncShaderSet& shaders, const std::f
 			defines = { { "NO_CLOUD_STORMS", "" } };
 		shaders.Add(programs[i], path.wstring(), std::move(defines), entries[i]);
 	}
-	shaders.Add(publishSkyBasis, (directory / "MiddleTransport.cs.hlsl").wstring(), { { "CLOUD_SKY_UNIT_RESPONSE", "1" } }, "PublishMidSky");
-	skyResponse.Compile(shaders, directory, { SkyWidth, SkyHeight, Levels, 11, 45, 47, 1, 1, 10, SkyWidth / 4 });
 }
 
 void MiddleTransport::Invalidate()
 {
-	solarState.Reset();
-	skyState.Reset();
-	current = buildingField = level = iteration = blendFrames = rootBlendFrames = 0;
-	levelStage = LevelStage::Begin;
-	refresh = {};
-	refreshPending = fastRoot = false;
+	for (auto& lvl : levels)
+		lvl = {};
 	skyMeanKey = { -1.f, -1.f };
 	skyBroadMean = 0.f;
-	skyResponse.Reset();
-	solveMedium = {};
-	reuseSkyLayout = false;
+	lastSunDir = { 0.f, 0.f, 1.f };
+	lastAlbedo = -1.f;
+	lastPhase = { -1.f, -1.f, -1.f, -1.f };
+	lastSunExt = lastViewExt = -1.f;
+	lastRevision = 0;
+	hadEmitter = hadSky = hasValidHistory = false;
+	publishedSolarLevels = publishedSkyLevels = 0;
+	frameTick = 0;
 }
 
 void MiddleTransport::EnsureResources()
 {
-	static_assert(Width % 4 == 0 && Height == 8 && SkyWidth * 2 == Width && SkyHeight == 8);
-	static_assert(Iterations % IterationsPerFrame == 0);
-	static_assert(SkyIterationsRoot % (Iterations / IterationsPerFrame) == 0);
-	static_assert((Iterations / IterationsPerFrame) % SkyIterationsChild == 0 || SkyIterationsChild % (Iterations / IterationsPerFrame) == 0);
+	static_assert(Width % 4 == 0 && Height == 8 && SkyWidth * 2 == Width && SkyHeight == 8 && Levels == 3);
 	if (viewConstants || allocationFailed)
 		return;
 	try {
-		for (auto& field : fields) {
-			field.layout = MakeMidPlane(8, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, "PhysicalSky::MiddleTransportGrid");
-			field.radiance = MakeMidVolume(4 * Width, Width, Levels * Height, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleTransportField");
-			field.sky = MakeMidVolume(2 * SkyWidth, SkyWidth, Levels * SkyHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleSkyField");
-			field.solarDepth = MakeMidVolume(Width, Width, Levels * Height, DXGI_FORMAT_R16G16_FLOAT, "PhysicalSky::MiddleSolarDepth");
+		constexpr auto half = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		constexpr UINT kDirections = static_cast<UINT>(WeatherAngular::kDirections);
+		layout = MakeMidPlane(8, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, "PhysicalSky::MiddleTransportGrid");
+		radiance = MakeMidVolume(4 * Width, Width, Levels * Height, half, "PhysicalSky::MiddleTransportField");
+		sky = MakeMidVolume(2 * SkyWidth, SkyWidth, Levels * SkyHeight, half, "PhysicalSky::MiddleSkyField");
+		solarDepth = MakeMidVolume(Width, Width, Levels * Height, DXGI_FORMAT_R16G16_FLOAT, "PhysicalSky::MiddleSolarDepth");
+
+		for (UINT i = 0; i < Levels; ++i) {
+			solarSource[i] = MakeMidVolume(Width, Width, kDirections * Height, half, "PhysicalSky::MiddleTransportSource");
+			skySource[i] = MakeMidVolume(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::MiddleSkySource");
+			solarMedium[i] = MakeMidVolume(Width, Width, Height, half, "PhysicalSky::MiddleTransportMedium");
+			skyMedium[i] = MakeMidVolume(SkyWidth, SkyWidth, SkyHeight, half, "PhysicalSky::MiddleSkyMedium");
 		}
-		solarBuffers.Allocate(Width, Height, "PhysicalSky::MiddleTransport");
-		skyBuffers.Allocate(SkyWidth, SkyHeight, "PhysicalSky::MiddleSky");
-		waterExt = MakeMidVolume(Levels * Width, Width, Height, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleTransportWaterExt");
-		waterSun = MakeMidVolume(Levels * Width, Width, Height, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleTransportWaterSun");
-		skyBoundary = MakeMidPlane(static_cast<UINT>(WeatherAngular::kDirections), SkyHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::MiddleSkyBoundary");
+		solarSourceScratch = MakeMidVolume(Width, Width, kDirections * Height, half, "PhysicalSky::MiddleTransportSourceScratch");
+		skySourceScratch = MakeMidVolume(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::MiddleSkySourceScratch");
+
+		for (UINT i = 0; i < Levels - 1; ++i) {
+			solarParent[i] = MakeMidVolume(Width, Width, kDirections * Height, half, "PhysicalSky::MiddleTransportParent");
+			skyParent[i] = MakeMidVolume(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::MiddleSkyParent");
+		}
+
+		solarFlight = MakeMidVolume(Width, Width, kDirections * Height, half, "PhysicalSky::MiddleTransportFlight");
+		skyFlight = MakeMidVolume(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::MiddleSkyFlight");
+		waterExt = MakeMidVolume(Levels * Width, Width, Height, half, "PhysicalSky::MiddleTransportWaterExt");
+		waterSun = MakeMidVolume(Levels * Width, Width, Height, half, "PhysicalSky::MiddleTransportWaterSun");
+		skyBoundary = MakeMidPlane(kDirections, SkyHeight, half, "PhysicalSky::MiddleSkyBoundary");
 		solveConstants = std::make_unique<ConstantBuffer>(ConstantBufferDesc<SolveCB>(), "PhysicalSky::MiddleTransportSolve");
 		viewConstants = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ViewCB>(), "PhysicalSky::MiddleTransportView");
 	} catch (const std::exception& e) {
-		fields = {};
-		solarBuffers.Reset();
-		skyBuffers.Reset();
+		layout.reset();
+		radiance.reset();
+		sky.reset();
+		solarDepth.reset();
+		solarSource = {};
+		solarSourceScratch.reset();
+		skySource = {};
+		skySourceScratch.reset();
+		solarMedium = {};
+		skyMedium = {};
+		solarParent = {};
+		skyParent = {};
+		solarFlight.reset();
+		skyFlight.reset();
 		waterExt.reset();
 		waterSun.reset();
 		skyBoundary.reset();
@@ -183,193 +181,123 @@ void MiddleTransport::DispatchSweepPair(ID3D11UnorderedAccessView* output, Pass 
 	context->CSSetUnorderedAccessViews(MidSlots::kFlightOrBoundaryUav, 1, &output, nullptr);
 }
 
-void MiddleTransport::BeginLevel(Field& field, const float4& phase, float albedo, const float3& direction, float sunExtinction, float viewExtinction, bool hasEmitter, bool hasSky)
+void MiddleTransport::RunLevel(UINT level, bool hasEmitter, bool hasSky, UINT solarIters, UINT skyIters)
 {
+	auto* context = globals::d3d::context;
+	auto& st = levels[level];
 	constexpr UINT groupsXY = Width / 4;
 	constexpr UINT groupsZ = Height / 4;
 	constexpr UINT skyGroupsXY = SkyWidth / 4;
 	constexpr UINT skyGroupsZ = SkyHeight / 4;
 
-	if (level == 0) {
-		solarState.building = hasEmitter;
-		skyState.building = hasSky;
-		const std::array<float, 3> solveDir = hasEmitter ? std::array<float, 3>{ direction.x, direction.y, direction.z } : std::array<float, 3>{ 0.f, 0.f, 1.f };
-		solve.angular = WeatherAngular::MakeOperator(phase.y, phase.z, phase.w, albedo, solveDir);
-		solve.sunScale = sunExtinction / std::max(viewExtinction, 1.e-8f);
-		if (hasSky && !reuseSkyLayout && publishSkyBasis)
-			skyResponse.StartCapture(solveMedium, { phase.y, phase.z }, solve.angular);
-		solveSkyVersion = skyResponse.Version();
-	}
 	solve.level = level;
 	solve.pad = 0;
 	solve.extrapolate = 0;
 	solveConstants->Update(solve);
 
-	if (level == 0) {
-		if (reuseSkyLayout)
-			globals::d3d::context->CopyResource(field.layout->resource.get(), fields[current].layout->resource.get());
-		else
-			Dispatch(SelectMidGrid, 1, 1, 1, MidSlots::kGridOrDepthUav, field.layout->uav.get());
-		if (skyState.building) {
-			BindMidInput(MidSlots::kGridSrv, field.layout->srv.get());
-			Dispatch(BuildMidSkyBoundary, 1, 1, 1, MidSlots::kFlightOrBoundaryUav, skyBoundary->uav.get());
-			BindMidInput(MidSlots::kGridSrv, nullptr);
-		}
-	}
-
-	BindMidInput(MidSlots::kGridSrv, field.layout->srv.get());
-	// SampleMidWater writes both waterExt (u1) and waterSun (u2) in a single 32x32x8 pass.
-	{
-		auto* context = globals::d3d::context;
+	if (st.needWater) {
 		ID3D11UnorderedAccessView* uavs[2] = { waterExt->uav.get(), waterSun->uav.get() };
 		context->CSSetShader(programs[SampleMidWater].get(), nullptr, 0);
 		context->CSSetUnorderedAccessViews(MidSlots::kWaterExtOrMediumUav, 2, uavs, nullptr);
 		context->Dispatch(groupsXY, groupsXY, groupsZ);
 		ID3D11UnorderedAccessView* nullUavs[2] = {};
 		context->CSSetUnorderedAccessViews(MidSlots::kWaterExtOrMediumUav, 2, nullUavs, nullptr);
+		st.needWater = false;
+		st.needInject = true;
 	}
 
-	BindMidInput(MidSlots::kWaterExtSrv, waterExt->srv.get());
-	BindMidInput(MidSlots::kWaterSunSrv, waterSun->srv.get());
-
-	if (solarState.building) {
-		// InjectMidSolar writes NewMidSolarDepth (u0) and NewMidMedium (u1) simultaneously.
-		auto* context = globals::d3d::context;
-		ID3D11UnorderedAccessView* uavs[2] = { field.solarDepth->uav.get(), solarBuffers.medium->uav.get() };
-		context->CSSetShader(programs[InjectMidSolar].get(), nullptr, 0);
-		context->CSSetUnorderedAccessViews(MidSlots::kGridOrDepthUav, 2, uavs, nullptr);
-		context->Dispatch(groupsXY, groupsXY, groupsZ);
-		ID3D11UnorderedAccessView* nullUavs[2] = {};
-		context->CSSetUnorderedAccessViews(MidSlots::kGridOrDepthUav, 2, nullUavs, nullptr);
+	if (st.needInject) {
+		BindMidInput(MidSlots::kWaterExtSrv, waterExt->srv.get());
+		BindMidInput(MidSlots::kWaterSunSrv, waterSun->srv.get());
+		if (hasEmitter) {
+			ID3D11UnorderedAccessView* uavs[2] = { solarDepth->uav.get(), solarMedium[level]->uav.get() };
+			context->CSSetShader(programs[InjectMidSolar].get(), nullptr, 0);
+			context->CSSetUnorderedAccessViews(MidSlots::kGridOrDepthUav, 2, uavs, nullptr);
+			context->Dispatch(groupsXY, groupsXY, groupsZ);
+			ID3D11UnorderedAccessView* nullUavs[2] = {};
+			context->CSSetUnorderedAccessViews(MidSlots::kGridOrDepthUav, 2, nullUavs, nullptr);
+		}
+		if (hasSky) {
+			Dispatch(MidSkyMaterial, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterExtOrMediumUav, skyMedium[level]->uav.get());
+		}
+		BindMidInput(MidSlots::kWaterExtSrv, nullptr);
+		BindMidInput(MidSlots::kWaterSunSrv, nullptr);
+		st.needInject = false;
 	}
-	if (skyState.building) {
-		Dispatch(MidSkyMaterial, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterExtOrMediumUav, skyBuffers.medium->uav.get());
-		skyResponse.CaptureLevel(level, *skyBuffers.medium);
-	}
 
-	BindMidInput(MidSlots::kWaterExtSrv, nullptr);
-	BindMidInput(MidSlots::kWaterSunSrv, nullptr);
-
-	if (solarState.building) {
-		BindMidInput(MidSlots::kMediumSrv, solarBuffers.medium->srv.get());
-		BindMidInput(MidSlots::kParentSrv, level ? solarBuffers.parent->srv.get() : nullptr);
-		solarState.ping = 0;
-		Dispatch(SeedMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarBuffers.source[solarState.ping]->uav.get());
-	}
-	if (skyState.building) {
+	if (hasEmitter && solarIters > 0) {
+		BindMidInput(MidSlots::kMediumSrv, solarMedium[level]->srv.get());
+		BindMidInput(MidSlots::kParentSrv, level > 0 ? solarParent[level - 1]->srv.get() : nullptr);
+		if (st.needSeedSolar) {
+			Dispatch(SeedMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarSource[level]->uav.get());
+			st.needSeedSolar = false;
+			st.solarIterCount = 0;
+		}
+		for (UINT i = 0; i < solarIters; ++i) {
+			const bool isLast = (i + 1u == solarIters);
+			solve.extrapolate = st.solarIterCount & 1u;
+			solveConstants->Update(solve);
+			BindMidInput(MidSlots::kPreviousSrv, solarSource[level]->srv.get());
+			DispatchSweepPair(solarFlight->uav.get(), SweepMidNonHoriz, SweepMidHoriz, Width / 4);
+			BindMidInput(MidSlots::kFlightSrv, solarFlight->srv.get());
+			if (isLast) {
+				BindMidInput(MidSlots::kParentSrv, nullptr);
+				auto* atlas = radiance->uav.get();
+				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
+				auto* parentOut = (level + 1u < Levels) ? solarParent[level]->uav.get() : nullptr;
+				Dispatch(PublishMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kParentUav, parentOut);
+				atlas = nullptr;
+				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
+				if (level > 0)
+					BindMidInput(MidSlots::kParentSrv, solarParent[level - 1]->srv.get());
+			}
+			Dispatch(ScatterMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarSourceScratch->uav.get());
+			BindMidInput(MidSlots::kFlightSrv, nullptr);
+			solarSource[level].swap(solarSourceScratch);
+			++st.solarIterCount;
+		}
+		BindMidInput(MidSlots::kPreviousSrv, nullptr);
 		BindMidInput(MidSlots::kMediumSrv, nullptr);
-		BindMidInput(MidSlots::kParentSrv, level ? skyBuffers.parent->srv.get() : nullptr);
-		skyState.ping = 0;
-		Dispatch(SeedMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skyBuffers.source[skyState.ping]->uav.get());
-	}
-}
-
-void MiddleTransport::StepSolarIterations(UINT startIteration)
-{
-	constexpr UINT groupsXY = Width / 4;
-	constexpr UINT groupsZ = Height / 4;
-
-	BindMidInput(MidSlots::kMediumSrv, solarBuffers.medium->srv.get());
-	BindMidInput(MidSlots::kParentSrv, level ? solarBuffers.parent->srv.get() : nullptr);
-	for (UINT i = 0; i < IterationsPerFrame; ++i) {
-		BindMidInput(MidSlots::kPreviousSrv, solarBuffers.source[solarState.ping]->srv.get());
-		DispatchSweepPair(solarBuffers.flight->uav.get(), SweepMidNonHoriz, SweepMidHoriz, Width / 4);
-		BindMidInput(MidSlots::kFlightSrv, solarBuffers.flight->srv.get());
-		solve.extrapolate = (startIteration + i) % 2;
-		solveConstants->Update(solve);
-		Dispatch(ScatterMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarBuffers.source[1 - solarState.ping]->uav.get());
-		BindMidInput(MidSlots::kFlightSrv, nullptr);
-		solarState.ping = 1 - solarState.ping;
-	}
-}
-
-void MiddleTransport::StepSkyIterations(UINT startIteration)
-{
-	constexpr UINT skyGroupsXY = SkyWidth / 4;
-	constexpr UINT skyGroupsZ = SkyHeight / 4;
-	constexpr UINT framesPerLevel = Iterations / IterationsPerFrame;
-
-	const UINT targetSky = level == 0 ? SkyIterationsRoot : SkyIterationsChild;
-	const UINT frameIndex = startIteration / IterationsPerFrame;
-	UINT skySteps = 0;
-	UINT skyStart = 0;
-	if (targetSky >= framesPerLevel) {
-		skySteps = targetSky / framesPerLevel;
-		skyStart = frameIndex * skySteps;
-	} else {
-		const UINT stride = framesPerLevel / targetSky;
-		if (frameIndex % stride != 0u)
-			return;
-		skySteps = 1u;
-		skyStart = frameIndex / stride;
-	}
-
-	BindMidInput(MidSlots::kMediumSrv, skyBuffers.medium->srv.get());
-	BindMidInput(MidSlots::kParentSrv, level ? skyBuffers.parent->srv.get() : nullptr);
-	BindMidInput(MidSlots::kSkyBoundarySrv, skyBoundary->srv.get());
-	for (UINT i = 0; i < skySteps; ++i) {
-		BindMidInput(MidSlots::kPreviousSrv, skyBuffers.source[skyState.ping]->srv.get());
-		DispatchSweepPair(skyBuffers.flight->uav.get(), SweepMidSkyNonHoriz, SweepMidSkyHoriz, SkyWidth / 4);
-		BindMidInput(MidSlots::kFlightSrv, skyBuffers.flight->srv.get());
-		solve.extrapolate = (skyStart + i) % 2;
-		solveConstants->Update(solve);
-		Dispatch(ScatterMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skyBuffers.source[1 - skyState.ping]->uav.get());
-		BindMidInput(MidSlots::kFlightSrv, nullptr);
-		skyState.ping = 1 - skyState.ping;
-	}
-	BindMidInput(MidSlots::kSkyBoundarySrv, nullptr);
-}
-
-void MiddleTransport::PublishLevel(Field& field)
-{
-	auto* context = globals::d3d::context;
-	if (solarState.building) {
-		constexpr UINT groupsXY = Width / 4;
-		constexpr UINT groupsZ = Height / 4;
-
-		BindMidInput(MidSlots::kMediumSrv, solarBuffers.medium->srv.get());
-		BindMidInput(MidSlots::kParentSrv, level ? solarBuffers.parent->srv.get() : nullptr);
-		BindMidInput(MidSlots::kPreviousSrv, solarBuffers.source[solarState.ping]->srv.get());
-		DispatchSweepPair(solarBuffers.flight->uav.get(), SweepMidNonHoriz, SweepMidHoriz, Width / 4);
-		BindMidInput(MidSlots::kFlightSrv, solarBuffers.flight->srv.get());
 		BindMidInput(MidSlots::kParentSrv, nullptr);
-		auto* atlas = field.radiance->uav.get();
-		context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-		Dispatch(PublishMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kParentUav, solarBuffers.parent->uav.get());
-		atlas = nullptr;
-		context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-		BindMidInput(MidSlots::kFlightSrv, nullptr);
 	}
-	if (skyState.building) {
-		constexpr UINT skyGroupsXY = SkyWidth / 4;
-		constexpr UINT skyGroupsZ = SkyHeight / 4;
 
-		BindMidInput(MidSlots::kMediumSrv, skyBuffers.medium->srv.get());
-		BindMidInput(MidSlots::kParentSrv, level ? skyBuffers.parent->srv.get() : nullptr);
+	if (hasSky && skyIters > 0) {
+		BindMidInput(MidSlots::kMediumSrv, skyMedium[level]->srv.get());
+		BindMidInput(MidSlots::kParentSrv, level > 0 ? skyParent[level - 1]->srv.get() : nullptr);
 		BindMidInput(MidSlots::kSkyBoundarySrv, skyBoundary->srv.get());
-		BindMidInput(MidSlots::kPreviousSrv, skyBuffers.source[skyState.ping]->srv.get());
-		DispatchSweepPair(skyBuffers.flight->uav.get(), SweepMidSkyNonHoriz, SweepMidSkyHoriz, SkyWidth / 4);
-		BindMidInput(MidSlots::kFlightSrv, skyBuffers.flight->srv.get());
-		BindMidInput(MidSlots::kParentSrv, nullptr);
-		auto* atlas = field.sky->uav.get();
-		context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-		Dispatch(PublishMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kParentUav, skyBuffers.parent->uav.get());
-		atlas = nullptr;
-		context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-		BindMidInput(MidSlots::kFlightSrv, nullptr);
+		if (st.needSeedSky) {
+			Dispatch(SeedMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skySource[level]->uav.get());
+			st.needSeedSky = false;
+			st.skyIterCount = 0;
+		}
+		for (UINT i = 0; i < skyIters; ++i) {
+			const bool isLast = (i + 1u == skyIters);
+			solve.extrapolate = st.skyIterCount & 1u;
+			solveConstants->Update(solve);
+			BindMidInput(MidSlots::kPreviousSrv, skySource[level]->srv.get());
+			DispatchSweepPair(skyFlight->uav.get(), SweepMidSkyNonHoriz, SweepMidSkyHoriz, SkyWidth / 4);
+			BindMidInput(MidSlots::kFlightSrv, skyFlight->srv.get());
+			if (isLast) {
+				BindMidInput(MidSlots::kParentSrv, nullptr);
+				auto* atlas = sky->uav.get();
+				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
+				auto* parentOut = (level + 1u < Levels) ? skyParent[level]->uav.get() : nullptr;
+				Dispatch(PublishMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kParentUav, parentOut);
+				atlas = nullptr;
+				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
+				if (level > 0)
+					BindMidInput(MidSlots::kParentSrv, skyParent[level - 1]->srv.get());
+			}
+			Dispatch(ScatterMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skySourceScratch->uav.get());
+			BindMidInput(MidSlots::kFlightSrv, nullptr);
+			skySource[level].swap(skySourceScratch);
+			++st.skyIterCount;
+		}
+		BindMidInput(MidSlots::kPreviousSrv, nullptr);
 		BindMidInput(MidSlots::kSkyBoundarySrv, nullptr);
+		BindMidInput(MidSlots::kMediumSrv, nullptr);
+		BindMidInput(MidSlots::kParentSrv, nullptr);
 	}
-}
-
-void MiddleTransport::CommitField()
-{
-	if (levelStage == LevelStage::Finish) {
-		skyResponse.ClearPreview(solveSkyVersion);
-		skyResponse.FinishCapture(*fields[buildingField].layout, *skyBoundary, solveMedium);
-	}
-	current = buildingField;
-	solarState.publishedLevels = std::exchange(solarState.readyLevels, 0u);
-	skyState.publishedLevels = std::exchange(skyState.readyLevels, 0u);
 }
 
 void MiddleTransport::Update(const float4& phase, float albedo, const float3& direction, float sunExtinction, float viewExtinction,
@@ -379,6 +307,8 @@ void MiddleTransport::Update(const float4& phase, float albedo, const float3& di
 		Invalidate();
 		return;
 	}
+	if (allocationFailed)
+		return;
 	for (const auto& program : programs)
 		if (!program)
 			return;
@@ -386,41 +316,11 @@ void MiddleTransport::Update(const float4& phase, float albedo, const float3& di
 	if (!viewConstants)
 		return;
 	Unbind();
+
 	if (!hasEmitter)
-		solarState.Disable();
-	if (!hasSky) {
-		skyState.Disable();
-		skyResponse.Reset();
-	}
-	if (blendFrames)
-		--blendFrames;
-	if (rootBlendFrames)
-		--rootBlendFrames;
-
-	const bool refreshNow = refresh.Observe(phase, albedo, direction, sunExtinction, viewExtinction, mediumCut);
-	refreshPending |= refreshNow;
-	if (hasSky && skyState.publishedLevels == Levels) {
-		const CloudSkyResponse::Solver shaders{ programs[BuildMidSkyBoundary].get(), programs[SeedMidSky].get(), programs[SweepMidSkyNonHoriz].get(),
-			programs[SweepMidSkyHoriz].get(), programs[ScatterMidSky].get(), programs[PublishMidSky].get(), publishSkyBasis.get() };
-		skyResponse.Update(shaders, medium, { phase.y, phase.z }, refreshNow, *fields[current].sky, nullptr);
-	}
-	const auto buildIndex = [&] { return solarState.publishedLevels || skyState.publishedLevels ? 1 - current : current; };
-	const bool addedChannel = (hasEmitter && !solarState.building) || (hasSky && !skyState.building);
-	const bool solving = level > 0 || levelStage != LevelStage::Begin;
-	if ((refreshPending && !fastRoot) || (solving && (addedChannel || buildingField != buildIndex()))) {
-		if (blendFrames && (solarState.readyLevels || skyState.readyLevels))
-			return;
-		if ((solarState.readyLevels || skyState.readyLevels) && !solarState.publishedLevels && !skyState.publishedLevels)
-			CommitField();
-		solarState.readyLevels = skyState.readyLevels = 0;
-		level = 0;
-		levelStage = LevelStage::Begin;
-		fastRoot = std::exchange(refreshPending, false);
-	}
-
-	auto* context = globals::d3d::context;
-	auto* solveCb = solveConstants->CB();
-	context->CSSetConstantBuffers(MidSlots::kSolveCb, 1, &solveCb);
+		publishedSolarLevels = 0;
+	if (!hasSky)
+		publishedSkyLevels = 0;
 
 	const float2 meanKey{ phase.y, phase.z };
 	if (meanKey.x != skyMeanKey.x || meanKey.y != skyMeanKey.y) {
@@ -428,56 +328,114 @@ void MiddleTransport::Update(const float4& phase, float albedo, const float3& di
 		skyMeanKey = meanKey;
 	}
 
-	if (level == 0 && levelStage == LevelStage::Begin) {
-		buildingField = buildIndex();
-		solveMedium = medium;
-		reuseSkyLayout = skyState.publishedLevels == Levels && skyResponse.Matches(medium, meanKey);
-	}
-	if (!solveMedium.Matches(medium))
-		solveMedium.stable = false;
-	Field& field = fields[buildingField];
-	switch (levelStage) {
-	case LevelStage::Begin:
-		BeginLevel(field, phase, albedo, direction, sunExtinction, viewExtinction, hasEmitter, hasSky);
-		iteration = 0;
-		levelStage = LevelStage::Iterate;
-		break;
-	case LevelStage::Iterate:
-		BindMidInput(MidSlots::kGridSrv, field.layout->srv.get());
-		if (solarState.building)
-			StepSolarIterations(iteration);
-		if (skyState.building)
-			StepSkyIterations(iteration);
-		iteration += IterationsPerFrame;
-		if (iteration >= Iterations)
-			levelStage = LevelStage::Publish;
-		break;
-	case LevelStage::Publish:
-		BindMidInput(MidSlots::kGridSrv, field.layout->srv.get());
-		PublishLevel(field);
-		if (level == 0 && fastRoot)
-			rootBlendFrames = BlendFrames;
-		solarState.readyLevels = solarState.building ? level + 1 : 0u;
-		skyState.readyLevels = skyState.building ? level + 1 : 0u;
-		blendFrames = fastRoot && level + 1 == Levels ? RefreshDetailBlendFrames : BlendFrames;
-		levelStage = ++level == Levels ? LevelStage::Finish : LevelStage::Begin;
-		break;
-	case LevelStage::Finish:
-		if (!blendFrames) {
-			CommitField();
-			level = 0;
-			levelStage = LevelStage::Begin;
-			fastRoot = false;
+	const std::array<float, 3> solveDir = hasEmitter ? std::array<float, 3>{ direction.x, direction.y, direction.z } : std::array<float, 3>{ 0.f, 0.f, 1.f };
+	solve.angular = WeatherAngular::MakeOperator(phase.y, phase.z, phase.w, albedo, solveDir);
+	solve.sunScale = sunExtinction / std::max(viewExtinction, 1.e-8f);
+
+	auto* context = globals::d3d::context;
+	auto* solveCb = solveConstants->CB();
+	context->CSSetConstantBuffers(MidSlots::kSolveCb, 1, &solveCb);
+
+	const auto relChanged = [](float a, float b) {
+		return std::abs(a - b) > 0.02f * std::max({ std::abs(a), std::abs(b), 0.01f });
+	};
+	const float sunDot = hasValidHistory ? lastSunDir.Dot(direction) : -1.f;
+	const bool lightCut = sunDot < CloudTransportRefresh::EmitterCutCosine || hasEmitter != hadEmitter;
+	const bool sunBigJump = hasEmitter && lightCut;
+	const bool resetSky = hasSky && (!hadSky || lightCut);
+	const bool sunSmallMove = hasEmitter && hasValidHistory && sunDot < CloudTransportRefresh::EmitterRefreshCosine;
+	const bool opticsChanged = !hasValidHistory ||
+	                           std::abs(albedo - lastAlbedo) > 0.005f ||
+	                           relChanged(phase.y, lastPhase.y) || relChanged(phase.z, lastPhase.z) || relChanged(phase.w, lastPhase.w) ||
+	                           relChanged(sunExtinction, lastSunExt) || relChanged(viewExtinction, lastViewExt);
+	const bool mediumChanged = !hasValidHistory || mediumCut || medium.revision != lastRevision || !medium.stable;
+
+	bool anyGridMoved = !hasValidHistory;
+	for (UINT i = 0; i < Levels; ++i) {
+		auto& st = levels[i];
+		const int cx = static_cast<int>(std::round(medium.receiver.x / kMidLevelStepXY[i]));
+		const int cy = static_cast<int>(std::round(medium.receiver.y / kMidLevelStepXY[i]));
+		const bool moved = !st.initialized || cx != st.cellX || cy != st.cellY;
+		if (moved || mediumChanged) {
+			st.cellX = cx;
+			st.cellY = cy;
+			st.needWater = true;
+			st.needInject = true;
+			if (moved || !st.initialized || mediumCut) {
+				st.needSeedSolar = true;
+				st.needSeedSky = true;
+			}
+			st.solarConverge = std::max(st.solarConverge, !st.initialized ? 6u : (moved ? 4u : 2u));
+			st.skyConverge = std::max(st.skyConverge, !st.initialized ? 4u : (moved ? 3u : 2u));
+			anyGridMoved = true;
 		}
-		break;
+		// SampleMidWater stores atmospheric transmission and low-cloud shadows.
+		// Reinjection alone would still use the previous sun at a time jump.
+		if (sunBigJump || sunSmallMove || opticsChanged || resetSky)
+			st.needWater = true;
+		st.needSeedSolar |= sunBigJump;
+		if (resetSky) {
+			st.needSeedSky = true;
+			st.skyConverge = std::max(st.skyConverge, 4u);
+		}
+		if (sunBigJump || opticsChanged) {
+			st.needInject = true;
+			st.solarConverge = std::max(st.solarConverge, sunBigJump ? 5u : 2u);
+			st.skyConverge = std::max(st.skyConverge, 2u);
+		} else if (sunSmallMove) {
+			st.needInject = true;
+			st.solarConverge = std::max(st.solarConverge, 1u);
+		}
 	}
 
-	// Clean up solve-only SRVs & CB.
+	// Update layout texture when needed (tiny 1-thread dispatch).
+	if (anyGridMoved || !hasValidHistory)
+		Dispatch(SelectMidGrid, 1, 1, 1, MidSlots::kGridOrDepthUav, layout->uav.get());
+
+	BindMidInput(MidSlots::kGridSrv, layout->srv.get());
+	if (hasSky)
+		Dispatch(BuildMidSkyBoundary, 1, 1, 1, MidSlots::kFlightOrBoundaryUav, skyBoundary->uav.get());
+
+	// Publish all dirty levels in parent order, then maintain one level per frame.
+	const UINT roundRobin = frameTick % Levels;
+	for (UINT i = 0; i < Levels; ++i) {
+		auto& st = levels[i];
+		const bool active = st.needWater || st.needInject || (hasEmitter && st.solarConverge > 0) || (hasSky && st.skyConverge > 0) || (i == roundRobin) ||
+		                    (hasEmitter && publishedSolarLevels <= i) || (hasSky && publishedSkyLevels <= i);
+		if (!active)
+			continue;
+		const UINT sIters = hasEmitter ? (st.solarConverge > 0 ? std::min(st.solarConverge, 3u) : 1u) : 0u;
+		const UINT kIters = hasSky ? (st.skyConverge > 0 ? std::min(st.skyConverge, 2u) : 1u) : 0u;
+		RunLevel(i, hasEmitter, hasSky, sIters, kIters);
+		st.initialized = true;
+		st.solarConverge = st.solarConverge > sIters ? st.solarConverge - sIters : 0u;
+		st.skyConverge = st.skyConverge > kIters ? st.skyConverge - kIters : 0u;
+		if (hasEmitter)
+			publishedSolarLevels = std::max(publishedSolarLevels, i + 1u);
+		if (hasSky)
+			publishedSkyLevels = std::max(publishedSkyLevels, i + 1u);
+	}
+
 	constexpr UINT kSolveSrvCount = MidSlots::kParentSrv - MidSlots::kWaterExtSrv + 1;
 	ID3D11ShaderResourceView* nullSrvs[kSolveSrvCount] = {};
 	context->CSSetShaderResources(MidSlots::kWaterExtSrv, kSolveSrvCount, nullSrvs);
 	solveCb = nullptr;
 	context->CSSetConstantBuffers(MidSlots::kSolveCb, 1, &solveCb);
+
+	// Track the values baked into the field. Small per-frame changes must accumulate.
+	if (!hasEmitter || lightCut || sunSmallMove || opticsChanged)
+		lastSunDir = direction;
+	if (opticsChanged) {
+		lastAlbedo = albedo;
+		lastPhase = phase;
+		lastSunExt = sunExtinction;
+		lastViewExt = viewExtinction;
+	}
+	lastRevision = medium.revision;
+	hadEmitter = hasEmitter;
+	hadSky = hasSky;
+	hasValidHistory = true;
+	++frameTick;
 }
 
 void MiddleTransport::Bind() const
@@ -485,52 +443,32 @@ void MiddleTransport::Bind() const
 	if (!viewConstants)
 		return;
 	auto* context = globals::d3d::context;
-	const UINT ready = std::max(solarState.readyLevels, skyState.readyLevels);
-	const bool havePrevious = solarState.publishedLevels > 0 || skyState.publishedLevels > 0;
-	const bool incomingVisible = ready && (!havePrevious || fastRoot || ready == Levels);
-	const UINT incoming = incomingVisible ? buildingField : current;
-	const auto smooth = [](UINT frames, UINT duration) {
-		const float t = 1.f - static_cast<float>(frames) / duration;
-		return t * t * (3.f - 2.f * t);
-	};
-	const float blend = smooth(blendFrames, fastRoot && ready == Levels ? RefreshDetailBlendFrames : BlendFrames);
-	const bool rootUpdate = fastRoot && incomingVisible && havePrevious;
-	const bool blendGenerations = incomingVisible && (havePrevious || ready == 1);
-	auto* skyPreview = skyResponse.Preview();
 	const ViewCB view{
-		.currentLevels = incomingVisible ? solarState.readyLevels : solarState.publishedLevels,
-		.previousLevels = blendGenerations ? solarState.publishedLevels : 0u,
-		.blend = rootUpdate && ready < Levels ? 0.f : blendGenerations ? blend :
-		                                                                 1.f,
+		.currentLevels = publishedSolarLevels,
+		.previousLevels = 0u,
+		.blend = 1.f,
 		.skyBroadMean = skyBroadMean,
-		.skyCurrentLevels = incomingVisible ? skyState.readyLevels : skyState.publishedLevels,
-		.skyPreviousLevels = blendGenerations ? skyState.publishedLevels : 0u,
-		.detailFade = incomingVisible && !havePrevious && ready > 1 ? 1.f - blend : 0.f,
-		// The root can overestimate illumination inside a thin cloud. Keep
-		// most of the old fine-scale lighting until the new fine field is ready.
-		.rootBlend = rootUpdate ? 0.4f * smooth(rootBlendFrames, BlendFrames) : 0.f,
-		.preview = { skyPreview ? 1.f : 0.f, 0.f, 0.f, 0.f },
+		.skyCurrentLevels = publishedSkyLevels,
+		.skyPreviousLevels = 0u,
+		.detailFade = 0.f,
+		.rootBlend = 0.f,
+		.preview = { 0.f, 0.f, 0.f, 0.f },
 	};
 	viewConstants->Update(view);
 	auto* viewCb = viewConstants->CB();
 	context->CSSetConstantBuffers(MidSlots::kViewCb, 1, &viewCb);
 
 	std::array<ID3D11ShaderResourceView*, MidSlots::kViewCount> srvs{
-		fields[incoming].layout->srv.get(),
-		fields[incoming].radiance->srv.get(),
-		fields[current].layout->srv.get(),
-		fields[current].radiance->srv.get(),
-		fields[incoming].sky->srv.get(),
-		fields[current].sky->srv.get(),
-		fields[incoming].solarDepth->srv.get(),
+		layout->srv.get(),
+		radiance->srv.get(),
+		layout->srv.get(),
+		radiance->srv.get(),
+		sky->srv.get(),
+		sky->srv.get(),
+		solarDepth->srv.get(),
 	};
-	if (skyPreview) {
-		srvs[5] = skyPreview;
-		if (!incomingVisible)
-			srvs[4] = skyPreview;
-	}
 	context->CSSetShaderResources(MidSlots::kViewBaseSrv, MidSlots::kViewCount, srvs.data());
-	auto* prevDepth = fields[current].solarDepth->srv.get();
+	auto* prevDepth = solarDepth->srv.get();
 	context->CSSetShaderResources(MidSlots::kViewPrevDepthSrv, 1, &prevDepth);
 }
 

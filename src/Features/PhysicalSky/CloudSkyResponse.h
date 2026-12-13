@@ -37,7 +37,12 @@ public:
 		const Texture3D& publishedSky, ID3D11Buffer* normalSolve);
 	void ClearPreview(uint64_t exactVersion);
 	uint64_t Version() const { return skyVersion; }
-	ID3D11ShaderResourceView* Preview() const { return previewVisible ? preview->srv.get() : nullptr; }
+	ID3D11ShaderResourceView* Preview() const
+	{
+		// Fit and mix run before the view dispatch. A rejected fit leaves
+		// the copied or previously mixed sky in place while readback is pending.
+		return previewVisible || fitPending ? preview->srv.get() : nullptr;
+	}
 
 private:
 	static constexpr UINT BasisCount = 8;

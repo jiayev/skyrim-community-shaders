@@ -46,6 +46,7 @@ public:
 	bool Update(const CloudNoiseSettings& settings, ID3D11ShaderResourceView* adjustment);
 	void DrawSettings(CloudNoiseSettings& settings);
 	ID3D11ShaderResourceView* Shape() const { return shape ? shape->srv.get() : nullptr; }
+	ID3D11ShaderResourceView* Parent() const { return parent ? parent->srv.get() : nullptr; }
 	ID3D11ShaderResourceView* Adjustment() const { return adjustment ? adjustment->srv.get() : nullptr; }
 
 private:
@@ -67,7 +68,7 @@ private:
 	bool valid = false;
 	uint32_t nextSlice = 0;
 	eastl::unique_ptr<ConstantBuffer> parameters;
-	eastl::unique_ptr<Texture3D> shape, pendingShape;
+	eastl::unique_ptr<Texture3D> shape, pendingShape, parent, pendingParent;
 	eastl::unique_ptr<Texture2D> adjustment, pendingAdjustment;
 	winrt::com_ptr<ID3D11ShaderResourceView> generatedSource, pendingSource;
 	winrt::com_ptr<ID3D11ComputeShader> shapeProgram, adjustmentProgram, adjustmentMipProgram;

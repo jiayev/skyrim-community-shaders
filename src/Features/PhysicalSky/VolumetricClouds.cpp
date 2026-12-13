@@ -283,6 +283,7 @@ namespace
 		constexpr UINT kStormMotion = 58;
 		constexpr UINT kCubeStormMotion = 59;
 		constexpr UINT kShadowMean = 69;
+		constexpr UINT kCumulusMaterial = 74;  // Cumulus material followed by the parent PW texture
 		constexpr UINT kVoxelNoise = 76;
 		constexpr UINT kWeatherColumns = 86;
 		constexpr UINT kUpperTiles = 87;
@@ -392,6 +393,11 @@ float2 CloudWindSettings::VelocityShear() const
 	return CloudVelocity(highVelocity) - CloudVelocity(lowVelocity);
 }
 
+float2 CloudWindSettings::LowVelocity() const
+{
+	return CloudVelocity(lowVelocity);
+}
+
 CloudWindSettings CloudWindSettings::Interpolate(const CloudWindSettings& from, const CloudWindSettings& to, float weight)
 {
 	const float blend = CloudUnitParameter(weight);
@@ -412,11 +418,11 @@ float2 LowCloudSettings::GetLayerRangeKm(bool storm) const
 	return { base * .001f, (base + (storm ? 9700.f : 5700.f)) * .001f };
 }
 
-float2 LowCloudSettings::GetAltitudeRangeKm() const
+float2 LowCloudSettings::GetAltitudeRangeKm(float cumulusBaseAllowanceKm) const
 {
 	const auto ordinary = GetLayerRangeKm(false);
 	const auto storm = GetLayerRangeKm(true);
-	return { std::min(ordinary.x, storm.x), std::max(ordinary.y, storm.y) };
+	return { std::min(ordinary.x - cumulusBaseAllowanceKm, storm.x), std::max(ordinary.y, storm.y) };
 }
 
 float LowCloudSettings::GetShadowBottomKm(float bottomKm, float rangeKm, uint32_t resolution, float2 cameraXY, float radiusKm) const
@@ -882,8 +888,14 @@ void PhysicalSky::CompileVolumetricShaders()
 	auto cachedColumns = selectedColumns;
 	cachedColumns.emplace_back("WEATHER_COLUMN_CACHE", "");
 	shaders.Add(weatherViewShaders.columnsCached, weatherPath, cachedColumns);
+	auto fastColumns = cachedColumns;
+	fastColumns.emplace_back("WEATHER_CUMULUS_FAST", "");
+	shaders.Add(weatherViewShaders.columnsCachedFast, weatherPath, std::move(fastColumns));
 	auto guidedColumns = cachedColumns;
 	guidedColumns.emplace_back("WEATHER_VIEW_GUIDED", "");
+	auto cumulusView = cachedColumns;
+	cumulusView.emplace_back("WEATHER_CUMULUS_QUALITY", "");
+	shaders.Add(weatherViewShaders.cumulusQuality, weatherPath, std::move(cumulusView));
 	shaders.Add(weatherViewShaders.columnsGuided, weatherPath, std::move(guidedColumns));
 	cachedColumns.emplace_back("WEATHER_VIEW_GUIDE_PASSES", "");
 	shaders.Add(weatherViewShaders.buildGuide, weatherPath, cachedColumns, "buildWeatherViewGuide");
@@ -946,7 +958,8 @@ bool PhysicalSky::UpdateWeatherCloudBounds(const VolumetricCloudCB& a_cloudData)
 void PhysicalSky::RenderCloudCrossSection()
 {
 	auto* weather = weatherMap.Weather();
-	if (!texCloudCrossSection || !csCloudCrossSection || !cloudCrossSectionCB || !weather || !weatherCurlSrv || !weatherWorleySrv || !weatherProfilesSrv)
+	if (!texCloudCrossSection || !csCloudCrossSection || !cloudCrossSectionCB || !weather || !weatherCurlSrv || !weatherWorleySrv || !weatherProfilesSrv ||
+		!baseShapeNoiseSrv || !cloudProfileLutSrv || !cloudAdjustmentLutSrv)
 		return;
 
 	const auto& low = VisibleLow();
@@ -957,8 +970,11 @@ void PhysicalSky::RenderCloudCrossSection()
 	const auto camera = globals::game::frameBufferCached.GetCameraPosAdjust();
 	const float2 cameraMeters{ camera.x * Util::Units::GAME_UNIT_TO_M, camera.y * Util::Units::GAME_UNIT_TO_M };
 
-	const auto range = low.GetAltitudeRangeKm();
+	const auto range = low.GetAltitudeRangeKm(weatherMap.CumulusBaseAllowanceKm());
 	auto* detailNoise = low.nvdfDetail > 0.f ? voxelCloudManager.Noise() : nullptr;
+	const std::array cumulusInputs{ weatherMap.BodyMaterial(), CumulusParentNoise() };
+	auto* shapeNoise = baseShapeNoiseSrv.get();
+	const std::array verticalLuts{ cloudProfileLutSrv.get(), cloudAdjustmentLutSrv.get() };
 	const CloudCrossSectionCB data{
 		.field = { 1.f / spanX, 1.f / spanY, range.x * 1000.f, range.y * 1000.f },
 		.cameraSpan = { cameraMeters.x, cameraMeters.y, spanX, spanY },
@@ -989,6 +1005,9 @@ void PhysicalSky::RenderCloudCrossSection()
 	auto* transport = convectiveTransportSrv.get();
 	context->CSSetShaderResources(Slots::kConvectiveTransport, 1, &transport);
 	context->CSSetShaderResources(Slots::kVoxelNoise, 1, &detailNoise);
+	context->CSSetShaderResources(4, 1, &shapeNoise);
+	context->CSSetShaderResources(11, 2, verticalLuts.data());
+	context->CSSetShaderResources(Slots::kCumulusMaterial, 2, cumulusInputs.data());
 	context->CSSetShaderResources(Slots::kWeatherShapeBase, 2, profiles);
 	auto* curl = weatherCurlSrv.get();
 	context->CSSetShaderResources(Slots::kWeatherCurl, 1, &curl);
@@ -1007,6 +1026,9 @@ void PhysicalSky::RenderCloudCrossSection()
 	context->CSSetShaderResources(Slots::kCloudBody, 1, nullSrvs);
 	context->CSSetShaderResources(Slots::kConvectiveTransport, 1, nullSrvs);
 	context->CSSetShaderResources(Slots::kVoxelNoise, 1, nullSrvs);
+	context->CSSetShaderResources(4, 1, nullSrvs);
+	context->CSSetShaderResources(11, 2, nullSrvs);
+	context->CSSetShaderResources(Slots::kCumulusMaterial, 2, nullSrvs);
 	context->CSSetShaderResources(Slots::kWeatherShapeBase, 2, nullSrvs);
 	context->CSSetShaderResources(Slots::kWeatherCurl, 1, nullSrvs);
 	context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
@@ -1186,7 +1208,7 @@ PhysicalSky::VolumetricCloudCB PhysicalSky::BuildVolumetricCloudCB(const float3&
 	};
 	const float2 noiseWindOffset = toGameOffset(volWind.lowOffset);
 	const float2 windDelta = toGameDelta(volWind.lowOffset, previousWind.lowOffset);
-	const float2 lowAltitudeRange = low.GetAltitudeRangeKm();
+	const float2 lowAltitudeRange = low.GetAltitudeRangeKm(weatherMap.CumulusBaseAllowanceKm());
 	const float lowCloudBaseKm = lowAltitudeRange.x;
 	const float lowCloudTopKm = lowAltitudeRange.y;
 	const float cloudCurvatureRadius = KilometersToGameUnits(2.f * settings.cloudLayer.curvatureRadius);
@@ -1353,7 +1375,7 @@ PhysicalSky::WeatherLightPlan PhysicalSky::PlanWeatherLightUpdate(VolumetricClou
 		const bool rebuildGrid = !weatherLightValid || !volMainHistoryValid || nextGrid.w != weatherLightGrid.w || scroll > 2.5f * tile ||
 		                         std::abs(weatherLightAltitudes.x - a_cloudData.lowCloudBaseAltitude) > sliceHeight ||
 		                         std::abs(weatherLightAltitudes.y - a_cloudData.lowCloudTopAltitude) > sliceHeight;
-		plan.rebuildAmbient = a_updateAmbient && (rebuildGrid || !weatherAmbientValid);
+		plan.rebuildAmbient = a_updateAmbient && (rebuildGrid || !weatherAmbientValid || !a_cloudData.historyValid);
 		plan.rebuildSun = rebuildGrid || plan.rebuildAmbient || solarShift;
 		plan.reprojectSun = !plan.rebuildSun && scroll > 0.5f * tile;
 		weatherLightGrid = nextGrid;
@@ -1598,7 +1620,7 @@ std::array<ID3D11ShaderResourceView*, 2> PhysicalSky::UpdateWeatherSunColumns(co
 	}
 
 	constexpr float toMetres = Util::Units::GAME_UNIT_TO_M;
-	constexpr float maxSolarShiftCos = 0.9999905f;  // 0.25 degrees
+	constexpr float maxSolarShiftCos = CloudTransportRefresh::EmitterRefreshCosine;
 	const auto light = a_cloudData.dirlightDir;
 	const auto& frame = globals::game::frameBufferCached;
 	const auto camera = frame.GetCameraPosAdjust();
@@ -1608,18 +1630,17 @@ std::array<ID3D11ShaderResourceView*, 2> PhysicalSky::UpdateWeatherSunColumns(co
 	const auto aligned = [&](const WeatherSunColumnData& data) {
 		return light.Dot({ data.direction.x, data.direction.y, data.direction.z }) >= maxSolarShiftCos;
 	};
-	if (!volMainHistoryValid || (shape - weatherSunColumnShape).Length() > kSunColumnSpacing ||
+	if (!a_cloudData.historyValid || (shape - weatherSunColumnShape).Length() > kSunColumnSpacing ||
 		weatherSunColumnFlags != a_cloudData.finiteCloudWeather) {
 		InvalidateWeatherSunColumns();
 	}
-	if (weatherSunColumnPublished.rowStride != 0 && !aligned(weatherSunColumnPublished)) {
-		weatherSunColumnPublished.rowStride = 0;
-		weatherSunColumnPublished.weight = 0.f;
-		weatherSunColumnBlendFrames = 0;
-	}
+	// Do not expose a different lighting approximation for a full checkerboard
+	// cycle after a time cut. Keep a valid prior for gradual solar drift.
+	const bool hasPrior = weatherSunColumnPublished.rowStride != 0;
+	const bool rebuild = !hasPrior || !aligned(weatherSunColumnPublished);
 	if (weatherSunColumnBlendFrames > 0)
 		--weatherSunColumnBlendFrames;
-	if (weatherSunColumnPhase != 0 && !aligned(weatherSunColumnPending))
+	if (rebuild || (weatherSunColumnPhase != 0 && !aligned(weatherSunColumnPending)))
 		weatherSunColumnPhase = 0;
 
 	if (weatherSunColumnPhase == 0) {
@@ -1655,7 +1676,7 @@ std::array<ID3D11ShaderResourceView*, 2> PhysicalSky::UpdateWeatherSunColumns(co
 			.across = project(across, kSunColumnWidth),
 			.up = project(up, kSunColumnHeight),
 			.direction = project(light, kSunColumnDepth, depthSpacing, sunwardBias),
-			.rowStride = kSunColumnRowBatches,
+			.rowStride = rebuild ? 1u : kSunColumnRowBatches,
 			.fineOrigin = { fineStart(across), fineStart(up) }
 		};
 	}
@@ -1676,33 +1697,34 @@ std::array<ID3D11ShaderResourceView*, 2> PhysicalSky::UpdateWeatherSunColumns(co
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	context->CSSetShader(shader, nullptr, 0);
 	globals::profiler->BeginPass("PhysicalSky::WeatherSunColumns");
-	context->Dispatch((kSunColumnWidth + kSunColumnFineWidth) / 16u, kSunColumnHeight / (2u * kSunColumnRowBatches), 1u);
+	context->Dispatch((kSunColumnWidth + kSunColumnFineWidth) / 16u, kSunColumnHeight / (2u * pending.rowStride), 1u);
 	globals::profiler->EndPass();
 	output = nullptr;
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 
 	// Publish only after all rows are ready. The texture and basis move together.
-	if (++weatherSunColumnPhase == kSunColumnRowBatches) {
+	if (++weatherSunColumnPhase == pending.rowStride) {
 		weatherSunColumnPhase = 0;
-		const bool blend = weatherSunColumnPublished.rowStride != 0 && std::abs(light.z) < 0.22f;
+		const auto& previous = weatherSunColumnPublished;
+		const bool blend = hasPrior && (previous.across != weatherSunColumnPending.across ||
+										   previous.up != weatherSunColumnPending.up ||
+										   previous.direction != weatherSunColumnPending.direction ||
+										   previous.fineOrigin != weatherSunColumnPending.fineOrigin);
 		weatherSunColumnBlendFrames = blend ? kSunColumnBlendFrames : 0u;
 		weatherSunColumnPrior = weatherSunColumnPublished;
 		weatherSunColumns.swap(weatherSunColumnsPrevious);
 		weatherSunColumns.swap(weatherSunColumnsNext);
-		weatherSunColumnPending.weight = weatherSunColumnPublished.weight;
+		weatherSunColumnPending.weight = 1.f;
 		weatherSunColumnPublished = weatherSunColumnPending;
 	}
-	if (weatherSunColumnPublished.rowStride != 0)
-		weatherSunColumnPublished.weight = std::min(1.f, weatherSunColumnPublished.weight + 1.f / 16.f);
 	WeatherSunColumnView view{ .current = positionInWind(weatherSunColumnPublished) };
 	if (weatherSunColumnBlendFrames > 0) {
 		const auto prior = positionInWind(weatherSunColumnPrior);
 		view.previousAcross = prior.across;
 		view.previousUp = prior.up;
 		view.previousDirection = prior.direction;
-		const float grazingWeight = std::clamp((0.22f - std::abs(light.z)) / 0.12f, 0.f, 1.f);
 		const float fade = float(weatherSunColumnBlendFrames) / kSunColumnBlendFrames;
-		view.previousFineAndWeight = { prior.fineOrigin.x, prior.fineOrigin.y, grazingWeight * fade * fade * (3.f - 2.f * fade), 0.f };
+		view.previousFineAndWeight = { prior.fineOrigin.x, prior.fineOrigin.y, fade * fade * (3.f - 2.f * fade), 0.f };
 	}
 	weatherSunColumnCB->Update(view);
 	return { weatherSunColumnBlendFrames > 0 ? weatherSunColumnsPrevious->srv.get() : nullptr,
@@ -1882,12 +1904,29 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 					c.weatherBaseDeltaMeters, c.cumulusExtinction, c.stratusExtinction, c.stormExtinction, c.baseHeightVariation,
 					c.weatherDetail.x, c.weatherDetail.z, c.weatherDetail.w, c.weatherFrequency.x, c.weatherFrequency.y,
 					c.columnOriginUV.x, c.columnOriginUV.y, c.columnFrequency.x, c.columnFrequency.y,
-					c.profileOriginUV.x, c.profileOriginUV.y, c.transportPhase, c.rayMarchRange });
+					c.profileOriginUV.x, c.profileOriginUV.y, c.transportPhase, c.rayMarchRange, c.regionalViewRange });
 			}
 			const float2 wind = middle ? float2{ c.middleWindAndFlags.x, c.middleWindAndFlags.y } : c.noiseWindOffset;
-			const auto& view = globals::game::frameBufferCached.GetCameraView();
-			const float3 forward = middle ? float3{ 0.f, 0.f, 1.f } : float3{ view._13, view._23, view._33 };
-			return CloudTransportMedium{ key, float3{ cameraPosition.x - wind.x, cameraPosition.y - wind.y, cameraPosition.z - c.bottomZ } * Util::Units::GAME_UNIT_TO_M, forward, weatherFadeStart < 0.0 };
+			const uint64_t materialKey = key;
+			key = 0;
+			if (!middle)
+				addFloats({ c.bottomZ, c.lowCloudBaseAltitude, c.lowCloudTopAltitude, c.cloudCurvatureRadius, c.rayMarchRange, c.regionalViewRange });
+			const float zMinM = (middle ? c.middleLayer.x : c.lowCloudBaseAltitude) * Util::Units::GAME_UNIT_TO_M;
+			const float lowTopGU = weatherMap.ColumnsOnly() ? std::min(c.lowCloudTopAltitude, c.weatherBaseTopAltitude) : c.lowCloudTopAltitude;
+			const float zMaxM = (middle ? c.middleLayer.y : lowTopGU) * Util::Units::GAME_UNIT_TO_M;
+			const float traceRadiusM = std::max(c.rayMarchRange, c.regionalViewRange) * Util::Units::GAME_UNIT_TO_M;
+			return CloudTransportMedium{
+				materialKey,
+				key,
+				float3{ cameraPosition.x - wind.x, cameraPosition.y - wind.y, cameraPosition.z - c.bottomZ } * Util::Units::GAME_UNIT_TO_M,
+				float3{ cameraPosition.x, cameraPosition.y, cameraPosition.z - c.bottomZ } * Util::Units::GAME_UNIT_TO_M,
+				wind,
+				c.cloudCurvatureRadius,
+				zMinM,
+				zMaxM,
+				traceRadiusM,
+				weatherFadeStart < 0.0
+			};
 		};
 		if (a_cloudData.middleLayer.z > 0.f && canTransport) {
 			globals::profiler->BeginPass("PhysicalSky::MiddleTransport");
@@ -1940,7 +1979,12 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		const bool canSelectColumns = weatherShader == weather.bounds.get() || weatherShader == weather.columns.get();
 		const bool chooseColumnShader = useWeatherBounds && canSelectColumns && a_columns &&
 		                                weather.columnsSelected && csWeatherViewArguments && weatherViewArguments;
-		auto* filteredColumns = chooseColumnShader && weather.columnsCached ? weatherMap.PrepareColumnViewFilter() : nullptr;
+		const bool performance = a_cloudData.usePerformanceCloudSteps != 0u;
+		const bool cumulusField = chooseColumnShader && weatherMap.ColumnsOnly() && weatherMap.Body() && a_cloudData.skipShapeNoise == 0u;
+		auto* cachedColumnShader = performance && cumulusField && weather.columnsCachedFast ?
+		                               weather.columnsCachedFast.get() :
+		                               weather.columnsCached.get();
+		auto* filteredColumns = chooseColumnShader && cachedColumnShader ? weatherMap.PrepareColumnViewFilter() : nullptr;
 		globals::profiler->BeginPass("PhysicalSky::VolumetricMainView");
 		if (stormVisible) {
 			auto* tilesOutput = texStormTiles->uav.get();
@@ -1954,11 +1998,6 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		// Ordinary pixels retain the small, storm-free shader even while a storm
 		// is visible. The two dispatches write disjoint pixels of the same outputs.
 		if (chooseColumnShader) {
-			auto* argsOutput = weatherViewArguments->uav.get();
-			context->CSSetUnorderedAccessViews(7, 1, &argsOutput, nullptr);
-			context->CSSetShader(csWeatherViewArguments.get(), nullptr, 0);
-			context->Dispatch(1, 1, 1);
-			context->CSSetUnorderedAccessViews(7, 1, nullUavs, nullptr);
 			constexpr UINT columnArgs = 3u * sizeof(UINT);
 			constexpr UINT columnGuideArgs = 6u * sizeof(UINT);
 			constexpr UINT guidedColumnArgs = 9u * sizeof(UINT);
@@ -1968,13 +2007,25 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 				context->CSSetShader(shader, nullptr, 0);
 				context->DispatchIndirect(weatherViewArguments->resource.get(), offset);
 			};
-			const bool useGuide = filteredColumns && weatherViewGuideRaw && weatherViewGuide && weather.buildGuide && weather.buildMixedGuide &&
-			                      weather.dilateGuide && weather.columnsGuided && weather.mixedGuided && a_cloudData.usePerformanceCloudSteps != 0u && !stormVisible;
+			const bool guideAvailable = filteredColumns && weatherViewGuideRaw && weatherViewGuide;
+			const bool qualityCumulus = !performance && cumulusField && filteredColumns && weather.cumulusQuality;
+			const bool useGuide = performance && !cumulusField && !stormVisible && guideAvailable &&
+			                      weather.buildGuide && weather.buildMixedGuide &&
+			                      weather.dilateGuide && weather.columnsGuided && weather.mixedGuided;
+			if (!qualityCumulus) {
+				auto* argsOutput = weatherViewArguments->uav.get();
+				context->CSSetUnorderedAccessViews(7, 1, &argsOutput, nullptr);
+				context->CSSetShader(csWeatherViewArguments.get(), nullptr, 0);
+				context->Dispatch(1, 1, 1);
+				context->CSSetUnorderedAccessViews(7, 1, nullUavs, nullptr);
+			}
 			if (filteredColumns)
 				context->CSSetShaderResources(Slots::kFilteredCloudColumns, 1, &filteredColumns);
-			if (useGuide) {
-				// The GPU selects one producer and one trace from the same
-				// profile-presence result. Both producers write the full guide.
+			if (qualityCumulus) {
+				// The body march uses world-space bounds and has no screen-tile inputs.
+				context->CSSetShader(weather.cumulusQuality.get(), nullptr, 0);
+				context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 3u) / 4u, 1);
+			} else if (useGuide) {
 				auto* guideTarget = weatherViewGuideRaw->uav.get();
 				context->CSSetUnorderedAccessViews(7, 1, &guideTarget, nullptr);
 				dispatch(weather.buildGuide.get(), columnGuideArgs);
@@ -1997,7 +2048,7 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 			} else {
 				dispatch(weatherShader, 0);
 				if (filteredColumns)
-					dispatch(weather.columnsCached.get(), columnArgs);
+					dispatch(cachedColumnShader, columnArgs);
 			}
 			if (filteredColumns)
 				context->CSSetShaderResources(Slots::kFilteredCloudColumns, 1, nullOutputs);
@@ -2246,6 +2297,7 @@ void PhysicalSky::UnbindVolumetricCloudPass(const std::array<ID3D11ShaderResourc
 	context->CSSetShaderResources(Slots::kWeatherSun, 1, nullSrvs);
 	context->CSSetShaderResources(Slots::kWeatherAmbientBoundary, 1, nullSrvs);
 	context->CSSetShaderResources(Slots::kWeatherAmbientRadiance, 1, nullSrvs);
+	context->CSSetShaderResources(Slots::kCumulusMaterial, 2, nullSrvs);
 	middleTransport.Unbind();
 	context->CSSetShaderResources(Slots::kMiddleGeoNear, 1, nullSrvs);
 	context->CSSetShaderResources(Slots::kUpperSunDepth, 1, nullSrvs);
@@ -2318,6 +2370,17 @@ void PhysicalSky::RenderVolumetricClouds(VolumetricCloudPass a_pass)
 
 	float4 ambientPhase{};
 	auto cloudData = BuildVolumetricCloudCB(cloudLightDir, frameDim, lowW, lowH, middleTextures, renderCirrus, voxelNoise, ambientPhase);
+	if (mainView && cloudData.historyValid) {
+		// A teleport can leave the fine columns entirely. Measure motion in
+		// the same advected frame as the cache, independent of camera rotation.
+		const auto camera = frameBuffer.GetCameraPosAdjust();
+		const float3 motion = (float3{ camera.x, camera.y, camera.z } - volHistoryCamera -
+								  float3{ cloudData.cloudWindDelta.x, cloudData.cloudWindDelta.y, 0.f }) *
+		                      Util::Units::GAME_UNIT_TO_M;
+		constexpr float fineRadius = 0.5f * kSunColumnFineWidth * kSunColumnFineSpacing;
+		if (motion.Dot(motion) > fineRadius * fineRadius || volHistoryLightDirection.Dot(cloudLightDir) < CloudTransportRefresh::EmitterCutCosine)
+			cloudData.historyValid = 0u;
+	}
 	const bool updateAmbient = cloudData.ambientStrength > 0.f;
 	const auto lightPlan = PlanWeatherLightUpdate(cloudData, cloudLightDir, mainView, updateAmbient);
 	volCloudCb->Update(cloudData);
@@ -2334,6 +2397,8 @@ void PhysicalSky::RenderVolumetricClouds(VolumetricCloudPass a_pass)
 	const std::array<ID3D11ShaderResourceView*, 2> middleVirgaSrvs = { middleTextures.nearVirga, middleTextures.farVirga };
 	context->CSSetShaderResources(Slots::kMiddleVirga, 2, middleVirgaSrvs.data());
 	ID3D11ShaderResourceView* weatherSrvs[] = { weatherWorleySrv.get(), weatherProfilesSrv.get() };
+	const std::array cumulusInputs{ weatherMap.BodyMaterial(), CumulusParentNoise() };
+	context->CSSetShaderResources(Slots::kCumulusMaterial, 2, cumulusInputs.data());
 	context->CSSetShaderResources(Slots::kWeatherShapeBase, 2, weatherSrvs);
 	auto* columns = weatherMap.Columns();
 	context->CSSetShaderResources(Slots::kWeatherColumns, 1, &columns);
@@ -2406,6 +2471,7 @@ void PhysicalSky::RenderVolumetricClouds(VolumetricCloudPass a_pass)
 		cloudStormManager.CommitMotion();
 		volHistoryViewProj = frameBuffer.GetCameraViewProj();
 		volHistoryCamera = { cameraPosition.x, cameraPosition.y, cameraPosition.z };
+		volHistoryLightDirection = cloudLightDir;
 		volHistoryCurvatureRadius = cloudData.cloudCurvatureRadius;
 		volHistoryFrameDim = state->isMapMenuOpen ? float2{} : frameDim;
 		++volFrameIndex;

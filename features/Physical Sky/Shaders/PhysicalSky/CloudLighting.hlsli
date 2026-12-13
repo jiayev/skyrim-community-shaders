@@ -95,75 +95,6 @@ bool IsWeatherMaterial(CloudMaterialSample material)
 	return !material.stormVolume;
 }
 
-float TraceNdfLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, float extinction, float viewDistance, float minimumMip, float transportExtinction)
-{
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	float localOpticalDepth = 0.0;
-	float previousDistance = 0.0;
-	float previousExtinction = extinction;
-	const bool weatherCloud = !ndf.stormVolume;
-	const uint budget = uint(10.0 - saturate((viewDistance - 512.0) * 0.00040192925) * 6.0);
-	const uint count = weatherCloud ? max(budget, 6u) : budget;
-	const float extentMeters = weatherCloud ? WeatherLocalLightDistance :
-	                                          240.0 - saturate(ndf.height_fraction * 3.3333333) * 120.0;
-	const float spacingMeters = extentMeters / count;
-	const float cosine = dot(viewDir, info.dirlightDir);
-	const float angularOffset = -0.25 * cosine;
-	const bool eruption = ndf.stormVolume && IsVolcanic(CloudStorms[ndf.stormIndex]);
-	[loop] for (uint i = 0u; i < count; ++i)
-	{
-		const float index = i + 0.5;
-		const float fraction = index / count;
-		const float angularScale = angularOffset + 0.5 + fraction * fraction * fraction * (0.5 - angularOffset);
-		// Resolve the ash billows near the surface before widening the probe cone.
-		// Keep the probes centred on their strata for adjacent checkerboard rays.
-		// Keep short intervals at the illuminated edge and integrate the full
-		// requested path through the much thicker weather cloud behind it.
-		const float weatherFraction = float(i + 1u) / count;
-		const float distanceMeters = weatherCloud ? weatherFraction * weatherFraction * extentMeters :
-		                             eruption     ? fraction * fraction * fraction * extentMeters :
-		                                            fraction * extentMeters * angularScale;
-		const float3 samplePos = pos + info.dirlightDir * (distanceMeters * GAME_UNITS_PER_METER);
-		CloudDensityContext context;
-		// Filter the light probes separately from the detailed view density.
-		const float mipBias = weatherCloud ? smoothstep(40.0, 250.0, distanceMeters) : 2.0;
-#ifdef CLOUD_VOXELS
-		sampleNonVoxelCloudDensity(samplePos, GetCloudLayer(info), mipBias, viewDistance, minimumMip, context);
-#else
-		sampleCloudDensity(samplePos, GetCloudLayer(info), mipBias, viewDistance, minimumMip, context);
-#endif
-		const float sigma = context.light_density;
-		if (ndf.stormVolume && !eruption) {
-			const float forward = saturate(cosine);
-			const float weight = (forward + 1.0) * (spacingMeters * 0.45) * (index * 0.4 * forward + 1.0);
-			localOpticalDepth += sigma * weight;
-		} else
-			localOpticalDepth += 0.5 * (previousExtinction + sigma) * (distanceMeters - previousDistance);
-		// Both direct and transport terms are negligible past this depth.
-		// Avoid the remaining expensive density probes in opaque storm interiors.
-		if (ndf.stormVolume && localOpticalDepth * info.sunExtinction * min(transportExtinction, 1.0) > 12.0)
-			break;
-		previousExtinction = sigma;
-		previousDistance = distanceMeters;
-	}
-	return localOpticalDepth;
-}
-
-float TraceCloudLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, float extinction, float viewDistance, float minimumMip, float transportExtinction)
-{
-#ifdef CLOUD_VOXELS
-	float voxelDepth = 0.0;
-	[branch] if (ndf.voxelBlend > 0.0)
-		voxelDepth = TraceVoxelLighting(pos, viewDistance);
-	if (ndf.voxelBlend >= .9999)
-		return voxelDepth;
-	const float ndfDepth = TraceNdfLighting(pos, viewDir, ndf, extinction * (1.0 - ndf.voxelBlend), viewDistance, minimumMip, transportExtinction);
-	return voxelDepth + ndfDepth;
-#else
-	return TraceNdfLighting(pos, viewDir, ndf, extinction, viewDistance, minimumMip, transportExtinction);
-#endif
-}
-
 // Local isotropic closure: https://zhuanlan.zhihu.com/p/457997155
 float CloudScatteringSeries(float opticalDepth, float albedo)
 {
@@ -284,10 +215,108 @@ float CloudTransportExtinction(CloudMaterialSample ndf)
 	return ndf.stormVolume ? 1.0 - CloudMaterialAlbedo(ndf) * meanCosine : info.msTransportExtinction;
 }
 
-// Local volumes retain their authored solar sampling. Weather samples use WeatherCloudLightDepth.
-float CloudLightOpticalDepth(float3 pos, float3 viewDir, CloudMaterialSample ndf, float extinction, float viewDistance, float minimumMip)
+struct CloudLocalLight
 {
-	return TraceCloudLighting(pos, viewDir, ndf, extinction, viewDistance, minimumMip, CloudTransportExtinction(ndf)) * VolumetricCloudBuffer[0].sunExtinction;
+	float depth;
+	float validUntilMeters;
+	uint material;
+};
+
+// Evaluate the view point and its incident-light probes through one NDF density sampler.
+float SampleCloudViewAndLight(float3 pos, float3 direction, CloudLayer layer, float step, float viewDistance, float minimumMip,
+	bool lit, bool ndfOccupied, uint2 occupiedVoxels, float voxelMip, inout CloudLocalLight light, out CloudDensityContext primary)
+{
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	const float cosine = dot(direction, info.dirlightDir);
+	uint count = uint(10.0 - saturate((viewDistance - 512.0) * 0.00040192925) * 6.0);
+	const float angularOffset = -0.25 * cosine;
+	bool weather = false;
+	bool eruption = false;
+	float extent = 0.0;
+	float spacing = 0.0;
+	float transportExtinction = 0.0;
+	float depth = 0.0;
+	float voxelDepth = 0.0;
+	float previousDistance = 0.0;
+	float previousExtinction = 0.0;
+	float viewExtinction = 0.0;
+	primary = (CloudDensityContext)0;
+	[loop] for (uint node = 0u; node <= count; ++node)
+	{
+		float3 site = pos;
+		float distanceMeters = 0.0;
+		float mipBias = 0.0;
+		const float index = float(node) - 0.5;
+		// Node zero samples the view. Subsequent nodes use the original sunward
+		// strata, including the wider footprint on storm light probes.
+		if (node > 0u) {
+			const float fraction = index / count;
+			const float angularScale = angularOffset + 0.5 + fraction * fraction * fraction * (0.5 - angularOffset);
+			const float u = float(node) / count;
+			distanceMeters = weather ? u * u * extent : (eruption ? fraction * fraction * fraction * extent : fraction * extent * angularScale);
+			site += info.dirlightDir * (distanceMeters * GAME_UNITS_PER_METER);
+			mipBias = weather ? smoothstep(40.0, 250.0, distanceMeters) : 2.0;
+		}
+		CloudDensityContext sample = (CloudDensityContext)0;
+#ifdef CLOUD_VOXELS
+		float density = 0.0;
+		if (node > 0u || ndfOccupied)
+			density = sampleNonVoxelCloudDensity(site, layer, mipBias, viewDistance, minimumMip, sample);
+#else
+		float density = sampleCloudDensity(site, layer, mipBias, viewDistance, minimumMip, sample);
+#endif
+		if (node == 0u) {
+#ifdef CLOUD_VOXELS
+			if (any(occupiedVoxels != 0u))
+				density = AddVoxelDensity(pos, 0.0, viewDistance, voxelMip, occupiedVoxels, density, sample);
+#endif
+			// Keep the view material for scattering while the light probes only
+			// contribute extinction. Weather-only samples use their solar model.
+			primary = sample;
+			viewExtinction = density;
+			if (!lit || density <= 0.0 || IsWeatherMaterial(sample.ndf))
+				break;
+#if defined(CLOUD_MAIN_DISPATCH) && !defined(CLOUD_VOXELS)
+			const uint material = sample.ndf.stormIndex + 1u;
+			if (viewDistance < light.validUntilMeters && material == light.material)
+				break;
+			light.validUntilMeters = viewDistance + min(4.0 * step * GAME_UNIT_TO_M, 64.0);
+			light.material = material;
+#endif
+			previousExtinction = density;
+#ifdef CLOUD_VOXELS
+			[branch] if (sample.ndf.voxelBlend > 0.0)
+				voxelDepth = TraceVoxelLighting(pos, viewDistance);
+			if (sample.ndf.voxelBlend >= 0.9999) {
+				light.depth = voxelDepth * info.sunExtinction;
+				break;
+			}
+			previousExtinction *= 1.0 - sample.ndf.voxelBlend;
+#endif
+			weather = !sample.ndf.stormVolume;
+			if (weather)
+				count = max(count, 6u);
+			extent = weather ? WeatherLocalLightDistance : 240.0 - saturate(sample.ndf.height_fraction * 3.3333333) * 120.0;
+			spacing = extent / count;
+			eruption = sample.ndf.stormVolume && IsVolcanic(CloudStorms[sample.ndf.stormIndex]);
+			transportExtinction = CloudTransportExtinction(sample.ndf);
+		} else {
+			const float sigma = sample.light_density;
+			if (!weather && !eruption) {
+				const float forward = saturate(cosine);
+				const float weight = (forward + 1.0) * (spacing * 0.45) * (index * 0.4 * forward + 1.0);
+				depth += sigma * weight;
+			} else {
+				depth += 0.5 * (previousExtinction + sigma) * (distanceMeters - previousDistance);
+			}
+			light.depth = (voxelDepth + depth) * info.sunExtinction;
+			if (!weather && depth * info.sunExtinction * min(transportExtinction, 1.0) > 12.0)
+				break;
+			previousExtinction = sigma;
+			previousDistance = distanceMeters;
+		}
+	}
+	return viewExtinction;
 }
 
 float3 CloudIncidentSunlight(float3 pos)
@@ -428,12 +457,5 @@ float3 WeatherViewInterval(float3 pos, WeatherSolarDisk disk, float directWeight
 #	endif
 }
 #endif
-
-float3 CloudLighting(float3 pos, float3 viewDir, CloudMaterialSample ndf, float extinction, float viewDepth, float viewOpacity,
-	float viewDistance, float minimumMip, float phase)
-{
-	const float opticalDepth = CloudLightOpticalDepth(pos, viewDir, ndf, extinction, viewDistance, minimumMip);
-	return ShadeCloudLighting(pos, ndf, extinction, viewDepth, viewOpacity, phase, opticalDepth);
-}
 
 #endif

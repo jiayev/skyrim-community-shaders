@@ -39,7 +39,7 @@ float VolcanoCoreProfile(float3 position, uint index, out float coordinate, out 
 	// motion abruptly. Blend path attributes over a fixed physical width instead.
 	const float width = max(CloudStorms[index].centerRadiusStrength.z * .11, 1.0);
 	const float widthSquared = width * width;
-	[unroll] for (uint i = 0u; i < 7u; ++i)
+	[loop] for (uint i = 0u; i < 7u; ++i)
 	{
 		const float4 a = CloudStorms[index].parcels[i].sphere;
 		const float4 b = CloudStorms[index].parcels[i + 1u].sphere;
@@ -489,7 +489,7 @@ float2 PlumeRayInterval(float3 eye, float3 direction, uint index, float start, b
 	const bool3 parallel = abs(direction) < 1e-8;
 	const float3 inverseDirection = 1.0 / (parallel ? 1e-8 : direction);
 	float2 result = 0.0;
-	[unroll] for (uint i = 0u; i < 7u; ++i)
+	[loop] for (uint i = 0u; i < 7u; ++i)
 	{
 		const float4 a = CloudStorms[index].parcels[i].sphere;
 		const float4 b = CloudStorms[index].parcels[i + 1u].sphere;

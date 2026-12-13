@@ -27,6 +27,7 @@ cbuffer Parameters : register(b1)
 Texture2D<float4> SourceAdjustment : register(t0);
 Texture2D<float4> PreviousAdjustment : register(t1);
 RWTexture3D<unorm float4> ShapeOutput : register(u0);
+RWTexture3D<unorm float> ParentOutput : register(u2);
 RWTexture2D<unorm float4> AdjustmentOutput : register(u1);
 
 float3 CellHash(int3 cell, uint period, uint salt)
@@ -73,8 +74,9 @@ float Worley(float3 uv, uint period, uint salt)
 	return 1.0 - sqrt(nearestSquared);
 }
 
-float Fractal(float3 uv, NoiseBand band, uint salt, uint mode, uint maxPeriod)
+float Fractal(float3 uv, NoiseBand band, uint salt, uint mode, uint maxPeriod, out float parent)
 {
+	parent = 0.0;
 	float sum = 0.0;
 	float weight = 1.0;
 	float normalization = 0.0;
@@ -93,10 +95,18 @@ float Fractal(float3 uv, NoiseBand band, uint salt, uint mode, uint maxPeriod)
 		}
 		sum += value * weight;
 		normalization += weight;
+		if (octave < 2u)
+			parent = sum / normalization;
 		weight *= band.persistence;
 		period *= 2u;
 	}
 	return sum / max(normalization, 1e-8);
+}
+
+float Fractal(float3 uv, NoiseBand band, uint salt, uint mode, uint maxPeriod)
+{
+	float parent;
+	return Fractal(uv, band, salt, mode, maxPeriod, parent);
 }
 
 float Response(float value, NoiseBand band)
@@ -111,11 +121,13 @@ float Response(float value, NoiseBand band)
 	if (any(tid >= size))
 		return;
 	const float3 uv = (float3(tid) + 0.5) / size;
+	float parent;
 	float4 result;
-	[unroll] for (uint channel = 0u; channel < 4u; ++channel)
-		result[channel] = Response(Fractal(uv, shape[channel], 17u + channel * 1019u,
-									   channel == 0u ? 0u : 1u, min(min(size.x, size.y), size.z) / 2u),
-			shape[channel]);
+	const uint maxPeriod = min(min(size.x, size.y), size.z) / 2u;
+	result.r = Response(Fractal(uv, shape[0], 17u, 0u, maxPeriod, parent), shape[0]);
+	ParentOutput[tid] = Response(parent, shape[0]);
+	[unroll] for (uint channel = 1u; channel < 4u; ++channel)
+		result[channel] = Response(Fractal(uv, shape[channel], 17u + channel * 1019u, 1u, maxPeriod), shape[channel]);
 	ShapeOutput[tid] = result;
 }
 

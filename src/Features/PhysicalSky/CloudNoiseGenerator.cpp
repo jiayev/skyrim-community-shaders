@@ -36,6 +36,8 @@ void CloudNoiseGenerator::SetupResources()
 	parameters = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<Parameters>());
 	shape = nullptr;
 	pendingShape = nullptr;
+	parent = nullptr;
+	pendingParent = nullptr;
 	adjustment = nullptr;
 	pendingAdjustment = nullptr;
 	generatedSource = nullptr;
@@ -110,6 +112,17 @@ bool CloudNoiseGenerator::Update(const CloudNoiseSettings& settings, ID3D11Shade
 			uav.Texture3D.WSize = kShapeSize;
 			pendingShape->CreateUAV(uav);
 		}
+		if (!pendingParent) {
+			auto desc = pendingShape->desc;
+			desc.Format = DXGI_FORMAT_R8_UNORM;
+			pendingParent = eastl::make_unique<Texture3D>(desc, "PhysicalSky::CumulusParentNoise");
+			D3D11_SHADER_RESOURCE_VIEW_DESC srv{ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D };
+			srv.Texture3D.MipLevels = desc.MipLevels;
+			pendingParent->CreateSRV(srv);
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uav{ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D };
+			uav.Texture3D.WSize = desc.Depth;
+			pendingParent->CreateUAV(uav);
+		}
 		if (!pendingAdjustment || pendingAdjustment->desc.Width != width || pendingAdjustment->desc.Height != height || pendingAdjustment->desc.MipLevels != mipCount) {
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = width;
@@ -140,15 +153,19 @@ bool CloudNoiseGenerator::Update(const CloudNoiseSettings& settings, ID3D11Shade
 	context->CSSetConstantBuffers(1, 1, &cb);
 	auto* output = pendingShape->uav.get();
 	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	auto* parentOutput = pendingParent->uav.get();
+	context->CSSetUnorderedAccessViews(2, 1, &parentOutput, nullptr);
 	context->CSSetShader(shapeProgram.get(), nullptr, 0);
 	context->Dispatch(kShapeSize / 4u, kShapeSize / 4u, kSlicesPerFrame / 4u);
 	ID3D11UnorderedAccessView* nullUavs[2] = {};
 	ID3D11ShaderResourceView* nullSrvs[2] = {};
 	context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+	context->CSSetUnorderedAccessViews(2, 1, nullUavs, nullptr);
 	nextSlice += kSlicesPerFrame;
 	const bool complete = nextSlice == kShapeSize;
 	if (complete) {
 		context->GenerateMips(pendingShape->srv.get());
+		context->GenerateMips(pendingParent->srv.get());
 		context->CSSetShaderResources(0, 1, &source);
 		output = pendingAdjustment->uav.get();
 		context->CSSetUnorderedAccessViews(1, 1, &output, nullptr);
@@ -181,6 +198,7 @@ bool CloudNoiseGenerator::Update(const CloudNoiseSettings& settings, ID3D11Shade
 			context->CSSetShaderResources(1, 1, nullSrvs);
 		}
 		shape.swap(pendingShape);
+		parent.swap(pendingParent);
 		adjustment.swap(pendingAdjustment);
 		generated = requested;
 		generatedSource = pendingSource;
