@@ -5,6 +5,8 @@
 #include "PhysicalSky/Cumulus.hlsli"
 
 Texture2D<float4> TexCloudWeather : register(t6);
+Texture3D<float2> TexConvection : register(t72);
+Texture2D<uint> TexConvectionMask : register(t73);
 Texture3D<float4> NoiseVoxel : register(t76);
 Texture2D<float4> TexCloudColumns : register(t86);
 #if defined(WEATHER_COLUMN_CACHE) || defined(WEATHER_MIXED_VIEW_GUIDED)
@@ -33,6 +35,7 @@ static const float WeatherDeckCeiling = 576.0;
 static const float WeatherBaseRiseFraction = 0.09;
 static const uint WeatherHasColumns = 4u;
 static const uint WeatherColumnsOnly = 16u;
+static const uint WeatherHasConvection = 32u;
 
 // R is footprint. G, B and A are its moments of mean depth, billow
 // strength and additional possible rise. Heights use ordinary-shell units.
@@ -299,30 +302,35 @@ static const float CumulusCrestContrast = 2.8;
 // displaced parent and first generation of billows.
 float CumulusParentTravel(float3 eddy, float z, float water, float mip, out float4 parent, out float reach)
 {
-	const float3 parentUV = eddy / 2850. + float3(.19, .61, .27);
-	parent = TexCloudShapeNoise.SampleLevel(TileableSampler, parentUV, max(2.5, mip - 2.));
+	// Shear the air in a different direction along each axis. The
+	// displacements are continuous across cell and atlas boundaries.
+	const float3 shift = 245. * sin(eddy.yzx * .00168 - eddy.zxy * .00072);
+	const float3 parentUV = (eddy + shift) / 2490. + float3(.19, .61, .27);
+	parent = TexCloudShapeNoise.SampleLevel(TileableSampler, parentUV, max(2., mip - 2.));
 	const float feed = smoothstep(.025, .36, water);
 	reach = lerp(95., CumulusCrownReach, feed);
 	const float recession = lerp(94., 48., feed) * smoothstep(80., 530., z);
 	return lerp(-recession, .71 * reach, smoothstep(.26, .72, parent.r));
 }
 
-float CumulusHeadDistance(float3 site, float front)
+// Blend the different cell sizes in G and B across the wet front (R).
+// Scale the finer A detail by the local growth of the larger billow.
+// The head ramp preserves the mean and RMS relief at the wet front.
+float2 CumulusLobeDistances(float4 parent, float front)
 {
-	const float large = CumulusLobeDistance(site, 800., float3(.19, .38, .72));
-	return .68 * front + .87 * large - 44.;
+	const float growth = lerp(parent.g, parent.b, saturate(2.8 * parent.r - .88));
+	const float head = .68 * front + 715. * (sqrt(growth) - .463);
+	const float detail = (parent.a - .235) * lerp(130., 335., saturate(2.5 * growth));
+	return float2(head, .78 * head + detail - 9.);
 }
 
 // Overlap each scale with its parent. The density and shadow probes must
 // displace the same front, even when they filter the droplets differently.
-float CumulusLobeTravel(float3 eddy, float4 parent, float surface, float travel, float reach, float footprint)
+float CumulusLobeTravel(float4 parent, float surface, float travel, float reach, float footprint)
 {
-	const float3 site = eddy + 128. * (parent.gba - .25);
-	const float small = CumulusLobeDistance(site.yzx, 340., float3(.66, .23, .14));
 	const float front = surface + travel;
-	const float head = CumulusHeadDistance(site, front);
-	const float bud = .78 * head + .85 * small - 17.;
-	const float lobes = lerp(CumulusRoundUnion(head, bud, 18.), head, smoothstep(24., 92., footprint));
+	const float2 d = CumulusLobeDistances(parent, front);
+	const float lobes = lerp(CumulusRoundUnion(d.x, d.y, 18.), d.x, smoothstep(24., 92., footprint));
 	return min(CumulusRoundUnion(front - 64., lobes, 52.) - surface, reach);
 }
 
@@ -413,7 +421,7 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 			const float footprint = exp2(detailMip) * (WeatherDetailPeriod / 128.);
 			const float resolved = 1. - smoothstep(60., 185., footprint);
 			[branch] if (resolved > 0.)
-				travel = lerp(travel, CumulusLobeTravel(eddy, parent, surface, travel, reach, footprint), development * resolved);
+				travel = lerp(travel, CumulusLobeTravel(parent, surface, travel, reach, footprint), development * resolved);
 			const float2 lod = detailMip + log2(WeatherDetailPeriod / CumulusMixingPeriods);
 			float2 wet;
 			mixingTravel = CumulusMixingTravel(eddy, lod, wet);
@@ -636,6 +644,73 @@ float ConvectiveWaterChange(float3 position, float depth, float coverage, Convec
 	return anomaly / max(localWater, saturation);
 }
 
+float StormBaseFade(float3 position, float4 shaping, bool skipNoise)
+{
+	float baseFade = 1.0;
+	[branch] if (position.z < shaping.y + shaping.z)
+	{
+		const float variation = skipNoise ? 0.5 : TexWeatherWorley.SampleLevel(TileableSampler, float3(position.xy / 3500.0, 0.37), 0.0);
+		const float above = position.z - shaping.y * (1.0 - variation);
+		baseFade = shaping.z > 0.0 ? smoothstep(0.0, shaping.z, above) : step(0.0, above);
+	}
+	return baseFade;
+}
+
+// Rising air and wind-borne ice are independent in a procedural sky.
+// Match the ordinary cumulus surface at the inlet. Keep the shape work
+// confined to the liquid boundary and sample fine streaks only in ice.
+float3 SampleConvectiveVolume(float3 position, float height, float4 shaping, float mip, float detailMip,
+	bool skipNoise, ConvectiveEnvironment env, out float2 erosion)
+{
+	const float2 uv = position.xy * env.frequency - env.originUV + 0.5;
+	const float2 material = TexConvection.SampleLevel(TransmittanceSampler, float3(uv, height), 0);
+	const float margin = max(material.x, material.y) - 0.035;
+	erosion = float2(-1.0, 1.0);
+	[branch] if (margin <= 0.0) return 0.0;
+	const float peak = 0.002;
+	// A coarse probe only has to find a conservative candidate to rewind to.
+	[branch] if (detailMip >= 8.0)
+	{
+		erosion.x = margin;
+		return float3(0.1, margin, peak);
+	}
+
+	float core = material.x - 0.185;
+	float ice = material.y - 0.085;
+	[branch] if (!skipNoise && material.x > 0.035 && material.x < 0.66)
+	{
+		// Convert the mixing ramp into a local surface distance. Roll the
+		// billows out from the same displaced wet front as t74.
+		const float3 eddy = CloudEddyPosition(position);
+		float4 parent;
+		float reach;
+		const float travel = CumulusParentTravel(eddy, position.z, material.x, detailMip, parent, reach);
+		const float front = 1480.0 * core;
+		float relief = CumulusLobeTravel(parent, front, travel, reach, exp2(detailMip) * 5.0);
+		[branch] if (shaping.x > 0.0)
+		{
+			const float2 fringe = NoiseVoxel.SampleLevel(TileableSampler, eddy.zxy / 635.0, detailMip - 0.5).ba;
+			relief += shaping.x * dot(float2(0.38, 0.40) - fringe, float2(93.0, 48.0));
+		}
+		core += relief * (1.0 / 1480.0);
+	}
+	[branch] if (!skipNoise && material.y > 0.035)
+	{
+		const float3 warp = TexWeatherCurl.SampleLevel(TileableSampler, position / 13700.0, max(1.5, mip)).rgb - 0.5;
+		// Bend the thin ice strata with the larger eddies. Preserve
+		// contrast inside a sheet as well as in its translucent fringe.
+		const float3 site = (float3(position.xy, position.z * 4.0) + float3(3300.0, 3300.0, 7600.0) * warp) / 3700.0;
+		const float streak = TexWeatherWorley.SampleLevel(TileableSampler, site, mip) - 0.548;
+		ice += material.y * clamp(5.0 * warp.z + 2.35 * streak, -0.90, 0.90);
+	}
+	// No turbulence in one phase can create the other phase.
+	const float wet = min(core, material.x - 0.035);
+	erosion.x = max(wet, ice) / 0.15;
+	const float liquid = saturate(wet / 0.15) * (0.86 - 0.50 * smoothstep(0.58, 0.82, height));
+	const float cirrus = saturate(ice / 0.66) * (0.010 + 0.21 * material.y * material.y);
+	return float3(max(liquid, cirrus) * StormBaseFade(position, shaping, skipNoise), margin, peak);
+}
+
 // B carries available condensate. In mature cells 2*A-1 is the
 // fraction still supported from below. Ice can continue past that edge.
 // The LUT remains an outer envelope shared with the shadow and tile tests.
@@ -699,13 +774,7 @@ float3 SampleStormLayer(float2 weather, float feeder, float3 position, float hei
 	const float frozen = min(ice, support);
 	erosion.x = max(wet, frozen) / 0.15;
 	[branch] if (search) return float3(erosion.x > -0.74 ? 0.1 : 0.0, margin, properties.x);
-	float baseFade = 1.0;
-	[branch] if (position.z < shaping.y + shaping.z)
-	{
-		const float variation = skipNoise ? 0.5 : TexWeatherWorley.SampleLevel(TileableSampler, float3(position.xy / 3500.0, 0.37), 0.0);
-		const float above = position.z - shaping.y * (1.0 - variation);
-		baseFade = shaping.z > 0.0 ? smoothstep(0.0, shaping.z, above) : step(0.0, above);
-	}
+	const float baseFade = StormBaseFade(position, shaping, skipNoise);
 	// Ice has lower optical depth and a wider, more translucent transition
 	// than the liquid turrets. Avoid counting both phases at their junction.
 	const float water = saturate(wet / 0.14) * (0.86 - 0.50 * iceWeight);
@@ -751,11 +820,12 @@ float3 SampleWeatherLayer(float4 field, uint layer, float bottom, float3 radial,
 	erosion = float2(-1.0, 1.0);
 	const float2 weather = layer == 0u ? field.xy : field.zw;
 	detailPosition.z -= bottom;
-	const float4 properties = WeatherTypeProperties(weather.y, layer);
 	const float layerDepth = WeatherLayerDepthMeters[layer];
 	const float height = detailPosition.z / layerDepth;
 	if (height < 0.0 || height > 1.0 || weather.x <= 0.0)
 		return 0.0;
+	[branch] if (layer == 1u && (env.flags & WeatherHasConvection) != 0u) return SampleConvectiveVolume(detailPosition, height, shaping, mip, detailMip, skipNoise, env, erosion);
+	const float4 properties = WeatherTypeProperties(weather.y, layer);
 	const float altitude = WeatherNoiseBaseHeight + detailPosition.z;
 	const float layerRow = 0.5 + layer * 129.0;
 	const float2 uv = float2((WeatherProfileColumn(weather.y, layer) + 0.5) / 256.0, (height * 127.0 + layerRow) / 258.0);

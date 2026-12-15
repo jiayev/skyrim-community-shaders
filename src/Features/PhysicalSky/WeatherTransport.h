@@ -129,6 +129,7 @@ private:
 
 	// Shared single-level scratch flight buffers for active level solve.
 	std::unique_ptr<Texture3D> solarFlight;
+	std::unique_ptr<Texture3D> solarCarry;
 	std::unique_ptr<Texture3D> skyFlight;
 
 	std::unique_ptr<Texture2D> narrowPhase;

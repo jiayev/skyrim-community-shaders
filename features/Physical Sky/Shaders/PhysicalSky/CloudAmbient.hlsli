@@ -282,28 +282,32 @@ struct WeatherAmbientLayer
 	float distance;
 	float rayDepth;
 	float verticalDepth;
+	float acFraction;
+	float acWithoutBeam;
 };
 
 WeatherAmbientLayer WeatherAmbientMiddle(float3 position, float3 direction, VolumetricCloudData info)
 {
-	WeatherAmbientLayer layer = { 1e30, 0.0, 0.0 };
+	WeatherAmbientLayer layer = { 1e30, 0.0, 0.0, 0.0, 0.0 };
 	if (info.middleLayer.z <= 0.0)
 		return layer;
 	const float2 ground = IntersectWeatherCloudBelow(position, direction, 0.0, 2.0 * info.planetRadius);
 	const float limit = ground.x > 0.0 ? ground.x : 1e30;
-	const float2 depth = MiddleRayDepth(position, direction, limit);
+	const float4 depth = MiddleRayDepth(position, direction, limit, true);
 	if (depth.x > 0.0) {
 		const float2 center = IntersectWeatherCloudBelow(position, direction, 0.5 * (info.middleLayer.x + info.middleLayer.y), info.cloudCurvatureRadius);
 		layer.distance = clamp(center.x > 0.0 ? center.x : center.y, 0.0, limit);
 		layer.rayDepth = depth.x * info.viewExtinction;
 		layer.verticalDepth = depth.y;
+		layer.acFraction = depth.z;
+		layer.acWithoutBeam = depth.w;
 	}
 	return layer;
 }
 
 WeatherAmbientLayer WeatherAmbientCirrus(float3 position, float3 direction, float footprint, VolumetricCloudData info)
 {
-	WeatherAmbientLayer layer = { 1e30, 0.0, 0.0 };
+	WeatherAmbientLayer layer = { 1e30, 0.0, 0.0, 0.0, 0.0 };
 	if (info.cirrusEnabled == 0u)
 		return layer;
 	const float distance = CirrusSheetDistance(position, direction, true);
@@ -357,7 +361,8 @@ float3 WeatherAmbientThroughLayer(float3 incoming, float3 clear, float3 position
 	const float transport = cirrus ? 1.0 - 0.75 * info.msAlbedo : info.msTransportExtinction;
 	const float narrow = cirrus ? transport : 1.0 - info.msAlbedo * (1.0 - info.lowCloudPhase.w);
 	const float2 slab = WeatherAmbientSlab(layer.rayDepth * abs(viewCosine), transport, info.msAlbedo);
-	const float directional = min(slab.x, exp(-layer.rayDepth * narrow));
+	const float viewForward = exp(-layer.rayDepth * narrow);
+	const float directional = min(slab.x, viewForward);
 	const float altitude = WeatherCloudAltitude(hit, info.cloudCurvatureRadius);
 	const float height = WeatherAmbientCoordinate(altitude, info, true);
 	const float3 above = WeatherAmbientClear(3u, height);
@@ -367,14 +372,32 @@ float3 WeatherAmbientThroughLayer(float3 incoming, float3 clear, float3 position
 	const float3 clearAtLayer = WeatherAmbientClear(WeatherAmbientPaletteStart + band, height);
 	float3 change = (directional - 1.0) * clearAtLayer + (slab.x - directional) * farMean + slab.y * nearMean;
 
-	// A separate broad beam-to-diffuse source. The transmitted beam remains
-	// the responsibility of the existing upper solar shadow path.
-	const float sunDepth = layer.verticalDepth / max(abs(lightCosine), 0.01);
+	const float mu = abs(lightCosine);
+	const float sunDepth = layer.verticalDepth / max(mu, 0.01) * info.sunExtinction;
 	const float otherDepth = cirrus ? MiddleRayDepth(hit, info.dirlightDir).x : CirrusSunDepth(hit, footprint);
 	const float3 sun = CloudIncidentSunlight(hit) * exp(-otherDepth * info.sunExtinction);
 	const float nearFraction = (viewCosine * lightCosine >= 0.0) ? 1.0 : 0.0;
-	change += sun * (info.msAlbedo * (0.25 * RCP_PI) * CloudOpacity(layer.rayDepth) *
-						CloudCirrusTransmission(layer.rayDepth, sunDepth * info.sunExtinction, nearFraction));
+	float beam = info.msAlbedo * (0.25 * RCP_PI) * CloudOpacity(layer.rayDepth) *
+	             CloudCirrusTransmission(layer.rayDepth, sunDepth, nearFraction);
+	if (!cirrus) {
+		// Single scattering vanishes under a thick deck, but the intercepted
+		// sunlight still diffuses out of both faces. In the conservative limit
+		// T = 1/(1 + tau_tr). The P1 flux approximation uses 3/4 tau_tr,
+		// giving T' = T/(1 - R/4), R' = 3R/4/(1 - R/4).
+		const float2 flux = slab * float2(1.0, 0.75) / (1.0 - 0.25 * slab.y);
+		// MiddleSunChord carries the narrow beam only in shallow liquid Ac.
+		// Elsewhere in Ac reserve just the unscattered sunlight.
+		const float forward = exp(-lerp(narrow, 1.0, layer.acWithoutBeam) * sunDepth);
+		const float diffuse = nearFraction > 0.0 ? max(0.0, flux.x - forward) : flux.y;
+		// The forward beam is already removed from the Ac flux. Blend on
+		// the geometric mean of the two native depths. For a thin slab
+		// this gives an O(tau) weight and an O(tau^2) correction.
+		const float broad = (1.0 - forward) * (1.0 - viewForward);
+		const float acWeight = CloudOpacity(sqrt(sunDepth * layer.rayDepth));
+		const float weight = saturate(info.msStrength) * lerp(broad, acWeight, layer.acFraction);
+		beam = lerp(beam, info.msAlbedo * (mu * RCP_PI) * diffuse, weight);
+	}
+	change += sun * beam;
 	// Replace the clear boundary at this layer. The air between the layer
 	// and the receiver still contributes to the incident field.
 	return max(0.0, clear + directional * (incoming - clear) + WeatherAmbientAirTransmission(position, hit, direction, info) * change);
@@ -396,12 +419,15 @@ float3 WeatherAmbientLayeredRadiance(float3 clear, float3 position, float3 direc
 {
 	const WeatherAmbientLayer middle = WeatherAmbientMiddle(position, direction, info);
 	const WeatherAmbientLayer cirrus = WeatherAmbientCirrus(position, direction, footprint, info);
+	float3 light = clear;
 	if (middle.distance < cirrus.distance) {
-		const float3 incoming = WeatherAmbientThroughLayer(clear, clear, position, direction, cirrus, band, true, footprint, info);
-		return WeatherAmbientThroughLayer(incoming, clear, position, direction, middle, band, false, footprint, info);
+		light = WeatherAmbientThroughLayer(light, clear, position, direction, cirrus, band, true, footprint, info);
+		light = WeatherAmbientThroughLayer(light, clear, position, direction, middle, band, false, footprint, info);
+	} else {
+		light = WeatherAmbientThroughLayer(light, clear, position, direction, middle, band, false, footprint, info);
+		light = WeatherAmbientThroughLayer(light, clear, position, direction, cirrus, band, true, footprint, info);
 	}
-	const float3 incoming = WeatherAmbientThroughLayer(clear, clear, position, direction, middle, band, false, footprint, info);
-	return WeatherAmbientThroughLayer(incoming, clear, position, direction, cirrus, band, true, footprint, info);
+	return light;
 }
 
 [numthreads(8, 8, 1)] void buildWeatherAmbientBoundary(uint3 pixel : SV_DispatchThreadID) {

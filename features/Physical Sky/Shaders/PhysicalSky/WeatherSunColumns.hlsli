@@ -61,7 +61,10 @@ float WeatherSunColumnBoundary(float3 position, VolumetricCloudData info, CloudL
 	return 0.0;
 }
 
-[numthreads(16, 2, 1)] void buildWeatherSunColumns(uint2 pixel : SV_DispatchThreadID) {
+// Each lane integrates one contiguous interval of the column. The
+// exclusive prefix gives its incident optical depth from the sunward end.
+groupshared float ColumnSums[2][128];
+[numthreads(128, 1, 1)] void buildWeatherSunColumns(uint2 pixel : SV_GroupID, uint lane : SV_GroupIndex) {
 	pixel.y = pixel.y * SunColumnRowStride + SunColumnRowPhase;
 	// The near-disc columns occupy a separate strip in the same texture.
 	const bool fine = pixel.x >= uint(SunColumnDimensions.x);
@@ -94,22 +97,36 @@ float WeatherSunColumnBoundary(float3 position, VolumetricCloudData info, CloudL
 		const int lastCell = int(round(lastSlice - 0.5));
 		extraSlices = (0u - asuint(lastCell)) & (handoffPeriod - 1u);
 	}
-	float column = min(maxColumn, WeatherSunColumnBoundary(start + (float(extraSlices) * spacing) * ray, info, cloud));
-	// The slice count is dynamic and the body evaluates the full weather
-	// density. Keep the loop and skip FXC's speculative unroll analysis.
-	[fastopt] for (int slice = int(SunColumnDimensions.z + extraSlices) - 1; slice >= 0; --slice)
+	const float boundary = min(maxColumn, WeatherSunColumnBoundary(start + (float(extraSlices) * spacing) * ray, info, cloud));
+	// Grazing light adds at most 31 samples on the sunward side. The
+	// first lanes handle two slices so the full ray fits in one group.
+	const int upper = 127 + int(extraSlices) - int(lane + min(lane, extraSlices));
+	const uint count = lane < extraSlices ? 2u : 1u;
+	float local[2] = { 0.0, 0.0 };
+	float total = 0.0;
+	[loop] for (uint k = 0u; k < count; ++k)
 	{
-		// Interpolate the cube root so opaque neighbours do not close clear gaps.
-		// Extinction is nonnegative. Keep roundoff out of the fractional power.
-		if (slice < int(SunColumnDimensions.z))
-			RWWeatherSunColumns[uint3(pixel, slice)] = pow(max(column, 0.0), 1.0 / 3.0);
-		[branch] if (slice > 0 && column < maxColumn)
-		{
-			const float3 sunward = start + ((slice + 1.0 - SunColumnDimensions.z) * spacing) * ray;
-			[loop] for (uint i = 0u; i < samples; ++i)
-				column += stepMetres * WeatherSunColumnExtinction(sunward - ((i + 0.5) * stepMetres) * ray, info, cloud, parameters);
-			column = min(maxColumn, column);
-		}
+		local[k] = total;
+		const float3 sunward = start + ((upper - int(k) + 1.0 - SunColumnDimensions.z) * spacing) * ray;
+		[loop] for (uint i = 0u; i < samples; ++i)
+			total += stepMetres * WeatherSunColumnExtinction(sunward - ((i + 0.5) * stepMetres) * ray, info, cloud, parameters);
+	}
+	ColumnSums[0][lane] = total;
+	uint bank = 0u;
+	[unroll] for (uint stride = 1u; stride < 128u; stride *= 2u)
+	{
+		GroupMemoryBarrierWithGroupSync();
+		if (lane >= stride)
+			total += ColumnSums[bank][lane - stride];
+		bank ^= 1u;
+		ColumnSums[bank][lane] = total;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const float incident = boundary + (lane > 0u ? ColumnSums[bank][lane - 1u] : 0.0);
+	[unroll] for (uint j = 0u; j < 2u; ++j)
+	{
+		if (j < count && upper - int(j) < 128)
+			RWWeatherSunColumns[uint3(pixel, upper - int(j))] = pow(clamp(incident + local[j], 0.0, maxColumn), 1.0 / 3.0);
 	}
 }
 
@@ -220,7 +237,7 @@ float CumulusFilteredSunExtinction(float3 pos, WeatherDensityParameters paramete
 	float4 parent;
 	float reach;
 	float travel = CumulusParentTravel(eddy, z, material.y, 1.0, parent, reach);
-	travel = lerp(travel, CumulusLobeTravel(eddy, parent, material.z, travel, reach, 0.0), development);
+	travel = lerp(travel, CumulusLobeTravel(parent, material.z, travel, reach, 0.0), development);
 	float2 wet;
 	const float mixing = CumulusMixingTravel(eddy, float2(1.0, 2.6), wet);
 	const float strength = parameters.skipNoise ? 0.0 : saturate(parameters.shaping.x);

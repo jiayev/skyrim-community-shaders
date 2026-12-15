@@ -1386,6 +1386,8 @@ void PhysicalSky::DrawCloudWeatherPreview(bool middle, bool standalone)
 			texturePreview.DrawMap(source, id, component, columns && channel != 0 ? 1u : 0u, width, range);
 			if (mixedFormats)
 				Util::Text::WrappedSecondary("%s", T(TKEY("weather_snapshot_mixed_formats"), "Save a snapshot with one map format active."));
+			else if (live.weatherMap.Convection())
+				Util::Text::WrappedSecondary("%s", T(TKEY("weather_snapshot_convection"), "The 2D snapshot stores a projection of the cores and ice. Reloading it approximates the storm shape."));
 			if (source && !mixedFormats && Util::Button(T(TKEY("weather_snapshot_export"), "Save current RGBA weather map"))) {
 				const auto& low = live.settings.cloudLayer.low;
 				const bool saved = live.weatherMap.SaveSnapshot(live.volWind.lowOffset, { low.baseAltitude, low.stormBaseAltitude }, live.TransportPhase());
@@ -2398,8 +2400,11 @@ void PhysicalSky::Prepass()
 			auto* billowy = VisibleLow().nvdfDetail > 0.f ? voxelCloudManager.Noise() : nullptr;
 			const bool bodyChanged = weatherMap.UpdateBody({ convectiveTransportSrv.get(), billowy,
 															   baseShapeNoiseSrv.get(), CumulusParentNoise(), cloudProfileLutSrv.get(), cloudAdjustmentLutSrv.get() },
-				TransportPhase(), VisibleLow().nvdfDetail, settings.cloudNoise.skipShapeNoise);
-			if (mapChanged || bodyChanged) {
+				volWind.phase, VisibleLow().nvdfDetail, settings.cloudNoise.skipShapeNoise);
+			const float2 lowBasesKm{ VisibleLow().GetLayerRangeKm(false).x, VisibleLow().GetLayerRangeKm(true).x };
+			const float stormBaseDelta = (lowBasesKm.y - lowBasesKm.x) * 1000.f;
+			const bool convectionChanged = weatherMap.UpdateConvection(stormBaseDelta, bodyChanged);
+			if (mapChanged || bodyChanged || convectionChanged) {
 				++lowTransportMapRevision;
 				cloudCrossSectionDirty = true;
 				cloudWeatherBoundsValid = false;
@@ -2413,7 +2418,7 @@ void PhysicalSky::Prepass()
 				static_cast<float>(volWind.middleOffset[1] - volWind.lowOffset[1]) };
 			if (VisibleMiddle().enabled && midCloudMapManager.Update(VisibleMiddle(), cloudTextures, volWind.phase, midAirPosition,
 											   VisibleWeather().region, layerWindDelta, weatherMap,
-											   VisibleLow().GetLayerRangeKm(false).x * 1000.f, weatherLightWorldspace)) {
+											   { lowBasesKm.x * 1000.f, lowBasesKm.y * 1000.f }, weatherLightWorldspace)) {
 				++middleTransportMapRevision;
 				middleBoundsDirty = true;
 			}

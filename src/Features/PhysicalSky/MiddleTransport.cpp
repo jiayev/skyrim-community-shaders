@@ -171,6 +171,7 @@ void MiddleTransport::Dispatch(Pass pass, UINT x, UINT y, UINT z, UINT outputSlo
 
 void MiddleTransport::DispatchSweepPair(ID3D11UnorderedAccessView* output, Pass nonHorizPass, Pass horizPass, UINT horizGroups)
 {
+	static_assert(Width % 4u == 0 && SkyWidth % 4u == 0 && Height == 8u && SkyHeight == 8u);
 	auto* context = globals::d3d::context;
 	context->CSSetUnorderedAccessViews(MidSlots::kFlightOrBoundaryUav, 1, &output, nullptr);
 	context->CSSetShader(programs[nonHorizPass].get(), nullptr, 0);
@@ -240,18 +241,22 @@ void MiddleTransport::RunLevel(UINT level, bool hasEmitter, bool hasSky, UINT so
 			BindMidInput(MidSlots::kPreviousSrv, solarSource[level]->srv.get());
 			DispatchSweepPair(solarFlight->uav.get(), SweepMidNonHoriz, SweepMidHoriz, Width / 4);
 			BindMidInput(MidSlots::kFlightSrv, solarFlight->srv.get());
+			// Publish and scatter read the same fourteen incident directions.
+			// The last iteration writes both targets from a single flight.
 			if (isLast) {
 				BindMidInput(MidSlots::kParentSrv, nullptr);
-				auto* atlas = radiance->uav.get();
-				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-				auto* parentOut = (level + 1u < Levels) ? solarParent[level]->uav.get() : nullptr;
-				Dispatch(PublishMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kParentUav, parentOut);
-				atlas = nullptr;
-				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-				if (level > 0)
-					BindMidInput(MidSlots::kParentSrv, solarParent[level - 1]->srv.get());
+				ID3D11UnorderedAccessView* outputs[] = {
+					level + 1u < Levels ? solarParent[level]->uav.get() : nullptr,
+					radiance->uav.get()
+				};
+				static_assert(MidSlots::kSolvedUav == MidSlots::kParentUav + 1u);
+				context->CSSetUnorderedAccessViews(MidSlots::kParentUav, 2, outputs, nullptr);
 			}
-			Dispatch(ScatterMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarSourceScratch->uav.get());
+			Dispatch(isLast ? PublishMidSolar : ScatterMidSolar, groupsXY, groupsXY, groupsZ, MidSlots::kWaterSunOrSourceUav, solarSourceScratch->uav.get());
+			if (isLast) {
+				ID3D11UnorderedAccessView* nullOutputs[2]{};
+				context->CSSetUnorderedAccessViews(MidSlots::kParentUav, 2, nullOutputs, nullptr);
+			}
 			BindMidInput(MidSlots::kFlightSrv, nullptr);
 			solarSource[level].swap(solarSourceScratch);
 			++st.solarIterCount;
@@ -277,18 +282,22 @@ void MiddleTransport::RunLevel(UINT level, bool hasEmitter, bool hasSky, UINT so
 			BindMidInput(MidSlots::kPreviousSrv, skySource[level]->srv.get());
 			DispatchSweepPair(skyFlight->uav.get(), SweepMidSkyNonHoriz, SweepMidSkyHoriz, SkyWidth / 4);
 			BindMidInput(MidSlots::kFlightSrv, skyFlight->srv.get());
+			// Publish and scatter read the same fourteen incident directions.
+			// The last iteration writes both targets from a single flight.
 			if (isLast) {
 				BindMidInput(MidSlots::kParentSrv, nullptr);
-				auto* atlas = sky->uav.get();
-				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-				auto* parentOut = (level + 1u < Levels) ? skyParent[level]->uav.get() : nullptr;
-				Dispatch(PublishMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kParentUav, parentOut);
-				atlas = nullptr;
-				context->CSSetUnorderedAccessViews(MidSlots::kSolvedUav, 1, &atlas, nullptr);
-				if (level > 0)
-					BindMidInput(MidSlots::kParentSrv, skyParent[level - 1]->srv.get());
+				ID3D11UnorderedAccessView* outputs[] = {
+					level + 1u < Levels ? skyParent[level]->uav.get() : nullptr,
+					sky->uav.get()
+				};
+				static_assert(MidSlots::kSolvedUav == MidSlots::kParentUav + 1u);
+				context->CSSetUnorderedAccessViews(MidSlots::kParentUav, 2, outputs, nullptr);
 			}
-			Dispatch(ScatterMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skySourceScratch->uav.get());
+			Dispatch(isLast ? PublishMidSky : ScatterMidSky, skyGroupsXY, skyGroupsXY, skyGroupsZ, MidSlots::kWaterSunOrSourceUav, skySourceScratch->uav.get());
+			if (isLast) {
+				ID3D11UnorderedAccessView* nullOutputs[2]{};
+				context->CSSetUnorderedAccessViews(MidSlots::kParentUav, 2, nullOutputs, nullptr);
+			}
 			BindMidInput(MidSlots::kFlightSrv, nullptr);
 			skySource[level].swap(skySourceScratch);
 			++st.skyIterCount;

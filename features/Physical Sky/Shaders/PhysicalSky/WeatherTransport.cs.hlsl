@@ -42,25 +42,24 @@ float MeanTransmission(float tau, float through)
 	return tau < 0.006 ? 1.0 - tau * (0.5 - tau / 6.0) : (1.0 - through) / tau;
 }
 
-// Compact shared-exponent RGB9E5 packing for nonnegative radiance in 16 KB TGSM (64x64x4B).
+// Compact shared-exponent RGB9E5 packing for nonnegative radiance.
 uint PackRGB9E5(float3 c)
 {
 	c = clamp(c, 0.0, 65408.0);
 	const float m = max(c.r, max(c.g, c.b));
 	if (m < 1e-7)
 		return 0u;
-	const int expShared = clamp(int(floor(log2(m))) + 16, 0, 31);
-	const float invDenom = exp2(float(24 - expShared));
+	// Convert the FP32 exponent bias (127) to the shared scale
+	// floor(log2(m)) + 16. Both powers of two are exactly representable.
+	const uint expShared = max(asuint(m) >> 23u, (127u - 16u)) - (127u - 16u);
+	const float invDenom = asfloat((127u + 24u - expShared) << 23u);
 	const uint3 q = min(uint3(round(c * invDenom)), 511u);
-	return q.r | (q.g << 9u) | (q.b << 18u) | (uint(expShared) << 27u);
+	return q.r | (q.g << 9u) | (q.b << 18u) | (expShared << 27u);
 }
 
 float3 UnpackRGB9E5(uint packed)
 {
-	if (packed == 0u)
-		return 0.0;
-	const int expShared = int(packed >> 27u);
-	const float scale = exp2(float(expShared - 24));
+	const float scale = asfloat(((packed >> 27u) + (127u - 24u)) << 23u);
 	return float3(packed & 511u, (packed >> 9u) & 511u, (packed >> 18u) & 511u) * scale;
 }
 
@@ -355,29 +354,14 @@ float TraceWaterSolarBeam(float2 startXY, float startAlt, uint3 selfCell, float 
 }
 
 // ============================================================================
-// Non-Horizontal Z-Slice Sweep in 16 KB RGB9E5 TGSM (Exact Anisotropic Shift!)
-// ============================================================================
+// Each group owns a tile and computes an overlapping upstream margin.
+// Only the owned pixels are published. Ping-pong packed outgoing light
+// between bands so each group sees the same incident field at the seam.
+RWTexture3D<uint> SolarCarry : register(u6);
+static const uint Edge = 24u;
+groupshared uint gSolarSlice[2][Edge * Edge];
 
-groupshared uint gSolarSlice[64][64];
-
-float3 SampleSliceBilinear64(float2 coord, float3 boundaryFallback)
-{
-	if (any(coord < -0.5) || any(coord > 63.5))
-		return boundaryFallback;
-	const float2 c = clamp(coord, 0.0, 63.0);
-	const int2 i0 = int2(floor(c));
-	const int2 i1 = min(i0 + 1, 63);
-	const float2 f = frac(c);
-	const float3 v00 = UnpackRGB9E5(gSolarSlice[i0.y][i0.x]);
-	const float3 v10 = UnpackRGB9E5(gSolarSlice[i0.y][i1.x]);
-	const float3 v01 = UnpackRGB9E5(gSolarSlice[i1.y][i0.x]);
-	const float3 v11 = UnpackRGB9E5(gSolarSlice[i1.y][i1.x]);
-	return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
-}
-
-// 32x32 = 1024 threads per group, each covering 2x2 cells of the 64x64 slice (10 groups total).
-// Halves per-thread register footprint (eliminates register spill) and doubles active warps.
-[numthreads(32, 32, 1)] void Sweep(uint3 gid : SV_GroupID, uint2 ltid : SV_GroupThreadID) {
+[numthreads(Edge, Edge, 1)] void Sweep(uint3 gid : SV_GroupID, uint2 lane : SV_GroupThreadID, uint index : SV_GroupIndex) {
 	if (gid.z >= 10u)
 		return;
 	const uint ray = TransportNonHorizRays[gid.z];
@@ -395,98 +379,87 @@ float3 SampleSliceBilinear64(float2 coord, float3 boundaryFallback)
 	const bool topDown = dir.z > 0;
 	const float zEntry = topDown ? float(TransportDims.z) : 0.0;
 
-	// Seed top/bottom entry boundary into TGSM slice.
-	[unroll] for (uint iy = 0u; iy < 2u; ++iy)
-	{
-		const uint y = ltid.y + iy * 32u;
-		[unroll] for (uint ix = 0u; ix < 2u; ++ix)
-		{
-			const uint x = ltid.x + ix * 32u;
-			const float3 initInc = TransportLevel > 0u ?
-			                           SampleParentFlight(float3(float(x) + 0.5, float(y) + 0.5, zEntry), ray, TransportDims, 1.0) :
-			                           0.0;
-			gSolarSlice[y][x] = PackRGB9E5(initInc);
-		}
-	}
-	GroupMemoryBarrierWithGroupSync();
-
-	// When vertical cell height exceeds horizontal cell width (aspect > 1, e.g. fine L2 or tall storm shells),
-	// sub-step through each Z-slice so horizontal shift per step never exceeds 1 cell (zero skipped columns!).
+	// Preserve the original quadrature, including the four-substep cap.
 	const bool diagonal = (dir.x != 0 || dir.y != 0);
 	const uint subSteps = diagonal ? clamp(uint(ceil(aspectZOverXY)), 1u, 4u) : 1u;
 	const float invSub = rcp(float(subSteps));
 	const float2 subShift = shiftXY * invSub;
 	const float subChord = chord * invSub;
 
-	[loop] for (uint step = 0u; step < TransportHeight; ++step)
+	const uint band = TransportRegionRect.x;
+	const uint depth = TransportRegionRect.y;
+	const uint first = band * depth;
+	const uint core = TransportRegionRect.z;
+	const uint halo = Edge - core;
+	const int2 origin = int2(gid.xy * core) - int2(dir.xy < 0) * int(halo);
+	const int2 pos = origin + int2(lane);
+	const int2 xy = clamp(pos, 0, int(TransportWidth - 1u));
+	const bool own = all(int2(gid.xy * core) <= pos) && all(pos < int2((gid.xy + 1u) * core));
+	const uint2 wrapXY = WrapTransportXY(xy, TransportLevel);
+	const uint readLayer = gid.z + 10u * (band & 1u);
+	const uint writeLayer = gid.z + 10u * ((band + 1u) & 1u);
+	uint packed;
+	if (first == 0u) {
+		const float3 initInc = SampleParentFlight(float3(float2(xy) + 0.5, zEntry), ray, TransportDims, 1.0);
+		packed = PackRGB9E5(initInc);
+	} else {
+		packed = SolarCarry[uint3(xy, readLayer)];
+	}
+	uint bank = 0;
+	gSolarSlice[bank][index] = packed;
+	// Bilinear weights and neighbour addresses stay fixed for the whole band.
+	const float2 target = float2(xy) + subShift;
+	const bool outside = any(target < -0.5) || any(target > 63.5);
+	const float2 clamped = clamp(target, 0.0, 63.0);
+	const float2 f = frac(clamped);
+	const int2 lo = int2(floor(clamped));
+	const int2 hi = min(lo + 1, 63);
+	const uint2 i0 = clamp(lo - origin, 0, int(Edge - 1u));
+	const uint2 i1 = clamp(hi - origin, 0, int(Edge - 1u));
+	[loop] for (uint step = first; step < min(first + depth, TransportHeight); ++step)
 	{
-		const uint z = topDown ? (TransportHeight - 1u - step) : step;
-		float3 af0 = 0.0, af1 = 0.0, af2 = 0.0, af3 = 0.0;
-
+		const uint z = topDown ? TransportHeight - 1u - step : step;
+		const uint zOut = z + ray * TransportHeight;
+		const float4 med = Medium.Load(int4(xy, z, 0));
+		const float3 srcTot = Previous.Load(int4(wrapXY, zOut, 0)).rgb * scale;
+		const float3 beam = min(srcTot, med.yzw * (scale * TransportMaterial[ray].y));
+		const float3 srcDiff = srcTot - beam;
+		const float tau = med.x * subChord;
+		const float through = exp(-tau);
+		const float mean = MeanTransmission(tau, through);
+		float3 accum = 0.0;
 		[loop] for (uint sub = 0u; sub < subSteps; ++sub)
 		{
-			const bool firstStep = (step == 0u && sub == 0u);
-			const float zFrac = float(z) + (topDown ? (1.0 - (float(sub) + 0.5) * invSub) : ((float(sub) + 0.5) * invSub));
-			uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
-			[unroll] for (uint idx = 0u; idx < 4u; ++idx)
-			{
-				const uint x = ltid.x + (idx & 1u) * 32u;
-				const uint y = ltid.y + (idx >> 1u) * 32u;
-				float3 inc;
-				if (firstStep || !diagonal) {
-					inc = UnpackRGB9E5(gSolarSlice[y][x]);
-				} else {
-					const float3 fallback = TransportLevel > 0u ?
-					                            SampleParentFlight(float3(float(x) + 0.5 + 0.5 * subShift.x, float(y) + 0.5 + 0.5 * subShift.y, zFrac), ray, TransportDims, 1.0) :
-					                            0.0;
-					inc = SampleSliceBilinear64(float2(x, y) + subShift, fallback);
-				}
-
-				const float4 med = Medium.Load(int4(x, y, z, 0));
-				float3 meanFlight = inc;
-				float3 outgoing = inc;
-				if (med.x > 0.0) {
-					const uint2 wrapXY = WrapTransportXY(int2(x, y), TransportLevel);
-					const float3 srcTot = Previous.Load(int4(wrapXY.x, wrapXY.y, z + ray * TransportDims.z, 0)).rgb * scale;
-					const float3 beam = min(srcTot, med.yzw * (scale * TransportMaterial[ray].y));
-					const float3 srcDiff = srcTot - beam;
-					const float tau = med.x * subChord;
-					const float through = exp(-tau);
-					const float mean = MeanTransmission(tau, through);
-					meanFlight = max(0.0, lerp(srcDiff, inc, mean));
-					outgoing = max(0.0, lerp(srcDiff, inc, through));
-					IntegrateSolarBeam(beam, tau, through, mean, gradientScale, outgoing, meanFlight);
-				}
-				const float3 contrib = meanFlight * invSub;
-				const uint pk = PackRGB9E5(outgoing);
-				if (idx == 0u) {
-					af0 += contrib;
-					p0 = pk;
-				} else if (idx == 1u) {
-					af1 += contrib;
-					p1 = pk;
-				} else if (idx == 2u) {
-					af2 += contrib;
-					p2 = pk;
-				} else {
-					af3 += contrib;
-					p3 = pk;
-				}
+			GroupMemoryBarrierWithGroupSync();
+			float3 inc;
+			if ((step == 0u && sub == 0u) || !diagonal) {
+				inc = UnpackRGB9E5(packed);
+			} else if (outside) {
+				const float zFrac = float(z) + (topDown ? (1.0 - (float(sub) + 0.5) * invSub) : ((float(sub) + 0.5) * invSub));
+				inc = SampleParentFlight(float3(float2(xy) + 0.5 + 0.5 * subShift, zFrac), ray, TransportDims, 1.0);
+			} else {
+				const float3 v00 = UnpackRGB9E5(gSolarSlice[bank][i0.y * Edge + i0.x]);
+				const float3 v10 = UnpackRGB9E5(gSolarSlice[bank][i0.y * Edge + i1.x]);
+				const float3 v01 = UnpackRGB9E5(gSolarSlice[bank][i1.y * Edge + i0.x]);
+				const float3 v11 = UnpackRGB9E5(gSolarSlice[bank][i1.y * Edge + i1.x]);
+				inc = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 			}
-			GroupMemoryBarrierWithGroupSync();
-			gSolarSlice[ltid.y][ltid.x] = p0;
-			gSolarSlice[ltid.y][ltid.x + 32u] = p1;
-			gSolarSlice[ltid.y + 32u][ltid.x] = p2;
-			gSolarSlice[ltid.y + 32u][ltid.x + 32u] = p3;
-			GroupMemoryBarrierWithGroupSync();
+			float3 outgoing = inc, meanFlight = inc;
+			if (med.x > 0.0) {
+				meanFlight = max(0.0, lerp(srcDiff, inc, mean));
+				outgoing = max(0.0, lerp(srcDiff, inc, through));
+				IntegrateSolarBeam(beam, tau, through, mean, gradientScale, outgoing, meanFlight);
+			}
+			accum += meanFlight * invSub;
+			packed = PackRGB9E5(outgoing);
+			bank ^= 1u;
+			gSolarSlice[bank][index] = packed;
 		}
-
-		const uint zOut = z + ray * TransportDims.z;
-		NewFlight[uint3(ltid.x, ltid.y, zOut)] = float4(af0, 0.0);
-		NewFlight[uint3(ltid.x + 32u, ltid.y, zOut)] = float4(af1, 0.0);
-		NewFlight[uint3(ltid.x, ltid.y + 32u, zOut)] = float4(af2, 0.0);
-		NewFlight[uint3(ltid.x + 32u, ltid.y + 32u, zOut)] = float4(af3, 0.0);
+		if (own)
+			NewFlight[uint3(xy, zOut)] = float4(accum, 0.0);
 	}
+	if (own && first + depth < TransportHeight)
+		SolarCarry[uint3(xy, writeLayer)] = packed;
 }
 
 // ============================================================================

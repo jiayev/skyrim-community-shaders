@@ -252,6 +252,7 @@ namespace
 		float virgaDensity = 0.15f;
 		float glaciation = 0.18f;
 		float windAdvectionScale = 1.f;
+		float cumulusOutflow = 0.f;
 	};
 
 	// Distances are in metres. Observational references for the elements, wave
@@ -276,6 +277,19 @@ namespace
 		.virgaDepthMeters = 320.f,
 		.virgaDensity = 0.16f,
 		.glaciation = 0.14f,
+		.cumulusOutflow = 0.58f,
+	};
+
+	// Independent moisture is off. Only active parents and their advected
+	// remnants supply this layer, even when regional weather is disabled.
+	constexpr MidCloudSpeciesPreset midAcFromTowers{
+		.coverage = 0.f,
+		.cloudForm = 0.82f,
+		.cellSpacingMeters = 420.f,
+		.baseThicknessMeters = 260.f,
+		.virgaDepthMeters = 0.f,
+		.virgaDensity = 0.f,
+		.cumulusOutflow = 1.f,
 	};
 
 	constexpr MidCloudSpeciesPreset midAsTranslucidus{
@@ -504,6 +518,7 @@ namespace
 			{ "cellStrength", preset.cellStrength },
 			{ "cellPattern", preset.cellPattern },
 			{ "stabilityBias", 0.f },
+			{ "cumulusOutflow", preset.cumulusOutflow },
 			{ "bandWavelengthMeters", preset.bandWavelengthMeters },
 			{ "bandBend", preset.bandBend },
 			{ "bandStrength", preset.bandStrength },
@@ -586,6 +601,7 @@ void PhysicalSky::DrawMiddleCloudSpeciesPresets()
 	option(T(TKEY("middle_species_mixed"), "Mixed middle clouds"), midMixed);
 	option(T(TKEY("middle_species_as_translucidus"), "Altostratus translucidus"), midAsTranslucidus);
 	option(T(TKEY("middle_species_as_opacus"), "Altostratus opacus"), midAsOpacus);
+	option(T(TKEY("middle_species_ac_from_towers"), "Altocumulus from cumulus or storm towers"), midAcFromTowers);
 	option(T(TKEY("middle_species_ac_perlucidus"), "Altocumulus stratiformis (perlucidus)"), midAcPerlucidus);
 	option(T(TKEY("middle_species_ac_opacus"), "Altocumulus stratiformis (opacus)"), midAcOpacus);
 	option(T(TKEY("middle_species_ac_undulatus"), "Altocumulus undulatus (waves)"), midAcUndulatus);

@@ -1,6 +1,7 @@
 #ifndef MIDDLE_TRANSPORT_COMMON_HLSLI
 #define MIDDLE_TRANSPORT_COMMON_HLSLI
 
+#include "PhysicalSky/CloudGeometry.hlsli"
 #include "PhysicalSky/WeatherTransportCommon.hlsli"
 
 // Shallow-3D nested radiative transport tailored to elevated middle-cloud shells (As / Ac):
@@ -12,6 +13,18 @@ static const uint3 MidTransportDims = uint3(32u, 32u, 8u);
 static const uint3 MidTransportSkyDims = uint3(16u, 16u, 8u);
 static const float MidTransportGuardCells = 3.0;
 static const float MidLocalShadowRangeMeters = 300.0;
+
+// From inside a shell the occupied distances are [0,x] and [y,z].
+// A grazing ray can dip below the bank and return on the other side.
+// Use the same radial projection and stable sphere roots as the view.
+float3 MiddleSunPath(float axis, float2 radialDelta, float limit)
+{
+	const float end = min(limit, WeatherSphereRoots(axis, min(radialDelta.y, 0.0)).y);
+	const float2 inner = WeatherSphereRoots(axis, max(radialDelta.x, 0.0));
+	if (inner.y > inner.x && inner.y > 0.0)
+		return float3(min(inner, end), end);
+	return end.xxx;
+}
 
 cbuffer MiddleTransportSolve : register(b11)
 {

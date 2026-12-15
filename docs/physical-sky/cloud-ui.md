@@ -10,18 +10,30 @@ shows a live altitude profile so the deck and cirrus heights can be read at a gl
    heights vary. This is the macro shape of the sky.
 2. **Low Clouds** — set the ordinary and storm layer bases independently in world metres, then tune base fade, erosion and extinction. In a legacy weather map, G selects the ordinary profile and A selects the storm profile. A mixed low-cloud map supplies the local thickness and billow strength directly.
 3. **Local Cloud** — place one authored cloud map in the world for hero shapes.
-4. **Cirrus** — add the high ice-cloud veil, with its own coverage/type weather and lighting.
-5. **Cloud Motion** — set the wind vector, internal development and disturbance. Development also advances the three-dimensional transport of moist air within convective clouds. Setting it to zero holds the current transport phase.
-6. **Lighting** — tune brightness, directional/view extinction, scattering, ambient response and the
+4. **Middle Clouds (As / Ac)** — choose an independent layer, cloud spreading from rising towers, or both.
+5. **Cirrus** — add the high ice-cloud veil, with its own coverage/type weather and lighting.
+6. **Cloud Motion** — set the wind vector, internal development and disturbance. Development also advances the three-dimensional transport of moist air within convective clouds. Setting it to zero holds the current transport phase.
+7. **Lighting** — tune brightness, directional/view extinction, scattering, ambient response and the
    advanced source integration.
-7. **Quality & Performance** — ray range, shadow-volume range and march step size. A shorter range and
+8. **Quality & Performance** — ray range, shadow-volume range and march step size. A shorter range and
    larger steps cost less; smaller steps keep more detail at a higher cost.
-8. **Vanilla Clouds** — the legacy geometry path and its relighting mixes, kept last because it is a
+9. **Vanilla Clouds** — the legacy geometry path and its relighting mixes, kept last because it is a
    separate renderer.
 
-The order is deliberate: distribution first, then physical placement and shape, then the second layer,
-then animation and light. It also keeps the expensive quality controls out of the way until the look
-is worth paying for.
+## Combining low and middle clouds
+
+Select **Enable middle clouds** and set **Middle cloud base** in world metres. A species preset preserves this height, the seed, wave direction and painted map influence. Existing scenes keep their saved settings until edited.
+
+| Desired sky                                       | Middle cloud species preset              | What to adjust                                                                                                                                                                                           |
+| ------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shallow cumulus with a separate layer above       | Altocumulus stratiformis (perlucidus)    | Leave **Cloud from rising towers** at 0. Keep the base above the shallow tops.                                                                                                                           |
+| Scattered towers growing through an existing bank | Mixed middle clouds                      | Starts at 0.52 coverage and 0.58 tower contribution. Reduce coverage to open more gaps.                                                                                                                  |
+| A skirt spreading from a deep tower               | Altocumulus from cumulus or storm towers | Starts at 0 coverage and 1.0 tower contribution. Place the middle base within reach of moist congestus or a cumulonimbus updraft. A shallow field or a detached ice anvil alone leaves this layer clear. |
+| A wet frontal deck with broken cloud underneath   | Altostratus opacus                       | Use regional moisture and widespread ascent with a low cloud bank. The middle base descends most in wet, precipitating folds.                                                                            |
+
+To isolate cloud spreading from towers, select **Altocumulus from cumulus or storm towers**. Set **Middle cloud coverage** and **Painted map influence** to zero. A painted map at full influence replaces both generated contributions. If no cloud forms, check the altitude profile. **Inversion height above cloud base** is relative to the low-cloud base, while **Middle cloud base** is an absolute altitude. For example, a low base of 1,750 m and an inversion 2,100 m above it put the cap near 3,850 m. A weak updraft can stop below the cap.
+
+In **Cloud Motion**, give **Middle / Cirrus Velocity** a different horizontal velocity from **Low Cloud Velocity**. Released patches drift with the middle wind while the parent moves with the low wind. **Development Speed** controls the supply and ageing of those patches. At zero, the development clock stops but the winds can still carry each layer.
 
 ## Painted weather maps
 
@@ -59,24 +71,26 @@ For a convective source, paint F where the rising air is supplied. H sets the re
 
 Use one linear 2D RGBA texture. The runtime weather grid is 512 × 512. A tileable 512 × 512 `R16G16B16A16_FLOAT` DDS preserves signed type values and maps one source texel to one weather texel.
 
-| Channel | Field                 | Range                                                                                                                                                                                                          |
-| ------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| R       | Low cloud coverage    | 0 to 1                                                                                                                                                                                                         |
-| G       | Low cloud type        | 0 to 1 across the original ordinary-layer profiles. Negative values extend stratus into the existing rain-deck profile down to −1                                                                              |
-| B       | Cumulonimbus coverage | 0 to 1                                                                                                                                                                                                         |
-| A       | Cumulonimbus type     | 0 (trail) through 0.5 (shoulder) to 1 (core) for mature storms and painted maps. Negative values (−1 to 0) store rooted developing storm cores growing smoothly from ~3.6 km up to the full core height at −1. |
+| Channel | Field                 | Range                                                                                                                                                                                         |
+| ------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R       | Low cloud coverage    | 0 to 1                                                                                                                                                                                        |
+| G       | Low cloud type        | 0 to 1 across the original ordinary-layer profiles. Negative values extend stratus into the existing rain-deck profile down to −1                                                             |
+| B       | Cumulonimbus coverage | 0 to 1                                                                                                                                                                                        |
+| A       | Cumulonimbus type     | Negative values set the developing profile, with −1 the deepest. For mature cells, 0 to 0.5 selects ice only. From 0.5 to 1 the fraction of B in the updraft rises linearly from zero to one. |
 
 Set B and A to zero for a low-cloud-only map. Export the channels as independent data values, with straight alpha and linear sampling. **Painted map influence** blends the asset into the generated weather. At 1 the DDS supplies the entire map. Select **None** to return to procedural weather.
 
 Place an optional `Weather.json` beside the DDS. For a 37.5 km brush, use `{"spanMeters":[37500,37500]}`. The centre is the world origin, the image axes follow world +X and +Y, and low wind advects the map and material together. A full painting automatically uses its recorded extent. Mixed sources use the configured world window so changing a weight leaves procedural features in place. Paintings with the same registered span can share that span directly. Ordinary cover repeats and storms occupy the central footprint. Set `"ordinaryAddress":"finite"` for a projected local crop. A blend containing a finite ordinary map also has a finite output window.
 
-**Save current RGBA weather map** in the low weather preview writes the final half-float grid, its registration, both layer-base heights and the wind offset at capture. Reuse the same material, layer bases and wind displacement to reproduce the cloud. The recorded wind offset is a reference for reproducing the capture. Loading the painting continues the scene wind. The ordinary cell organization and noise controls edit the generated map. The storm wavelength and noise algorithm control the fourth input. The cumulonimbus generator chooses a moist parent in the ordinary field. It first raises G within that parent, then writes the deep core and spreading anvil to BA. R is identical with convection on or off. In a repeating ordinary layer, the G precursor repeats with the rest of RG. BA occupies the central map footprint. Saved RGBA layouts can still use **Congestus tower development** to develop successive thermals over an ordinary cumulus profile.
+**Save current RGBA weather map** in the low weather preview writes the final half-float grid, its registration, both layer-base heights and the wind offset at capture. Reuse the same material, layer bases and wind displacement to reproduce the cloud. The recorded wind offset is a reference for reproducing the capture. Loading the painting continues the scene wind. The ordinary cell organization and noise controls edit the generated map. The storm wavelength and noise algorithm control the fourth input.
+
+The cumulonimbus generator chooses a moist parent and writes its shared base and flanking cumulus into RG. BA carries the upper cells and spreading anvil. In a repeating ordinary layer, RG repeats and BA occupies the central map footprint. For a painted storm, give the updraft a broad footprint in R. A high B and A over a dry patch can leave an overhang as the cloud rises away from the feeder. Place the anvil farther downwind by extending B with A near 0.5. Saved RGBA layouts can still use **Congestus tower development** to develop successive thermals over an ordinary cumulus profile.
 
 Cloud Curvature Radius applies globally to the cloud layers and their shadows. The slider gives the physical radius in kilometres. Existing configurations with a low-cloud curvature value retain their weather-shell geometry. Configurations without a cloud radius start at the configured planet radius.
 
 Old single-base settings supply the initial base altitude of both layers. Rendering uses native profile dimensions in metres and the registered map span. Legacy scene-wide multipliers do not rewrite authored type values.
 
-The peak visible extinction defaults for stratus, cumulus and a convective core are 0.045, 0.105 and 0.060 m⁻¹. For spherical liquid drops much larger than visible wavelengths, β ≈ 3 LWC / (2 ρw rₑ). The three full-density reference parcels use (liquid water content in g/m³, effective radius in µm) of (0.30, 10), (0.84, 12) and (0.72, 18). Local extinction also depends on the shaped condensate field. The storm core value represents its liquid portion. The existing profile models the anvil through a relative density curve. [Airborne stratocumulus extinction](https://doi.org/10.1029/2001JD001108) · [Aircraft measurements of stratiform and convective water content](https://doi.org/10.1175/2007JAS2522.1)
+The peak visible extinction defaults for stratus, cumulus and a convective core are 0.045, 0.105 and 0.060 m⁻¹. For spherical liquid drops much larger than visible wavelengths, β ≈ 3 LWC / (2 ρw rₑ). The three full-density reference parcels use (liquid water content in g/m³, effective radius in µm) of (0.30, 10), (0.84, 12) and (0.72, 18). Local extinction also depends on the shaped condensate field. The storm core value represents its liquid portion. The anvil has a separate, weaker extinction response that fades as the outflow thins. [Airborne stratocumulus extinction](https://doi.org/10.1029/2001JD001108) · [Aircraft measurements of stratiform and convective water content](https://doi.org/10.1175/2007JAS2522.1)
 
 ## Page layout
 

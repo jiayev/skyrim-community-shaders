@@ -62,6 +62,7 @@ bool CloudWeatherLayerMayBeOccupied(float coverage, float2 type, float2 height, 
 	return false;
 }
 
+groupshared uint ConvectiveSupport[64];
 groupshared float4 CloudWeatherMax[64];
 groupshared float3 CloudWeatherMin[64];                         // two legacy types and negative maximum column depth
 groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, profiles
@@ -107,12 +108,28 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 			lo.z = min(lo.z, -TexCloudBody.Load(int3(texel, 0)).r);
 		}
 	}
+	// The volume and profile share the world window, but not the resolution.
+	// Include adjacent columns for hardware trilinear filtering.
+	const bool convection = (FiniteCloudWeather & WeatherHasConvection) != 0u;
+	uint occupied = 0u;
+	[branch] if (convection)
+	{
+		uint2 dimensions;
+		TexConvectionMask.GetDimensions(dimensions.x, dimensions.y);
+		const uint2 size = dimensions / CloudWeatherTiles + 2u;
+		if (lane < size.x * size.y) {
+			const int2 p = int2(tile * dimensions / CloudWeatherTiles + uint2(lane % size.x, lane / size.x)) - 1;
+			occupied = TexConvectionMask.Load(int3(p, 0)) & 0x00ffffffu;
+		}
+	}
+	ConvectiveSupport[lane] = occupied;
 	CloudWeatherMax[lane] = hi;
 	CloudWeatherMin[lane] = lo;
 	GroupMemoryBarrierWithGroupSync();
 	[unroll] for (uint stride = 32u; stride > 0u; stride >>= 1)
 	{
 		if (lane < stride) {
+			ConvectiveSupport[lane] |= ConvectiveSupport[lane + stride];
 			CloudWeatherMax[lane] = max(CloudWeatherMax[lane], CloudWeatherMax[lane + stride]);
 			CloudWeatherMin[lane] = min(CloudWeatherMin[lane], CloudWeatherMin[lane + stride]);
 		}
@@ -133,8 +150,19 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 		const float2 low = (metres - bases.x) / WeatherLayerDepthMeters.x + padding;
 		const float columnBottom = (FiniteCloudWeather & WeatherHasBody) != 0u ? -CumulusBaseAllowance : 0.;
 		const bool columnOccupied = minFields.z < 0.0 && low.y * WeatherLayerDepthMeters.x >= columnBottom && low.x * WeatherLayerDepthMeters.x <= -minFields.z;
-		const bool profileOccupied = (anvil.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.z, stormType, anvil, 1u)) ||
-		                             (low.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.x, float2(type.x, coverage.y), low, 0u));
+		bool stormOccupied = false;
+		[branch] if (convection)
+		{
+			// One support bit per two volume levels, plus half a voxel for interpolation.
+			const uint2 band = uint2(clamp(floor(anvil * 24.0 + float2(-0.25, 0.25)), 0.0, 23.0));
+			const uint mask = (2u << band.y) - (1u << band.x);
+			stormOccupied = anvil.y >= 0.0 && anvil.x <= 1.0 && (ConvectiveSupport[0] & mask) != 0u;
+		}
+		else
+		{
+			stormOccupied = anvil.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.z, stormType, anvil, 1u);
+		}
+		const bool profileOccupied = stormOccupied || (low.y >= 0.0 && CloudWeatherLayerMayBeOccupied(coverage.x, float2(type.x, coverage.y), low, 0u));
 		const uint bit = 1u << lane;
 		CloudWeatherEmptySlices[lane] = uint2(columnOccupied ? 0u : bit, profileOccupied ? 0u : bit);
 	}

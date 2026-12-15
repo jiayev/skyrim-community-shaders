@@ -114,7 +114,7 @@ float2 SampleWaterExtLevel(float2 worldXYM, float altM, uint level, float4 zMeta
 	const float4 zMeta = MidZMeta();
 	const float stepXY = layout.w;
 	const float stepZ = zMeta.x;
-	const float invR2 = rcp(max(zMeta.w * GAME_UNIT_TO_M, 1e6));  // 1 / (2*R_planet) in 1/m
+	const float diameterM = zMeta.w * GAME_UNIT_TO_M;
 
 	const float2 startXY = layout.xy + (float2(p.xy) + 0.5) * stepXY;
 	const float startAlt = zMeta.y + (float(p.z) + 0.5) * stepZ;
@@ -123,53 +123,55 @@ float2 SampleWaterExtLevel(float2 worldXYM, float altM, uint level, float4 zMeta
 	const float4 selfExt = MidWaterExt.Load(int4(p + uint3(MidTransportLevel * MidTransportDims.x, 0u, 0u), 0));
 	const float4 selfSun = MidWaterSun.Load(int4(p + uint3(MidTransportLevel * MidTransportDims.x, 0u, 0u), 0));
 
-	// Compute curved-shell exit distance along sunDir (handles positive, horizontal, AND negative sunset elevations!).
-	// Curved altitude along ray: h(s) = startAlt + s*sunDir.z + s^2 * dot(sunDir.xy, sunDir.xy) / (2*R).
-	const float horizSq = dot(sunDir.xy, sunDir.xy);
-	const float a = horizSq * invR2;
-	const float b = sunDir.z;
-	// Solve h(s) = zMax for upper shell exit: a*s^2 + b*s - (zMax - startAlt) = 0.
-	const float dzTop = max(zMeta.z - startAlt, 0.0);
-	float maxDistM = 180000.0;
-	if (a > 1e-12) {
-		const float discTop = max(b * b + 4.0 * a * dzTop, 0.0);
-		maxDistM = min(maxDistM, (-b + sqrt(discTop)) / (2.0 * a));
-	} else if (b > 1e-5) {
-		maxDistM = min(maxDistM, dzTop / b);
-	}
-	// If sun points downward (grazing below horizon), also stop if ray exits bottom of shell before curving back up.
-	if (b < -1e-5) {
-		const float dzBot = max(startAlt - zMeta.y, 0.0);
-		const float discBot = b * b - 4.0 * a * dzBot;
-		if (discBot >= 0.0 && a > 1e-12) {
-			const float exitBot = (-b - sqrt(discBot)) / (2.0 * a);
-			if (exitBot > 0.0)
-				maxDistM = min(maxDistM, exitBot);
-		}
-	}
-	maxDistM = max(maxDistM, 0.0);
+	// Work in metres throughout. The weather datum is tangent at world XY
+	// zero, so each cell has its own radial projection of the sun direction.
+	const float3 origin = float3(startXY, WeatherCloudWorldHeight(startXY, startAlt, diameterM));
+	const float axis = dot(origin, sunDir) + 0.5 * diameterM * sunDir.z;
+	const float2 delta = (startAlt - zMeta.yz) * (diameterM + startAlt + zMeta.yz);
+	const float4 root = MidLevelGrid(0u);
+	const float2 toEdge = root.xy + step(0.0, sunDir.xy) * (root.w * MidTransportDims.xy) - startXY;
+	const float2 exitXY = abs(toEdge) / max(abs(sunDir.xy), 1e-8);
+	const float3 path = MiddleSunPath(axis, delta, min(180000.0, min(exitXY.x, exitXY.y)));
 
-	// Adaptive multi-scale march from fine current level seamlessly out into parent coarse levels.
-	float outerNative = 0.0;
+	// The two halves of the solar chord through this voxel need not be
+	// symmetric. Use the forward half for the view and both for the mean
+	// collision source. Account for material between the local handoff and
+	// the voxel face even if the first march sample lies kilometres away.
+	const float2 offsets = float2(-0.5, 0.5) * stepZ;
+	const float2 cellDelta = -offsets * (diameterM + 2.0 * startAlt + offsets);
+	const float side = 0.5 * stepXY / max(max(abs(sunDir.x), abs(sunDir.y)), 1e-5);
+	const float forward = MiddleSunPath(axis, cellDelta, side).x;
+	const float backward = MiddleSunPath(-axis, cellDelta, side).x;
+	const float selfScale = (forward + backward) / stepZ;
+	float2 farDepth = selfExt.xy * (max(forward - MidLocalShadowRangeMeters, 0.0) / stepZ);
 	float outerReduced = 0.0;
-	float farNative = 0.0;
-	float farReduced = 0.0;
 
-	const float maxHoriz = max(max(abs(sunDir.x), abs(sunDir.y)), 1e-5);
-	const float selfChordM = min(stepZ / max(abs(sunDir.z), 1e-5), stepXY / maxHoriz);
-	const float selfScale = selfChordM / max(stepZ, 1.0);
-
-	float s = 0.5 * selfChordM;
+	float s = forward;
 	uint curLevel = MidTransportLevel;
-	[loop] for (uint iter = 0u; iter < 48u && s < maxDistM && outerReduced < 40.0; ++iter)
+	[loop] for (uint iter = 0u; iter < 48u && s < path.z && outerReduced < 40.0; ++iter)
 	{
-		const float levelStep = MidLevelGrid(curLevel).w;
-		const float ds = clamp(min(stepZ / max(abs(sunDir.z), 0.08), 0.85 * levelStep), 80.0, max(maxDistM - s, 1.0));
-		const float sMid = s + 0.5 * ds;
-		const float2 xy = startXY + sunDir.xy * sMid;
-		const float alt = startAlt + b * sMid + a * sMid * sMid;
-		if (alt > zMeta.z || alt < zMeta.y)
+		const bool first = s < path.x;
+		if (!first)
+			s = max(s, path.y);
+		const float end = first ? path.x : path.z;
+		if (s >= end)
 			break;
+
+		const float levelStep = MidLevelGrid(curLevel).w;
+		const float slope = abs(axis + s) / (0.5 * diameterM + startAlt);
+		const float spacing = min(0.5 * stepZ / max(slope, 0.04), 0.85 * levelStep);
+		// Share the fixed budget across both occupied spans. Split at the
+		// handoff so the far integral never samples the near side of it.
+		const float second = first ? path.z - path.y : 0.0;
+		const float remaining = max(1.0, 48.0 - iter - (second > 0.0 ? 1.0 : 0.0));
+		const float stepM = max(spacing, (end - s + second) / remaining);
+		const float stop = s < MidLocalShadowRangeMeters ? min(end, MidLocalShadowRangeMeters) : end;
+		const float next = min(stop, s + stepM);
+		const float ds = next - s;
+		const float sMid = s + 0.5 * ds;
+		const float3 pos = origin + sunDir * sMid;
+		const float2 xy = pos.xy;
+		const float alt = clamp(WeatherCloudAltitude(pos, diameterM), zMeta.y, zMeta.z);
 
 		float2 ext = SampleWaterExtLevel(xy, alt, curLevel, zMeta);
 		while (ext.x < 0.0 && curLevel > 0u) {
@@ -179,24 +181,14 @@ float2 SampleWaterExtLevel(float2 worldXYM, float altM, uint level, float4 zMeta
 		if (ext.x < 0.0)
 			break;
 
-		const float dNative = ext.x * (ds / max(stepZ, 1.0));
-		const float dReduced = ext.y * (ds / max(stepZ, 1.0));
-		outerNative += dNative;
-		outerReduced += dReduced;
-
-		// Only accumulate far shadow depth strictly beyond MidLocalShadowRangeMeters (zero double-counting with local probes).
-		const float farStart = max(s, MidLocalShadowRangeMeters);
-		const float farLen = max((s + ds) - farStart, 0.0);
-		if (farLen > 0.0) {
-			const float fracFar = farLen / max(ds, 1e-6);
-			farNative += dNative * fracFar;
-			farReduced += dReduced * fracFar;
-		}
-		s += ds;
+		outerReduced += ext.y * (ds / stepZ);
+		if (s >= MidLocalShadowRangeMeters)
+			farDepth += ext * (ds / stepZ);
+		s = next;
 	}
 
 	const uint3 outDepthCoord = uint3(p.x, p.y, p.z + MidTransportLevel * MidTransportDims.z);
-	NewMidSolarDepth[outDepthCoord] = min(float2(farNative, farReduced) * MidTransportSunScale, 80.0);
+	NewMidSolarDepth[outDepthCoord] = min(farDepth * MidTransportSunScale, 80.0);
 
 	// Exact collision-weighted direct broad-scattered solar source inside this voxel:
 	// exp(-tau_outside) * (1 - exp(-tau_cell)) / tau_cell.
@@ -345,7 +337,8 @@ void SolveCoupledHorizCone8(uint colSlot, uint z, float tauZ, float3 src, float3
 }
 
 // 4 columns x 8 Z-slices = 32 threads (one full SIMD warp per threadgroup).
-[numthreads(8, 4, 1)] void SweepMidHoriz(uint2 gid : SV_GroupID, uint2 ltid : SV_GroupThreadID) {
+void SweepMidColumns(uint2 gid, uint2 ltid, uint3 dims, float xyScale, bool sky)
+{
 	if (gid.y >= 4u)
 		return;
 	const uint ray = MidHorizRays[gid.y];
@@ -353,47 +346,55 @@ void SolveCoupledHorizCone8(uint colSlot, uint z, float tauZ, float3 src, float3
 	const bool xAxis = dir.x != 0;
 	const uint col = gid.x * 4u + ltid.y;
 	const uint z = ltid.x;
-	const uint cols = xAxis ? MidTransportDims.y : MidTransportDims.x;
-	const bool active = col < cols;
-	const uint steps = xAxis ? MidTransportDims.x : MidTransportDims.y;
-
-	const float4 layout = MidLevelGrid(MidTransportLevel);
-	const float4 zMeta = MidZMeta();
-	const float aspectZOverXY = zMeta.x / max(layout.w, 1.0);
-
+	const uint steps = xAxis ? dims.x : dims.y;
+	const float aspectZOverXY = MidZMeta().x / max(xyScale * MidLevelGrid(MidTransportLevel).w, 1.0);
 	const float a = MidTransportMaterial[ray].z;
 	const float escape = 1.0 - a * MidTransportMaterial[ray].x;
 	const float scale = a / escape;
+	const int3 entry = int3(dir > 0) * (int3(dims) - 1);
+	int3 p = xAxis ? int3(entry.x, col, z) : int3(col, entry.y, z);
+	const float3 root = sky ? MidSkyBoundary.Load(int3(ray, z, 0)).rgb : 0.0;
+	const float3 rootBelow = sky ? MidSkyBoundary.Load(int3(6u, 0, 0)).rgb : 0.0;
+	const float3 rootAbove = sky ? MidSkyBoundary.Load(int3(7u, 7, 0)).rgb : 0.0;
+	float3 incoming = MidTransportLevel > 0u ?
+	                      SampleMidParent(float3(p) + 0.5 + 0.5 * float3(dir), ray, dims, xyScale).rgb :
+	                      root;
 
-	const int3 entry = int3(dir > 0) * (int3(MidTransportDims) - 1);
-	int3 p = xAxis ? int3(entry.x, int(min(col, cols - 1u)), int(z)) : int3(int(min(col, cols - 1u)), entry.y, int(z));
-	float3 incoming = active && MidTransportLevel > 0u ?
-	                      SampleMidParent(float3(p) + 0.5 + 0.5 * float3(dir), ray, MidTransportDims, 1.0).rgb :
-	                      0.0;
-
-	[loop] for (uint s = 0u; s < steps; ++s)
+	// Both widths are multiples of four. Prefetch independent reads before
+	// entering the serial cone solve. Carry the outgoing beam in ray order.
+	[loop] for (uint s = 0u; s < steps; s += 4u)
 	{
-		const float tauZ = active ? MidMedium.Load(int4(p, 0)).x * escape : 0.0;
-		const float3 src = active ? MidPrevious.Load(int4(p + int3(0, 0, int(ray * MidTransportDims.z)), 0)).rgb * scale : 0.0;
-		const float3 boundBelow = active && MidTransportLevel > 0u ? SampleMidParent(float3(p) + float3(0.5, 0.5, -0.5), ray, MidTransportDims, 1.0).rgb : 0.0;
-		const float3 boundAbove = active && MidTransportLevel > 0u ? SampleMidParent(float3(p) + float3(0.5, 0.5, 8.5), ray, MidTransportDims, 1.0).rgb : 0.0;
-
-		float3 meanFlight, outgoing;
-		SolveCoupledHorizCone8(ltid.y, z, tauZ, src, incoming, aspectZOverXY, boundBelow, boundAbove, meanFlight, outgoing);
-		if (active)
-			NewMidFlight[p + int3(0, 0, int(ray * MidTransportDims.z))] = float4(meanFlight, 0.0);
-		incoming = outgoing;
-		p -= dir;
+		float tauZ[4];
+		float3 src[4], below[4], above[4];
+		[unroll] for (int k = 0; k < 4; ++k)
+		{
+			const int3 q = p - k * dir;
+			tauZ[k] = MidMedium.Load(int4(q, 0)).x * escape;
+			src[k] = MidPrevious.Load(int4(q + int3(0, 0, int(ray * dims.z)), 0)).rgb * scale;
+			below[k] = MidTransportLevel > 0u ? SampleMidParent(float3(q) + float3(0.5, 0.5, -0.5), ray, dims, xyScale).rgb : rootBelow;
+			above[k] = MidTransportLevel > 0u ? SampleMidParent(float3(q) + float3(0.5, 0.5, 8.5), ray, dims, xyScale).rgb : rootAbove;
+		}
+		[loop] for (uint j = 0; j < 4u; ++j)
+		{
+			float3 meanFlight, outgoing;
+			SolveCoupledHorizCone8(ltid.y, z, tauZ[j], src[j], incoming, aspectZOverXY, below[j], above[j], meanFlight, outgoing);
+			NewMidFlight[p + int3(0, 0, int(ray * dims.z))] = float4(meanFlight, 0.0);
+			incoming = outgoing;
+			p -= dir;
+		}
 	}
+}
+
+[numthreads(8, 4, 1)] void SweepMidHoriz(uint2 gid : SV_GroupID, uint2 ltid : SV_GroupThreadID) {
+	SweepMidColumns(gid, ltid, MidTransportDims, 1.0, false);
 }
 
 // ============================================================================
 // Seed, Scatter & Publish (Solar 32x32x8)
 // ============================================================================
 
-void SolveMidScatterCell(uint3 p, uint3 dims, float tauZ, float3 directBeam, float aspectZOverXY)
+void SolveMidScatterCell(uint3 p, uint3 dims, float tauZ, float3 directBeam, float aspectZOverXY, MidAngularFlight incoming)
 {
-	const MidAngularFlight incoming = ReadMidAngularFlight(p, dims.z);
 	float3 residual[TransportDirections], meanResidual = 0.0;
 	float diagonal = 0.0;
 	[unroll] for (uint j = 0u; j < TransportDirections; ++j)
@@ -455,16 +456,20 @@ void SolveMidScatterCell(uint3 p, uint3 dims, float tauZ, float3 directBeam, flo
 	}
 }
 
-	[numthreads(4, 4, 4)] void ScatterMidSolar(uint3 p : SV_DispatchThreadID)
+void ScatterMidSolarCell(uint3 p, MidAngularFlight incoming)
 {
-	if (any(p >= MidTransportDims))
-		return;
 	const float4 medium = MidMedium.Load(int4(p, 0));
 	const float aspectZOverXY = MidZMeta().x / max(MidLevelGrid(MidTransportLevel).w, 1.0);
-	SolveMidScatterCell(p, MidTransportDims, medium.x, medium.yzw, aspectZOverXY);
+	SolveMidScatterCell(p, MidTransportDims, medium.x, medium.yzw, aspectZOverXY, incoming);
 }
 
-[numthreads(4, 4, 4)] void PublishMidSolar(uint3 p : SV_DispatchThreadID) {
+[numthreads(4, 4, 4)] void ScatterMidSolar(uint3 p : SV_DispatchThreadID) {
+	if (all(p < MidTransportDims))
+		ScatterMidSolarCell(p, ReadMidAngularFlight(p, MidTransportDims.z));
+}
+
+	[numthreads(4, 4, 4)] void PublishMidSolar(uint3 p : SV_DispatchThreadID)
+{
 	if (any(p >= MidTransportDims))
 		return;
 	const MidAngularFlight incoming = ReadMidAngularFlight(p, MidTransportDims.z);
@@ -483,15 +488,16 @@ void SolveMidScatterCell(uint3 p, uint3 dims, float tauZ, float3 directBeam, flo
 	MidSolved[base + uint3(1u * MidTransportDims.x, 0u, 0u)] = float4(fl[4], fl[5], fl[6], fl[7]);
 	MidSolved[base + uint3(2u * MidTransportDims.x, 0u, 0u)] = float4(fl[8], fl[9], fl[10], fl[11]);
 	MidSolved[base + uint3(3u * MidTransportDims.x, 0u, 0u)] = float4(fl[12], fl[13], meanRgb.r, meanRgb.b);
+	// Reuse this flight for the next iteration before releasing it.
+	ScatterMidSolarCell(p, incoming);
 }
 
-	// ============================================================================
-	// Multi-Scale 14-Direction Sky Ambient Transport (16x16x8)
-	// ============================================================================
+// ============================================================================
+// Multi-Scale 14-Direction Sky Ambient Transport (16x16x8)
+// ============================================================================
 
-	// Restrict 2x2 horizontal solar water cells into one sky cell while preserving all 8 Z-slices.
-	[numthreads(4, 4, 4)] void MidSkyMaterial(uint3 p : SV_DispatchThreadID)
-{
+// Restrict 2x2 horizontal solar water cells into one sky cell while preserving all 8 Z-slices.
+[numthreads(4, 4, 4)] void MidSkyMaterial(uint3 p : SV_DispatchThreadID) {
 	if (any(p >= MidTransportSkyDims))
 		return;
 	const int3 base = int3(2u * p.x + MidTransportLevel * MidTransportDims.x, 2u * p.y, p.z);
@@ -502,7 +508,8 @@ void SolveMidScatterCell(uint3 p, uint3 dims, float tauZ, float3 directBeam, flo
 	NewMidMedium[p] = float4(0.25 * sum, 0.0, 0.0, 0.0);
 }
 
-[numthreads(4, 4, 4)] void SeedMidSky(uint3 p : SV_DispatchThreadID) {
+	[numthreads(4, 4, 4)] void SeedMidSky(uint3 p : SV_DispatchThreadID)
+{
 	if (any(p >= MidTransportSkyDims))
 		return;
 	if (MidTransportLevel == 0u) {
@@ -589,52 +596,18 @@ float3 SampleSliceBilinear16(float2 coord, float3 boundaryFallback)
 
 	[numthreads(8, 4, 1)] void SweepMidSkyHoriz(uint2 gid : SV_GroupID, uint2 ltid : SV_GroupThreadID)
 {
-	if (gid.y >= 4u)
-		return;
-	const uint ray = MidHorizRays[gid.y];
-	const int3 dir = TransportAxis[ray];
-	const bool xAxis = dir.x != 0;
-	const uint col = gid.x * 4u + ltid.y;
-	const uint z = ltid.x;
-	const uint cols = xAxis ? MidTransportSkyDims.y : MidTransportSkyDims.x;
-	const bool active = col < cols;
-	const uint steps = xAxis ? MidTransportSkyDims.x : MidTransportSkyDims.y;
+	SweepMidColumns(gid, ltid, MidTransportSkyDims, 2.0, true);
+}
 
-	const float4 layout = MidLevelGrid(MidTransportLevel);
-	const float4 zMeta = MidZMeta();
-	const float aspectZOverXY = zMeta.x / max(2.0 * layout.w, 1.0);
-
-	const float a = MidTransportMaterial[ray].z;
-	const float escape = 1.0 - a * MidTransportMaterial[ray].x;
-	const float scale = a / escape;
-
-	const int3 entry = int3(dir > 0) * (int3(MidTransportSkyDims) - 1);
-	int3 p = xAxis ? int3(entry.x, int(min(col, cols - 1u)), int(z)) : int3(int(min(col, cols - 1u)), entry.y, int(z));
-	float3 incoming = active ? (MidTransportLevel > 0u ? SampleMidParent(float3(p) + 0.5 + 0.5 * float3(dir), ray, MidTransportSkyDims, 2.0).rgb : MidSkyBoundary.Load(int3(ray, z, 0)).rgb) : 0.0;
-	const float3 rootBelow = MidSkyBoundary.Load(int3(6u, 0, 0)).rgb;
-	const float3 rootAbove = MidSkyBoundary.Load(int3(7u, 7, 0)).rgb;
-
-	[loop] for (uint s = 0u; s < steps; ++s)
-	{
-		const float tauZ = active ? MidMedium.Load(int4(p, 0)).x * escape : 0.0;
-		const float3 src = active ? MidPrevious.Load(int4(p + int3(0, 0, int(ray * MidTransportSkyDims.z)), 0)).rgb * scale : 0.0;
-		const float3 boundBelow = active ? (MidTransportLevel > 0u ? SampleMidParent(float3(p) + float3(0.5, 0.5, -0.5), ray, MidTransportSkyDims, 2.0).rgb : rootBelow) : 0.0;
-		const float3 boundAbove = active ? (MidTransportLevel > 0u ? SampleMidParent(float3(p) + float3(0.5, 0.5, 8.5), ray, MidTransportSkyDims, 2.0).rgb : rootAbove) : 0.0;
-
-		float3 meanFlight, outgoing;
-		SolveCoupledHorizCone8(ltid.y, z, tauZ, src, incoming, aspectZOverXY, boundBelow, boundAbove, meanFlight, outgoing);
-		if (active)
-			NewMidFlight[p + int3(0, 0, int(ray * MidTransportSkyDims.z))] = float4(meanFlight, 0.0);
-		incoming = outgoing;
-		p -= dir;
-	}
+void ScatterMidSkyCell(uint3 p, MidAngularFlight incoming)
+{
+	const float aspectZOverXY = MidZMeta().x / max(2.0 * MidLevelGrid(MidTransportLevel).w, 1.0);
+	SolveMidScatterCell(p, MidTransportSkyDims, MidMedium.Load(int4(p, 0)).x, 0.0, aspectZOverXY, incoming);
 }
 
 [numthreads(4, 4, 4)] void ScatterMidSky(uint3 p : SV_DispatchThreadID) {
-	if (any(p >= MidTransportSkyDims))
-		return;
-	const float aspectZOverXY = MidZMeta().x / max(2.0 * MidLevelGrid(MidTransportLevel).w, 1.0);
-	SolveMidScatterCell(p, MidTransportSkyDims, MidMedium.Load(int4(p, 0)).x, 0.0, aspectZOverXY);
+	if (all(p < MidTransportSkyDims))
+		ScatterMidSkyCell(p, ReadMidAngularFlight(p, MidTransportSkyDims.z));
 }
 
 #ifdef CLOUD_SKY_UNIT_RESPONSE
@@ -682,5 +655,7 @@ cbuffer SkyUnitParameters : register(b7)
 #else
 	MidSolved[base] = float4(upperRgb / max(upperW, 1e-8), gXY.x);
 	MidSolved[base + uint3(MidTransportSkyDims.x, 0u, 0u)] = float4(lowerRgb / max(lowerW, 1e-8), gXY.y);
+	// Reuse this flight for the next iteration before releasing it.
+	ScatterMidSkyCell(p, incoming);
 #endif
 }

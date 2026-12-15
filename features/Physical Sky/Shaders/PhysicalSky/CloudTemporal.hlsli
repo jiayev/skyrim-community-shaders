@@ -384,6 +384,12 @@ void StoreUpperCloudPixel(VolumetricCloudResult upper, uint2 tid)
 	float4 color = TexVolLowLum[tid], metadata = TexVolLowAux[tid], motion = TexVolLowStormMotion[tid];
 	float2 lightning = TexLightningTrace[tid];
 	CompositeUpperCloud(upper, transmission, color, metadata, motion, lightning);
+	// With no storms or local volumes the only independent motion is
+	// middle-cloud wind. Carry its visible opacity in the spare height
+	// channel so the clear reproject pass can keep t58 unbound.
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	if (info.middleLayer.z > 0.0 && info.stormCount == 0u && info.voxelCount == 0u)
+		metadata.w = motion.w;
 	RWTexTr[tid] = transmission;
 	RWTexLum[tid] = color;
 	RWTexAux[tid] = metadata;
@@ -401,10 +407,10 @@ void RenderUpperViewPixel(uint2 tid)
 	const float deviceDepth = TexDepth[pixel];
 	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 : SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
 	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-	// Integrate middle segments deterministically; the checkerboard already
-	// moves the view ray. Filter noise by the screen footprint, not march length.
+	// The checkerboard already moves the view ray. Keep the integration
+	// deterministic and derive the pixel footprint at display resolution.
 	const float2 pixelFootprint = 2.0 / max(abs(float2(FrameBuffer::CameraProj[0][0], FrameBuffer::CameraProj[1][1])) * info.activeFrameDim, 1.0);
-	const VolumetricCloudResult upper = RenderUpperCloudRay(direction, eye, sceneDistance, max(pixelFootprint.x, pixelFootprint.y));
+	const VolumetricCloudResult upper = RenderUpperCloudRay(direction, eye, sceneDistance, DecodeCloudDepth(TexVolLowAux[tid].x), max(pixelFootprint.x, pixelFootprint.y));
 	StoreUpperCloudPixel(upper, tid);
 }
 
@@ -527,6 +533,12 @@ groupshared uint UpperTileActive;
 		stormMotion = spatialStormMotion;
 #endif
 	}
+#ifdef CLOUD_REPROJECT_NO_TRANSIENTS
+	// Rebuild the same opacity-weighted vector as the full motion buffer
+	// after bilateral reconstruction, including mixed low/middle pixels.
+	if (info.middleLayer.z > 0.0)
+		stormMotion = float4(MiddleWindAndFlags.zw, 0.0, 1.0) * motionMetadata.w;
+#endif
 	const float3 ray = CloudScreenRay(pixel);
 	float uncertainty, depth;
 	const float3 displacement = CloudSampleDisplacement(ray, motionMetadata, motionOpacity, stormMotion, uncertainty, depth);

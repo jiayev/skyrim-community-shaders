@@ -10,6 +10,7 @@ groupshared float4 ReflectionWeights[CloudReflectionSegments];
 groupshared float4 ReflectionMotion[CloudReflectionSegments];
 groupshared float2 ReflectionLightning[CloudReflectionSegments];
 groupshared uint ReflectionUpperVisible;
+groupshared float ReflectionLowerDistance;
 
 // Both layers use the same ordered reduction and shared-memory storage.
 // Direct and forward transport retain their own transmission coefficients.
@@ -20,7 +21,9 @@ void ReduceCloudReflection(VolumetricCloudResult value, uint lane, bool upperLay
 	ReflectionAmbient[lane] = float4(value.transportLum, value.rawTransmission.y);
 	ReflectionWeights[lane] = value.integralWeights;
 	ReflectionMotion[lane] = value.stormMotion;
-	ReflectionLightning[lane] = value.lightning;
+	// Upper segments have no lightning. Reuse its front-to-back
+	// reduction for opacity up to the lower hit.
+	ReflectionLightning[lane] = upperLayer ? float2(value.layerPrefix, 0.0) : value.lightning;
 	GroupMemoryBarrierWithGroupSync();
 
 	[unroll] for (uint stride = 1u; stride < CloudReflectionSegments; stride *= 2u)
@@ -101,6 +104,7 @@ void TrimUpperCloudReflection(inout VolumetricCloudResult value, uint lane)
 	VolumetricCloudResult lower = (VolumetricCloudResult)0;
 	if (lane == 0u) {
 		lower = ResolveCloudReflection();
+		ReflectionLowerDistance = lower.cloud_depth;
 		if (hasUpper) {
 			const float first = UpperCloudFirstDistance(eye, direction, 0.0);
 			ReflectionUpperVisible = first < 1e30 && (lower.transmittance.x > 0.0 || !UpperCloudOccluded(first, EncodeCloudDepth(lower.cloud_depth)));
@@ -112,11 +116,12 @@ void TrimUpperCloudReflection(inout VolumetricCloudResult value, uint lane)
 		GroupMemoryBarrierWithGroupSync();
 		hasUpper = ReflectionUpperVisible != 0u;
 		if (hasUpper) {
-			VolumetricCloudResult segment = RenderUpperCloudRay(direction, eye, 0.0, footprint, stratum);
+			VolumetricCloudResult segment = RenderUpperCloudRay(direction, eye, 0.0, ReflectionLowerDistance, footprint, stratum);
 			TrimUpperCloudReflection(segment, lane);
 			ReduceCloudReflection(segment, lane, true);
 			if (lane == 0u) {
 				upper = ResolveCloudReflection();
+				upper.layerPrefix = ReflectionLightning[0].x;
 				const float4 weights = ReflectionWeights[0];
 				upper.motionMetadata.y = 0.0;
 				if (weights.y > 0.0) {

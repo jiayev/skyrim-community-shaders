@@ -69,35 +69,17 @@ RWTexture3D<float4> Material : register(u2);
 	NextAir[xy] = float4(deficit, regional, lerp(moisture.x, max(moisture.x, moisture.y), smoothstep(850., 2200., regional)), regionalLift / totalWeight);
 }
 
-	// Ascend one layer from an immutable, fully populated lower layer. Both the
-	// remaining lift and the humidity travel with the air, including across tiles.
-	[numthreads(8, 8, 1)] void buildCloudBody(uint2 xy : SV_DispatchThreadID)
+// Advected coordinates stay fixed while the inlet and wind evolve. Only
+// tabulate the static eddies, never the time-dependent transport or moisture.
+float4 SampleEddies(float3 p)
 {
-	uint airSize, airHeight;
-	NextAir.GetDimensions(airSize, airHeight);
-	if (any(xy >= airSize))
-		return;
-	const uint ratio = airSize / Width;
-	// The even fine-grid sites coincide with coarse-grid centres.
-	const float2 uv = (xy + .5 * ratio) / airSize;
-	const float3 p = float3(OriginMeters + (uv - .5) * SpanMeters, BodySampleHeight(Level + .5));
-	const float dz = Level ? p.z - BodySampleHeight(Level - .5) : p.z;
 	const float3 eddy = CloudEddyPosition(p) / 3400.;
-	const float2 drift = float2(TexCumulusParent.SampleLevel(TileableSampler, eddy + float3(.19, .63, .34), 0),
+	const float2 drift = float2(
+							 TexCumulusParent.SampleLevel(TileableSampler, eddy + float3(.19, .63, .34), 0),
 							 TexCumulusParent.SampleLevel(TileableSampler, eddy + float3(.58, .12, .87), 0)) -
 	                     .5;
-	float2 velocity = 2.8 * drift;
-	if (TransportPhase >= 0.) {
-		const float level = (5.5 + min(18.5, p.z / 195.)) / 32.;
-		velocity += 1.4 * (ReadConvectiveAir(Transport, TileableSampler, p.xy / 6900., level, TransportPhase).rg - .5);
-	}
-	const float4 feeder = Feeders.SampleLevel(TransmittanceSampler, uv, 0);
-
-	// On the underside of a PW maximum the parcel converges towards the
-	// updraft. On its upper side the same gradient sends moist air outwards.
 	const float3 parcel = CloudEddyPosition(p);
 	const float3 parcelSite = parcel / 8700. + float3(.28, .67, .11);
-	const float roll = TexCumulusParent.SampleLevel(TileableSampler, parcelSite, 0);
 	const float3 dx = CloudEddyPosition(float3(270., 0., 0.)) / 8700.;
 	const float3 dy = CloudEddyPosition(float3(0., 270., 0.)) / 8700.;
 	const float3 dzSite = CloudEddyPosition(float3(0., 0., 270.)) / 8700.;
@@ -106,7 +88,85 @@ RWTexture3D<float4> Material : register(u2);
 		TexCumulusParent.SampleLevel(TileableSampler, parcelSite + dy, 0) - TexCumulusParent.SampleLevel(TileableSampler, parcelSite - dy, 0));
 	const float verticalGradient = TexCumulusParent.SampleLevel(TileableSampler, parcelSite + dzSite, 0) -
 	                               TexCumulusParent.SampleLevel(TileableSampler, parcelSite - dzSite, 0);
-	velocity += clamp(14. * gradient * verticalGradient, -1.45, 1.45) * smoothstep(450., 1500., feeder.y);
+	return float4(drift, clamp(14. * gradient * verticalGradient, -1.45, 1.45));
+}
+
+// Store both records at full shader precision. Interleave the two
+// slices so the cache can be populated in ascending order.
+float3 SampleCumulusDetail(float3 parcel)
+{
+	const float roll = TexCumulusParent.SampleLevel(TileableSampler, parcel / 8700. + float3(.28, .67, .11), 0);
+	const float branch = TexCumulusParent.SampleLevel(TileableSampler, parcel / 4060. + float3(.43, .81, .17), 0);
+	const float native = TexCumulusParent.SampleLevel(TileableSampler, parcel / 1830. + float3(.17, .48, .73), 0);
+	return float3(roll, branch, native);
+}
+
+Texture3D<float4> EddyField : register(t8);
+RWTexture3D<float4> NewEddyField : register(u2);
+
+[numthreads(8, 8, 1)] void buildCumulusEddies(uint3 id : SV_DispatchThreadID) {
+	if (any(id.xy >= 2u * Width))
+		return;
+	const float2 uv = (id.xy + 1.) / (2u * Width);
+	const uint layer = Level + id.z;
+	const float3 p = float3(OriginMeters + (uv - .5) * SpanMeters, BodySampleHeight(layer + .5));
+	NewEddyField[uint3(id.xy, layer * 2u)] = SampleEddies(p);
+	NewEddyField[uint3(id.xy, layer * 2u + 1u)] = float4(SampleCumulusDetail(CloudEddyPosition(p)), 0.);
+}
+
+groupshared uint WetAir;
+
+// Ascend one layer from an immutable, fully populated lower layer. Both the
+// remaining lift and the humidity travel with the air, including across tiles.
+[numthreads(8, 8, 1)] void buildCloudBody(uint2 xy : SV_DispatchThreadID, uint2 lane : SV_GroupThreadID) {
+	uint airSize, airHeight;
+	NextAir.GetDimensions(airSize, airHeight);
+	const uint ratio = airSize / Width;
+	// An 8x8 group gathers its entire 16x16 upstream footprint. The
+	// normalized drift, transport and bounded parcel gradient can move a
+	// sample at most (1.4 + .7 + 1.45) * dz. Include diffusion and leave
+	// room for the 1/256 texel rounding before the bilinear read.
+	const float maxDz = 1.5 * BodyHeight / BodyLevels;
+	const float reach = 3.55 * maxDz + sqrt(.66 * .66 * 64. * maxDz);
+	if (Level != 0u && reach * airSize < 3.99 * min(SpanMeters.x, SpanMeters.y)) {
+		if (all(lane == 0u))
+			WetAir = 0u;
+		GroupMemoryBarrierWithGroupSync();
+		const float2 gatherUv = (float2(xy + lane) - 3.) / airSize;
+		if (any(Previous.GatherRed(TransmittanceSampler, gatherUv) > 0.))
+			InterlockedOr(WetAir, 1u);
+		GroupMemoryBarrierWithGroupSync();
+		[branch] if (WetAir == 0u)
+		{
+			if (all(xy < airSize)) {
+				NextAir[xy] = 0.;
+				if (all(xy % ratio == 0u))
+					Front[BodyTile(Level, Width) + xy / ratio] = float4(-2400., 0., 0., 0.);
+			}
+			return;
+		}
+	}
+	if (any(xy >= airSize))
+		return;
+	// The even fine-grid sites coincide with coarse-grid centres.
+	const float2 uv = (xy + .5 * ratio) / airSize;
+	const float3 p = float3(OriginMeters + (uv - .5) * SpanMeters, BodySampleHeight(Level + .5));
+	const float dz = Level ? p.z - BodySampleHeight(Level - .5) : p.z;
+	const float3 eddy = CloudEddyPosition(p) / 3400.;
+	const float3 parcel = CloudEddyPosition(p);
+#ifdef CLOUD_EDDY_LUT
+	const float4 flow = EddyField.Load(int4(xy, 2u * Level, 0));
+#else
+	const float4 flow = SampleEddies(p);
+#endif
+	float2 velocity = 2.8 * clamp(flow.xy, -.5, .5);
+	if (TransportPhase >= 0.) {
+		const float level = (5.5 + min(18.5, p.z / 195.)) / 32.;
+		velocity += 1.4 * (ReadConvectiveAir(Transport, TileableSampler, p.xy / 6900., level, TransportPhase).rg - .5);
+	}
+	const float4 feeder = Feeders.SampleLevel(TransmittanceSampler, uv, 0);
+
+	velocity += flow.zw * smoothstep(450., 1500., feeder.y);
 	const float4 source = Sources.SampleLevel(TransmittanceSampler, uv, 0);
 	float4 air;
 	if (Level == 0u) {
@@ -158,9 +218,21 @@ RWTexture3D<float4> Material : register(u2);
 	float head = air.g / air.r;
 	const float developed = smoothstep(640., 1650., local);
 	const float edge = 1. - saturate(air.r);
-	const float branch = TexCumulusParent.SampleLevel(TileableSampler, parcel / 4060. + float3(.43, .81, .17), 0);
-	const float native = TexCumulusParent.SampleLevel(TileableSampler, parcel / 1830. + float3(.17, .48, .73), 0);
+#ifdef CLOUD_EDDY_LUT
+	const float3 detail = EddyField.Load(int4(xy, 2u * Level + 1u, 0)).xyz;
+#else
+	const float3 detail = SampleCumulusDetail(parcel);
+#endif
+	const float roll = detail.x;
+	const float branch = detail.y;
+	const float native = detail.z;
+#ifdef CLOUD_EDDY_LUT
+	// Match the direct path's multiply then MAD. FXC otherwise emits
+	// a dot product for the two components loaded together from the LUT.
+	const float plume = mad(.68, roll, .32 * branch);
+#else
 	const float plume = .68 * roll + .32 * branch;
+#endif
 	// Dry entrainment consumes both moisture and lift. The protected centre
 	// of a rising pulse retains more of its source air than its flanks.
 	const float exposure = 1. - smoothstep(.22, .75, plume);
@@ -175,7 +247,6 @@ RWTexture3D<float4> Material : register(u2);
 
 	air.a = local * air.r;
 	const float regional = lerp(feeder.y, local, developed);
-	const CumulusMixture shallow = CumulusMoisture(p, source, air.r, local, regional, 0., false);
 	// The large PW lobes share a wet interior. Smaller eddies modulate the
 	// condensation margin most where ambient air is mixed into that interior.
 	const float wet = saturate(air.r);
@@ -189,6 +260,10 @@ RWTexture3D<float4> Material : register(u2);
 	const float mixingLength = targetLiquid < priorLiquid ? lerp(190., 970., wet * (1. - spent) * (1. - entrainment)) : 140.;
 	const float liquid = lerp(targetLiquid, priorLiquid, exp(-dz / mixingLength));
 	air.b = wet * liquid;
+	NextAir[xy] = air;
+	// Only the coarse lattice contributes a condensation margin.
+	[branch] if (!onFrontGrid) return;
+	const CumulusMixture shallow = CumulusMoisture(p, source, air.r, local, regional, 0., false);
 	const float connected = smoothstep(.04, .27, max(priorLiquid, (1. - smoothstep(200., 860., p.z)) * wet));
 	// Remaining lift protects the stem of a supplied thermal. A dry
 	// plume cannot restart above its last liquid parcel on noise alone.
@@ -197,9 +272,7 @@ RWTexture3D<float4> Material : register(u2);
 	const float wetMargin = max(stem, min(max(margin, (liquid - .53) * 1.4), supplied));
 	const float core = min(shallow.lcl, min(wetMargin * 1120., (wet - .095) * 2600.));
 	const float field = lerp(min(shallow.margin * 187., shallow.lcl), core, developed);
-	NextAir[xy] = air;
-	if (onFrontGrid)
-		Front[BodyTile(Level, Width) + xy / ratio] = float4(field, flankMix, air.r, local);
+	Front[BodyTile(Level, Width) + xy / ratio] = float4(field, flankMix, air.r, local);
 }
 
 float4 Neighbour(int2 xy, int level)
@@ -284,30 +357,75 @@ float4 ReadFront(Texture2D<float4> atlas, float3 world)
 		atlas.SampleLevel(TransmittanceSampler, (BodyTile(min(lo + 1u, BodyLevels - 1u), Width) + uv) / (8. * Width), 0), w);
 }
 
-// Relax overlapping fronts, then connect the smaller crown rolls to their parent.
-[numthreads(4, 4, 4)] void advanceCumulusFront(uint3 id : SV_DispatchThreadID) {
+// One bit per altitude. The two words span all 63 levels of the
+// original volume. Only the connectivity predicate is binary.
+RWTexture2D<uint4> CrownMasks : register(u0);
+Texture2D<uint4> PackedCrowns : register(t9);
+
+[numthreads(8, 8, 1)] void packCumulusCrowns(uint2 xy : SV_DispatchThreadID) {
+	if (any(xy >= Width))
+		return;
+	uint2 seed = 0u, positive = 0u;
+	[loop] for (uint z = 0u; z < BodyLevels; ++z)
+	{
+		const float4 f = Previous.Load(int3(BodyTile(z, Width) + xy, 0));
+		const uint bit = 1u << (z & 31u);
+		const uint2 mask = z < 32u ? uint2(bit, 0u) : uint2(0u, bit);
+		positive |= f.r > 0. ? mask : 0u;
+		seed |= f.b >= 0. ? mask : 0u;
+	}
+	CrownMasks[xy] = uint4(seed & positive, positive);
+}
+
+groupshared uint2 CrownReach[2][1024];
+
+// Eight six-neighbour dilations with an eight-column halo. The last
+// step also accepts a bud whose positive launch rounded to zero in R16.
+[numthreads(32, 32, 1)] void connectCumulusCrowns(uint2 group : SV_GroupID, uint2 lane : SV_GroupThreadID, uint index : SV_GroupIndex) {
+	const uint2 origin = group * 16u;
+	const int2 pos = int2(origin + lane) - 8;
+	const uint4 column = all(uint2(pos) < Width) ? PackedCrowns.Load(int3(pos, 0)) : 0u;
+	CrownReach[0][index] = column.xy;
+	[unroll] for (uint iteration = 0u; iteration < 8u; ++iteration)
+	{
+		GroupMemoryBarrierWithGroupSync();
+		const uint bank = iteration & 1u;
+		const uint2 center = CrownReach[bank][index];
+		const uint2 up = (center << 1u) | uint2(0u, center.x >> 31u);
+		const uint2 down = (center >> 1u) | uint2(center.y << 31u, 0u);
+		const uint2 neighbours = up | down | CrownReach[bank][(index - 1u) & 1023u] | CrownReach[bank][(index + 1u) & 1023u] |
+		                         CrownReach[bank][(index - 32u) & 1023u] | CrownReach[bank][(index + 32u) & 1023u];
+		CrownReach[1u - bank][index] = center | (iteration == 7u ? neighbours : (neighbours & column.zw));
+	}
+	GroupMemoryBarrierWithGroupSync();
+	// The outer ring can only reach the core after eight steps. None
+	// of the wrapped loads at the edge of shared memory can reach it.
+	const uint2 core = lane & 15u;
+	const uint2 xy = origin + core;
+	if (any(xy >= Width))
+		return;
+	const uint2 connected = CrownReach[0][(core.y + 8u) * 32u + core.x + 8u];
+	[loop] for (uint z = (lane.x >> 4u) + 2u * (lane.y >> 4u); z < BodyLevels; z += 4u)
+	{
+		const uint2 address = BodyTile(z, Width) + xy;
+		float4 f = Previous.Load(int3(address, 0));
+		if (f.b < 0.) {
+			f.b = -1. - f.b;
+			if (((z < 32u ? connected.x : connected.y) & (1u << (z & 31u))) == 0u)
+				f.r = min(f.g, -64.);
+		}
+		Front[address] = f;
+	}
+}
+
+	// Relax overlapping fronts.
+	[numthreads(4, 4, 4)] void advanceCumulusFront(uint3 id : SV_DispatchThreadID)
+{
 	if (any(id.xy >= Width) || id.z >= BodyLevels)
 		return;
 	const uint2 addr = BodyTile(id.z, Width) + id.xy;
 	float4 f = Previous.Load(int3(addr, 0));
-	if (Level == 0u || Level == 0xffffffffu) {
-		if (f.b < 0.) {
-			bool attached = false;
-			[unroll] for (int axis = 0; axis < 3; ++axis)
-			{
-				int3 d = 0;
-				d[axis] = 1;
-				const float4 a = Neighbour(int2(id.xy) + d.xy, int(id.z) + d.z);
-				const float4 b = Neighbour(int2(id.xy) - d.xy, int(id.z) - d.z);
-				attached = attached || (a.r > 0. && a.b >= 0.) || (b.r > 0. && b.b >= 0.);
-			}
-			if (attached || Level == 0xffffffffu) {
-				f.b = -1. - f.b;
-				if (!attached)
-					f.r = min(f.g, -64.);
-			}
-		}
-	} else if (f.r > -1450. || f.g > -1450.) {
+	if (f.r > -1450. || f.g > -1450.) {
 		// Extend the remaining travel of attached rolls isotropically in metres.
 		// A locally steeper slope would pinch a roll against its parent's side.
 		const float2 cell = SpanMeters / Width;
@@ -344,25 +462,34 @@ groupshared uint OccupiedTop[8];
 			// Sources holds the immutable root field; f points to its nearest
 			// crossing. Inherit water from just inside the feeding shoulder.
 			const float4 raw = Sources.Load(int3(texel, 0));
-			const float sign = raw.r > 0. ? 1. : -1.;
-			const float root = sign * (f.w > 0. ? length(f.xyz) : 1450.);
-			float3 normal = -sign * f.xyz / max(1., length(f.xyz));
-			const float3 inside = p + f.xyz + normal * 90.;
-			const float4 support = ReadFront(Sources, inside);
-			const float carrier = smoothstep(-1430., -25., root);
-			const float local = max(raw.a, support.a * carrier);
-			const float water = max(raw.b, support.b * carrier * smoothstep(560., 1490., local));
-			const float3 site = p + f.xyz;
-			const float fed = smoothstep(560., 1490., local);
-			const float gate = fed * smoothstep(-10., 195., site.z) * smoothstep(.10, .77, support.b);
-			const float3 parcel = CloudEddyPosition(p);
-			const float parent = TexCumulusParent.SampleLevel(TileableSampler, parcel / 5200. + float3(.67, .13, .36), 0);
-			const float branch = TexCumulusParent.SampleLevel(TileableSampler, parcel / 2800. + float3(.62, .15, .34), 0);
-			const float head = smoothstep(.29, .79, .68 * parent + .32 * branch);
-			// A spent feeder limits how far its shoulder can refill the gap to the next core.
-			const float reach = gate * min(920., .25 * local) * head * (1. - .92 * support.g);
-			const float roll = root + reach;
-			output = float4(root, roll, water, local);
+			// Outside the search radius the carrier is zero. The roll can
+			// still grow from local lift, but only above the feeding threshold.
+			[branch] if (f.w == 0. && raw.r <= 0. && raw.a <= 560.)
+			{
+				output = float4(-1450., -1450., raw.b, raw.a);
+			}
+			else
+			{
+				const float sign = raw.r > 0. ? 1. : -1.;
+				const float root = sign * (f.w > 0. ? length(f.xyz) : 1450.);
+				float3 normal = -sign * f.xyz / max(1., length(f.xyz));
+				const float3 inside = p + f.xyz + normal * 90.;
+				const float4 support = ReadFront(Sources, inside);
+				const float carrier = smoothstep(-1430., -25., root);
+				const float local = max(raw.a, support.a * carrier);
+				const float water = max(raw.b, support.b * carrier * smoothstep(560., 1490., local));
+				const float3 site = p + f.xyz;
+				const float fed = smoothstep(560., 1490., local);
+				const float gate = fed * smoothstep(-10., 195., site.z) * smoothstep(.10, .77, support.b);
+				const float3 parcel = CloudEddyPosition(p);
+				const float parent = TexCumulusParent.SampleLevel(TileableSampler, parcel / 5200. + float3(.67, .13, .36), 0);
+				const float branch = TexCumulusParent.SampleLevel(TileableSampler, parcel / 2800. + float3(.62, .15, .34), 0);
+				const float head = smoothstep(.29, .79, .68 * parent + .32 * branch);
+				// A spent feeder limits how far its shoulder can refill the gap to the next core.
+				const float reach = gate * min(920., .25 * local) * head * (1. - .92 * support.g);
+				const float roll = root + reach;
+				output = float4(root, roll, water, local);
+			}
 		} else if (Level == 1u) {
 			const float local = f.a;
 			const float developed = smoothstep(800., 2650., local);

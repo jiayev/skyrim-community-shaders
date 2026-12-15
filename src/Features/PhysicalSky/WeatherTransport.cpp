@@ -25,6 +25,7 @@ namespace
 		constexpr UINT kFlightOrBoundaryUav = 3;
 		constexpr UINT kParentUav = 4;
 		constexpr UINT kSolvedUav = 5;
+		constexpr UINT kSolarCarryUav = 6;
 		constexpr UINT kWaterDensityUav = 7;
 
 		constexpr UINT kViewCb = 8;
@@ -136,6 +137,7 @@ void WeatherTransport::EnsureResources()
 			skyParent[i] = MakeVolumeTexture(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::WeatherSkyParent");
 		}
 
+		solarCarry = MakeVolumeTexture(Width, Width, 2 * 10, DXGI_FORMAT_R32_UINT, "PhysicalSky::WeatherSolarCarry");
 		solarFlight = MakeVolumeTexture(Width, Width, kDirections * Height, half, "PhysicalSky::WeatherTransportFlight");
 		skyFlight = MakeVolumeTexture(SkyWidth, SkyWidth, kDirections * SkyHeight, half, "PhysicalSky::WeatherSkyFlight");
 
@@ -158,6 +160,7 @@ void WeatherTransport::EnsureResources()
 		solarMedium = {};
 		skyMedium = {};
 		solarFlight.reset();
+		solarCarry.reset();
 		skyFlight.reset();
 		narrowPhase.reset();
 		skyBoundary.reset();
@@ -248,8 +251,24 @@ void WeatherTransport::SweepSolar(UINT level)
 	BindInput(Slots::kPreviousSrv, solarSource[level]->srv.get());
 	auto* out = solarFlight->uav.get();
 	context->CSSetUnorderedAccessViews(Slots::kFlightOrBoundaryUav, 1, &out, nullptr);
+	// One diagonal substep depends on ceil(shift) upstream cells. Cover
+	// the full dependency cone with the halo of the 24x24 shader tile.
+	// The tallest supported shell spans < 31 km at >= 64 m XY spacing.
+	const float aspect = shellStepZ / levels[level].stepXY;
+	const UINT steps = std::clamp(static_cast<UINT>(std::ceil(aspect)), 1u, 4u);
+	const UINT reach = steps * static_cast<UINT>(std::ceil(aspect / steps));
+	const UINT core = reach <= 8u ? 16u : 8u;
+	const UINT depth = std::max(1u, (24u - core) / reach);
+	auto* carry = solarCarry->uav.get();
+	context->CSSetUnorderedAccessViews(Slots::kSolarCarryUav, 1, &carry, nullptr);
 	context->CSSetShader(programs[Sweep].get(), nullptr, 0);
-	context->Dispatch(1, 1, 10);
+	const UINT bands = DivUp(Height, depth);
+	for (UINT band = 0; band < bands; ++band) {
+		UpdateSolveCB(level, levels[level].solarIterCount & 1u, { band, depth, core, 0u });
+		context->Dispatch(Width / core, Width / core, 10);
+	}
+	carry = nullptr;
+	context->CSSetUnorderedAccessViews(Slots::kSolarCarryUav, 1, &carry, nullptr);
 	context->CSSetShader(programs[SweepHorizontal].get(), nullptr, 0);
 	context->Dispatch(Width / 2, 4, 1);
 	out = nullptr;
@@ -313,7 +332,6 @@ void WeatherTransport::RunSolarLevel(UINT level, UINT iterations)
 	const UINT count = std::max(1u, iterations);
 	for (UINT i = 0; i < count; ++i) {
 		const bool isLast = (i + 1u == count);
-		UpdateSolveCB(level, st.solarIterCount & 1u);
 		SweepSolar(level);
 		BindInput(Slots::kFlightSrv, solarFlight->srv.get());
 		if (isLast) {

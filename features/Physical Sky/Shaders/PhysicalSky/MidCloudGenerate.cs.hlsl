@@ -40,7 +40,7 @@ cbuffer MidCloudGenerationParams : register(b1)
 	float CumulusOutflow;
 	float2 OutflowPadding;
 	float4 OutflowRects[3];
-	float4 OutflowStates[3];  // Phase age, low cloud base relative to middle base, available.
+	float4 OutflowStates[3];  // Age, source base offset, availability, texels per metre.
 };
 
 Texture2D<float4> TexPaintedGeo : register(t0);
@@ -49,7 +49,7 @@ Texture2D<float4> TexPreviousGeo : register(t2);
 Texture2D<float4> TexPreviousMat : register(t3);
 Texture2D<float> TexPaintedVirga : register(t4);
 Texture2D<float> TexPreviousVirga : register(t5);
-Texture2D<float4> TexOutflowColumns[3] : register(t6);
+Texture2D<float2> TexOutflowSupply[3] : register(t6);
 RWTexture2D<float4> OutputGeo : register(u0);
 RWTexture2D<float4> OutputMat : register(u1);
 RWTexture2D<float> OutputVirga : register(u2);
@@ -193,8 +193,7 @@ float AnisoBandRidge(float2 pAligned, float wavelength, float aspect, float phas
 	return clamp(nd.y * 0.42, -1.0, 1.0);
 }
 
-// Soft overlapping organic cloudlet puffs (metaball composition — ZERO polygonal Voronoi walls!).
-// Returns (puffCover [0,1], puffHeight [0,1], heroPeak [0,1]).
+// Cloudlets overlap inside a common layer. Returns cover, dome and peak.
 float3 OrganicPuffs(float2 p, float phase, float sizeJitter, float elongation, uint salt)
 {
 	const int2 base = int2(floor(p));
@@ -221,7 +220,7 @@ float3 OrganicPuffs(float2 p, float phase, float sizeJitter, float elongation, u
 			if (dot(d, d) > support * support * 1.00001)
 				continue;
 
-			const float tilt = (HashFloat(cell, salt ^ 0xf13d7u) - 0.5) * 0.70;
+			const float tilt = (HashFloat(cell, salt ^ 0xf13d7u) - 0.5) * 1.28;
 			const float ct = cos(tilt), st = sin(tilt);
 			const float2 dr = float2(d.x * ct - d.y * st, d.x * st + d.y * ct);
 			const float2 scaled = float2(dr.x * (1.0 + 0.34 * elongation), dr.y / (1.0 + 0.28 * elongation));
@@ -231,15 +230,17 @@ float3 OrganicPuffs(float2 p, float phase, float sizeJitter, float elongation, u
 			if (r2 < 1.0) {
 				const float lobe = (1.0 - r2);
 				const float soft = lobe * lobe;
-				// Asymmetric companion lobe breaks circular symmetry into authentic cauliflower cloudlets.
-				const float2 shOff = scaled - float2(0.32 * radius, 0.14 * radius);
-				const float sr2 = dot(shOff, shOff) / (0.48 * radius * radius);
-				const float sh = sr2 < 1.0 ? (1.0 - sr2) * (1.0 - sr2) * 0.76 : 0.0;
+				// A developing shoulder can occur on either flank. Keep its
+				// support inside the parent so the outer edge tapers to zero.
+				const float2 shOff = scaled - radius * float2(0.32 * ct, -0.36 * st) * (jitter.y < 0.5 ? -1.0 : 1.0);
+				const float shoulder = saturate(1.0 - dot(shOff, shOff) / (0.40 * radius * radius));
+				const float sh = shoulder * shoulder * lerp(0.32, 0.95, lifeSeed);
 
 				const float combined = saturate(max(soft, sh) * life);
 				clear *= (1.0 - combined);
 				bestDome = max(bestDome, combined * lerp(0.52, 1.22, sizeRand));
-				bestPeak = max(bestPeak, pow(saturate(1.0 - r2), 0.75) * life * pow(sizeRand, 1.15));
+				const float crown = max(pow(saturate(lobe), 0.75), 0.84 * shoulder);
+				bestPeak = max(bestPeak, crown * life * pow(sizeRand, 1.15));
 			}
 		}
 	}
@@ -493,11 +494,15 @@ float4 LenticularWaveFormation(float2 worldM, float2 dir, float2 perp,
 	return float4(saturate(bestFoot), saturate(bestDome), clamp(bestLift, -1.0, 1.0), wingMask);
 }
 
-void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelWave, out float4 geoMoment, out float4 matMoment)
+void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelWave, out float4 geoMoment, out float4 matMoment, out float retention)
 {
 	geoMoment = 0.0;
 	matMoment = 0.0;
 	float coverage = saturate(Weather.x);
+	// A stable, moist middle layer retains more of a penetrating updraft.
+	// Background coverage can be zero while a parent cloud supplies liquid.
+	retention = 1.0;
+	float sharedMoisture = 0.0;
 	float regionalAscent = 0.0;
 	float regionalInstability = 0.5;
 	if (Region.strength > 0.0) {
@@ -505,9 +510,14 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 		coverage = RegionalCoverage(coverage, air.y, Region.strength);
 		regionalAscent = Region.strength * (air.z - 0.5);
 		regionalInstability = air.w;
+		sharedMoisture = Region.strength * smoothstep(0.28, 0.82, min(air.x, air.y));
+		retention = lerp(1.0, 0.18 + 0.82 * air.y, Region.strength);
 	}
-	if (coverage <= 0.0)
+	if (coverage <= 0.0) {
+		const float cap = saturate(0.62 + 0.65 * (0.5 - regionalInstability) * Region.strength + StabilityBias);
+		retention *= lerp(0.18, 0.94, cap);
 		return;
+	}
 	const float cloudForm = saturate(Weather.y);  // 0 = As stratiform, 1 = Ac cumuliform
 	const float thicknessScale = max(Weather.z, 0.05);
 	const float phase = PaintControl.y;
@@ -553,10 +563,14 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	const float2 sheetM = worldM + macroWarp + 0.65 * mesoWarp;
 	const float2 pSheet = float2(dot(sheetM, dir), dot(sheetM, perp));
 
-	// Gentle local deformation bounded strictly to ~22% of cellSpacing (keeps small 350-550 m cloudlets crisp!).
+	// Share the long displacement between the coast and the updraft centres.
+	// The lace pattern keeps its smaller displacements around clear holes.
 	const float cellNyq = NyquistWeight(cellSpacing, texelMeters);
-	const float2 cellLocalWarp = cellNyq * (CurlFlow(worldM / max(cellSpacing * 2.5, 750.0), phase * 0.18, Seed + 67u) * (0.22 * cellSpacing) +
-											   CurlFlow(worldM / max(cellSpacing * 1.15, 360.0), phase * 0.28, Seed + 83u) * (0.08 * cellSpacing));
+	const bool hasPuffs = cellStrength > 1e-4 && CellPattern != 1u;
+	const float packetScale = hasPuffs ? max(4.6 * cellSpacing, 1600.0) : max(2.5 * cellSpacing, 750.0);
+	const float2 packetFlow = CurlFlow(worldM / packetScale, phase * 0.18, Seed + 67u);
+	const float2 localFlow = CurlFlow(worldM / max(cellSpacing * 1.15, 360.0), phase * 0.28, Seed + 83u);
+	const float2 cellLocalWarp = cellNyq * (packetFlow * (0.22 * cellSpacing) + localFlow * (0.08 * cellSpacing));
 	const float2 cellM = worldM + 0.14 * macroWarp + cellLocalWarp;
 	const float2 pCell = float2(dot(cellM, dir), dot(cellM, perp));
 
@@ -607,6 +621,7 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	// scale. These are weather controls, not a retrieved temperature/humidity profile.
 	const float localInstability = RegionNoise(sheetM / patchWL, Seed + 293u);
 	const float stability = saturate(0.62 - 0.29 * turretStrength + 0.65 * (0.5 - lerp(localInstability, regionalInstability, Region.strength)) + StabilityBias);
+	retention *= lerp(0.18, 0.94, stability);
 	const float waveResponse = smoothstep(0.05, 0.55, stability);
 	const float rollWeight = roll.y * waveResponse * smoothstep(0.34, 0.78, bandStrength) * smoothstep(0.32, 0.70, cloudForm);
 	const float deficit = 0.54 - moistureField - (coverage - 0.52) * 1.24;
@@ -633,23 +648,38 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	float cumuliform = cloudForm;
 	float glaciation = baseGlaciation;
 	float virgaSource = 0.0;
+	float cellRelief = 0.0;
 
 	if (cellStrength > 1e-4) {
-		const float2 cellCoord = float2(pCell.x / cellSpacing, pCell.y / (cellSpacing * 1.28));
-		const float2 fineCellCoord = float2(pCell.x / (cellSpacing * 0.56), pCell.y / (cellSpacing * 0.72));
+		// Coherent packets of ascending air carry several neighbouring
+		// elements. Warp their centres in metres, so local spacing changes
+		// smoothly across a bank without scaling absolute world coordinates.
+		const float2 packetShift = float2(dot(packetFlow, dir), dot(packetFlow, perp));
+		const float2 displaced = pCell / cellSpacing + (hasPuffs ? 0.57 * cellNyq : 0.0) * packetShift;
+		const float2 cellCoord = displaced * float2(1.0, 1.0 / 1.28);
+		const float2 fineCellCoord = mul(float2x2(0.85, -0.53, 0.53, 0.85), displaced) * float2(1.38, 1.13);
+		const float fineNyq = NyquistWeight(cellSpacing / 1.38, texelMeters);
+		const float packet = smoothstep(0.34, 0.66, 0.64 * fractalCoast + 0.36 * subtleWisp);
 
 		if (CellPattern == 0u) {
 			// The sheet controls the cloud bank. Condensate tapers through and between the embedded cells.
 			const float sheetMask = footprint;
 			if (cellNyq > 1e-3) {
-				const float3 p0 = OrganicPuffs(cellCoord, phase * 0.35, 1.0, 0.42, Seed + 331u);
+				const float3 p0 = OrganicPuffs(cellCoord * 0.74, phase * 0.35, 1.0, 0.42, Seed + 331u);
 				const float3 p1 = OrganicPuffs(fineCellCoord + float2(7.3, -4.1), phase * 0.52, 0.9, 0.30, Seed + 389u);
 				// Cross-crest variations in cell condensate and thickness.
 				const float ripple = AnisoBandRidge(pCell, cellSpacing * 1.25, 3.6, phase * 0.25, Seed + 433u);
 				const float crispTex = FbmAA(pCell, max(cellSpacing * 0.55, 180.0), 3u, texelMeters, phase * 0.30, Seed + 461u);
 
-				const float mackerel = saturate((0.72 * p0.x + 0.28 * p1.x + 0.22 * ripple * p0.x) * lerp(0.78, 1.24, crispTex));
-				const float domeH = max(p0.y, 0.65 * p1.y);
+				// Adjacent cells share a moisture reservoir. In a wet packet the
+				// larger domes join, while isolated small cells persist at its edge.
+				const float large = 1.0 - fineNyq * lerp(0.70, 0.14, packet);
+				const float elements = lerp(p1.x, p0.x, large);
+				const float mackerel = saturate(elements * (0.93 + 0.16 * ripple + 0.30 * (crispTex - 0.5)) + 0.16 * (packet - 0.40));
+				const float domeH = max(p0.y * (0.64 + 0.36 * packet), p1.y * fineNyq * (0.98 - 0.38 * packet));
+				// Cloudlets share an inversion. A deeper liquid core grows down
+				// as well as up, leaving translucent saddles between neighbours.
+				cellRelief = cellNyq * (0.5 - smoothstep(0.06, 0.78, 0.64 * domeH + 0.36 * mackerel));
 				// Embedded updrafts can remain cloudy in the lee trough; adjacent
 				// entraining elements can break up the crest in that same packet.
 				const float overturning = cellStrength * (0.48 + 0.52 * smoothstep(0.26, 0.64, moistureField));
@@ -672,7 +702,8 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 				const float dryTongue = smoothstep(0.12, 0.54, 0.42 - mackerel + 0.80 * (0.50 - crispTex));
 				const float sharedLiquid = smoothstep(-mixingWidth, mixingWidth,
 					surplus - (0.07 + 0.23 * stability) * dryTongue);
-				const float puffFoot = lerp(compactFoot, max(fringeFoot, 0.44 * sharedLiquid * (1.0 - dryTongue)), fringe);
+				const float bridge = sharedLiquid * lerp(0.16, 0.66, packet) * (1.0 - dryTongue);
+				const float puffFoot = lerp(compactFoot, max(fringeFoot, bridge), fringe);
 
 				// Smoothly blend to analytic mean cell fraction on the 256 km Far window (zero aliasing!).
 				const float farMean = lerp(0.58, 0.88, opacusMerge);
@@ -711,17 +742,19 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 				footprint = lerp(footprint, sheetMask * lerp(1.0, 0.54, cellStrength), cellStrength);
 			}
 		} else {
-			// Ac floccus: hundreds of compact, crisp, ragged 300-550 m cotton puffs across wide deep blue sky!
+			// Ac floccus: separate turrets with weaker tufts near an active parent.
 			const float clusterMask = smoothstep(-mixingWidth, mixingWidth, surplus - 0.055);
 			if (cellNyq > 1e-3) {
-				const float3 t0 = OrganicPuffs(cellCoord * 0.88, phase * 0.40, 1.0, 0.45, Seed + 659u);
+				const float3 t0 = OrganicPuffs(cellCoord * 0.68, phase * 0.40, 1.0, 0.45, Seed + 659u);
 				const float3 t1 = OrganicPuffs(fineCellCoord * 0.92 + float2(5.1, -2.7), phase * 0.56, 1.0, 0.38, Seed + 701u);
 				const float ragged = FbmAA(pCell, max(cellSpacing * 0.45, 160.0), 3u, texelMeters, phase * 0.30, Seed + 743u);
-				const float tuftField = saturate(max(t0.x, 0.70 * t1.x) * lerp(0.62, 1.42, ragged));
+				const float satellites = t1.x * fineNyq * lerp(0.32, 0.86, saturate(0.70 * packet + t0.x));
+				const float tuftField = saturate(max(t0.x, satellites) * (0.74 + 0.40 * ragged + 0.24 * packet));
+				cellRelief = cellNyq * (0.5 - smoothstep(0.10, 0.88, tuftField));
 				const float flocFoot = clusterMask * lerp(0.32, smoothstep(0.26, 0.54, tuftField), cellNyq);
 
 				footprint = lerp(footprint, flocFoot, cellStrength);
-				depthMod *= lerp(1.0, lerp(0.52, 1.50, lerp(0.80, max(t0.y, 0.75 * t1.y), cellNyq)), cellStrength);
+				depthMod *= lerp(1.0, lerp(0.52, 1.50, lerp(0.80, max(t0.y, 0.75 * fineNyq * t1.y), cellNyq)), cellStrength);
 				densityMod *= lerp(1.0, lerp(0.92, 1.38, lerp(0.70, tuftField, cellNyq)), cellStrength);
 				erosion = saturate(erosion + 0.14 * cellStrength);
 				virgaSource = max(virgaSource, saturate(t0.y * 1.65) * flocFoot);
@@ -746,6 +779,7 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	float thicknessM = baseThickness * depthMod * lerp(1.0, lerp(0.58, 1.38, 0.5 + 0.5 * waveSignal), bandStrength * 0.75);
 	float zBaseOffsetM = bandUndulation * baseThickness * waveLift * waveResponse + (synopticSheet - 0.5) * (0.22 * baseThickness) * (1.0 - cloudForm);
 	zBaseOffsetM = lerp(zBaseOffsetM, -bandUndulation * baseThickness * (rollBody - 0.4), rollWeight);
+	zBaseOffsetM += min(0.26 * baseThickness, 190.0) * cellRelief * cellStrength * cloudForm * (1.0 - rollWeight) * (1.0 - turretStrength);
 	float density = optDensity * densityMod * lerp(0.76, 1.20, footprint);
 
 	// Altostratus varies continuously in underside height and column condensate.
@@ -755,23 +789,41 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 		// Displace the condensation level as well as the top. Looking up at an opaque
 		// layer primarily reveals the underside. Long folds carry shorter undulations.
 		const float stratFold = 0.55 * stratVeilNoise + 0.30 * subtleWisp + 0.15 * mesoBank;
-		const float folds = AnisoBandRidge(pSheet, max(0.42 * bandWL, 950.0), 4.2, phase * 0.11, Seed + 251u);
-		const float ripples = AnisoBandRidge(pVeil, max(0.085 * bandWL, 320.0), 3.8, phase * 0.16, Seed + 257u);
-		const float shortFold = 2.0 * FbmAA(float2(pVeil.x, pVeil.y * 0.32), max(0.055 * bandWL, 320.0),
+		// A broad humidity variation can lower the base without making
+		// every fine ice filament follow the same contour. Sample the
+		// gradient noise itself: its directional derivative produced
+		// alternating light and dark edges on both sides of each fold.
+		const float foldScale = max(0.42 * bandWL, 950.0);
+		const float rippleScale = max(0.105 * bandWL, 360.0);
+		const float2 foldsUV = pSheet * float2(1.0, 0.58) / foldScale;
+		const float folds = GradNoiseAnim(foldsUV, phase * 0.11, Seed + 251u);
+		const float2 eddies = pVeil + min(0.65 * rippleScale, 0.14 * packetScale) * packetFlow;
+		const float2 rippleUV = mul(float2x2(0.80, 0.60, -0.60, 0.80), eddies) * float2(1.0, 0.72) / rippleScale;
+		const float ripples = GradNoiseAnim(rippleUV, phase * 0.16, Seed + 257u);
+		const float2 fibres = pVeil + 0.24 * min(rippleScale, cellSpacing) * localFlow;
+		const float shortFold = 2.0 * FbmAA(fibres * float2(1.0, 0.44), max(0.055 * bandWL, 320.0),
 										  2u, texelMeters, phase * 0.19, Seed + 263u) -
 		                        1.0;
-		const float relief = clamp(0.62 * folds + 0.42 * ripples + 0.27 * shortFold + 0.70 * waveLift * waveResponse, -1.0, 1.0);
+		const float relief = clamp(0.78 * folds + 0.42 * ripples + 0.12 * shortFold + 0.70 * waveLift * waveResponse, -1.0, 1.0);
 		const float foldAmount = saturate(0.28 + bandStrength + bandUndulation);
 		zBaseOffsetM = baseThickness * ((0.10 + bandUndulation) * relief + 0.07 * (mesoBank - 0.5));
-		const float wet = smoothstep(0.16, 0.84, stratFold - foldAmount * relief + 0.30 * shortFold);
+		const float wet = smoothstep(0.16, 0.84, stratFold - foldAmount * relief + 0.26 * (fractalCoast - 0.5));
 		const float foldThickness = lerp(0.40, 1.38, wet);
-		thicknessM *= foldThickness;
+		// In a deep moist frontal column precipitation moistens the
+		// sub-cloud air. Lower the base preferentially in the wet folds,
+		// preserving the top and the clear slot on the dry side.
+		const float lowering = min(0.35 * baseThickness, 640.0) * sharedMoisture * filledDepth *
+		                       virgaMax * wet * smoothstep(-0.36, 0.35, regionalAscent);
+		zBaseOffsetM -= lowering;
+		thicknessM = thicknessM * foldThickness + lowering;
 		density *= lerp(0.27, 1.52, wet);
 		// In a translucent veil the depth of the saturated interval varies
 		// along short tilted sheets even where the horizontal cover is complete.
 		const float thinVeil = 1.0 - smoothstep(110.0, 280.0, optDensity * baseThickness);
-		const float filamentWater = smoothstep(-0.34, 0.42, 0.72 * ripples + shortFold + 0.22 * folds);
-		density *= lerp(1.0, lerp(0.38, 1.48, filamentWater), thinVeil);
+		const float filamentWater = smoothstep(-0.42, 0.42, shortFold + 0.36 * ripples);
+		// Removing the old correlation with layer thickness increases
+		// mean column water. Keep the translucent preset's optical mass.
+		density *= lerp(1.0, lerp(0.44, 1.26, filamentWater), thinVeil);
 	}
 
 	// =========================================================================
@@ -809,15 +861,21 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 		float towerMask = 0.65;
 		float towerCore = 0.25;
 		if (turNyq > 1e-3) {
-			const float2 turCoord0 = pCell / max(turretSpacing, 280.0);
-			const float2 turCoord1 = pCell / max(turretSpacing * 0.52, 180.0);
+			// The convective pulses follow the same displacements as the
+			// underlying layer. Offset the short updrafts across its flanks.
+			const float2 drift = 0.37 * packetFlow + 0.17 * localFlow;
+			const float2 bent = pCell + turNyq * min(cellSpacing, turretSpacing) * float2(dot(drift, dir), dot(drift, perp));
+			const float2 turCoord0 = bent / turretSpacing;
+			const float2 turCoord1 = mul(float2x2(0.92, 0.39, -0.39, 0.92), bent) / max(turretSpacing * 0.52, 180.0);
 			const float3 tur0 = OrganicPuffs(turCoord0, phase * 0.42, 1.0, 0.16, Seed + 907u);
 			const float3 tur1 = OrganicPuffs(turCoord1 + float2(-6.4, 3.9), phase * 0.58, 1.0, 0.14, Seed + 953u);
 			towerMask = lerp(0.65, saturate(0.72 * tur0.x + 0.48 * tur1.x), turNyq);
-			// Rounded billowy cauliflower battlement domes along the thin ribbon (NO sharp needle cones!).
 			const float broadDome = saturate(0.68 * tur0.y + 0.42 * tur1.y);
-			const float peakCrown = saturate(max(tur0.z * 1.25, tur1.z * 0.85));
-			towerCore = lerp(0.24, smoothstep(0.16, 0.82, lerp(broadDome, peakCrown, 0.38)), turNyq);
+			const float peakCrown = max(tur0.z * 1.19, tur1.z * 0.85);
+			// The strongest pulse carries a turret. Small neighbouring pulses
+			// build shoulders without raising every saddle to crown height.
+			const float plume = saturate(max(0.82 * broadDome, peakCrown) * (0.63 + 0.58 * fractalCoast + 0.34 * tur1.x));
+			towerCore = lerp(0.24, plume * smoothstep(0.21, 0.70, plume), turNyq);
 		}
 
 		// Condensate along the convergence line forms a continuous shared base.
@@ -873,7 +931,10 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 		const float vStreak = FbmAA(float2(vPos.x, vPos.y / 3.4), max(cellSpacing * 1.6, 800.0), 3u, texelMeters, phase * 0.16, Seed + 1013u);
 		const float vPatch = FbmAA(sheetM - perp * 1100.0, max(patchWL * 0.60, 3500.0), 3u, texelMeters, phase * 0.12, Seed + 1061u);
 		const float parentWater = footprint * thicknessM * density;
-		const float parentCore = max(virgaSource, footprint) * smoothstep(12.0, 170.0, parentWater);
+		// Ice falls preferentially from generating cells. Keep broad
+		// curtains under stratiform decks and separate streaks under tufts.
+		const float sourceFraction = lerp(footprint, virgaSource, CellPattern == 2u ? cellStrength : turretStrength);
+		const float parentCore = sourceFraction * smoothstep(12.0, 170.0, parentWater);
 		const float vMod = lerp(0.50, 1.32, smoothstep(0.28, 0.72, 0.55 * vPatch + 0.45 * vStreak));
 		virgaAmount = saturate(virgaMax * parentCore * vMod * smoothstep(0.0, 0.24, glaciation) * (1.0 - 0.95 * lentStrength));
 	}
@@ -897,60 +958,69 @@ void EvaluateProceduralMiddle(float2 worldM, float texelMeters, float4 subpixelW
 	matMoment = float4(footprint * erosion, footprint * cumuliform, footprint * virgaAmount, footprint * glaciation);
 }
 
-float OutflowContact(Texture2D<float4> columns, float2 uv, float baseOffset)
+float2 SampleCumulusOutflow(Texture2D<float2> source, float2 worldM, float4 rect, float4 state)
 {
-	if (any(uv <= 0.0) || any(uv >= 1.0))
-		return 0.0;
-	const float4 column = columns.SampleLevel(ClampSampler, uv, 0);
-	const float depth = 5700.0 * column.y / max(column.x, 1e-6);
-	// An active tower has reached the middle-layer base and has little
-	// remaining headroom. The shallow boundary layer cannot feed this layer.
-	const float headroom = 5700.0 * column.w / max(column.x, 1e-6);
-	return smoothstep(0.35, 0.80, column.x) * smoothstep(540.0, 950.0, depth) *
-	       (1.0 - smoothstep(90.0, 280.0, abs(baseOffset + depth))) *
-	       (1.0 - smoothstep(60.0, 300.0, headroom));
-}
-
-float SampleCumulusOutflow(Texture2D<float4> columns, float2 worldM, float4 rect, float3 state)
-{
-	float cover = 0.0;
-	[branch] if (state.z > 0.0)
+	const float2 uv = worldM * rect.zw + rect.xy;
+	float2 result = 0.0;
+	[branch] if (state.z > 0.0 && all(uv > 0.0) && all(uv < 1.0))
 	{
 		const float age = state.x;
-		const float weight = smoothstep(0.0, 0.09, age) * (1.0 - smoothstep(0.14, 0.30, age));
-		const float2 uv = worldM * rect.zw + rect.xy;
-		const float2 spread = lerp(180.0, 800.0, saturate(age / 0.30)) * rect.zw;
-		// Retained cloud spreads laterally with age and remains in the
-		// middle-layer air frame stored when the source tower fed it.
-		const float centre = OutflowContact(columns, uv, state.y);
-		const float rim = OutflowContact(columns, uv + float2(spread.x, 0.0), state.y) +
-		                  OutflowContact(columns, uv - float2(spread.x, 0.0), state.y) +
-		                  OutflowContact(columns, uv + float2(0.0, spread.y), state.y) +
-		                  OutflowContact(columns, uv - float2(0.0, spread.y), state.y);
-		cover = weight * (0.36 * centre + 0.16 * rim);
+		const float survival = (1.0 - smoothstep(0.14, 0.30, age)) * (1.0 - smoothstep(100.0, 350.0, abs(state.y)));
+		// Each snapshot is registered at release in middle-wind coordinates.
+		// Filter liquid supply before condensation. Two widths approximate a
+		// dense shoulder and a spreading fringe without four axial copies.
+		const float width = lerp(360.0, 2200.0, saturate(age / 0.30));
+		const float mip = max(0.0, log2(width * state.w));
+		const float2 supply = lerp(source.SampleLevel(ClampSampler, uv, mip),
+			source.SampleLevel(ClampSampler, uv, mip + 1.2), 0.42);
+		const float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+		const float fade = smoothstep(0.0, width * max(rect.z, rect.w), edge);
+		result = survival * fade * supply * lerp(0.36, 1.0, smoothstep(0.0, 0.09, age));
 	}
-	return cover;
+	return result;
 }
 
-void EvaluateCumulusOutflow(float2 worldM, float texelMeters, inout float4 geo, inout float4 mat)
+void EvaluateCumulusOutflow(float2 worldM, float texelMeters, float retention, inout float4 geo, inout float4 mat)
 {
-	const float outflow = SampleCumulusOutflow(TexOutflowColumns[0], worldM, OutflowRects[0], OutflowStates[0].xyz) +
-	                      SampleCumulusOutflow(TexOutflowColumns[1], worldM, OutflowRects[1], OutflowStates[1].xyz) +
-	                      SampleCumulusOutflow(TexOutflowColumns[2], worldM, OutflowRects[2], OutflowStates[2].xyz);
-	[branch] if (outflow <= 0.0 || geo.x >= 1.0) return;
-	const float spacing = max(Cells.x, 150.0);
+	const float2 supply = SampleCumulusOutflow(TexOutflowSupply[0], worldM, OutflowRects[0], OutflowStates[0]) +
+	                      SampleCumulusOutflow(TexOutflowSupply[1], worldM, OutflowRects[1], OutflowStates[1]) +
+	                      SampleCumulusOutflow(TexOutflowSupply[2], worldM, OutflowRects[2], OutflowStates[2]);
+	[branch] if (max(supply.x, supply.y) <= 0.001 || geo.x >= 1.0) return;
+	// A stopped parcel pools at the cap. A penetrating tower only
+	// leaves liquid where its lateral plume survives dry-air mixing.
+	const float lift = RegionNoise(worldM / 2400.0, Seed + 1171u) - 0.5;
+	const float deficit = lerp(0.18, 0.025, smoothstep(-0.32, 0.23, lift));
+	const float plume = supply.y * retention;
+	const float outflow = max(supply.x, plume * smoothstep(deficit, deficit + 0.24, plume));
+	[branch] if (outflow <= 0.001) return;
+	const float spacing = 1.15 * max(Cells.x, 150.0);
 	const float cellWeight = NyquistWeight(spacing, texelMeters);
-	float2 cell = float2(0.52, 0.5);
-	if (cellWeight > 1e-3)
-		cell = lerp(cell, OrganicPuffs(worldM / spacing, PaintControl.y * 0.35, 1.0, 0.24, Seed + 1103u).xy, cellWeight);
-	// Outflow supplies a shallow veil. Local cloudlets thicken the retained
-	// condensate and leave gaps between their crowns as the veil dissipates.
-	const float deck = saturate(outflow);
-	const float pattern = lerp(lerp(0.22, 1.0, smoothstep(0.12, 0.65, cell.x)), 1.0, 0.42 * deck);
-	const float coverage = (1.0 - geo.x) * CumulusOutflow * deck * pattern;
-	const float thickness = lerp(120.0, 360.0, saturate(0.36 * deck + 0.64 * cell.y)) / MidHeightScaleMeters;
-	geo += coverage * float4(1.0, 0.5, thickness, thickness * 0.60);
-	mat += coverage * float4(0.52, 0.72, 0.0, 0.0);
+	float2 cell = float2(0.43, 0.34);
+	if (cellWeight > 1e-3) {
+		// Bend the surviving lobes with the inversion and the smoothed
+		// parent supply. The outer contour still belongs to the mother cloud.
+		const float2 p = worldM / spacing + lift * float2(1.32, -0.87) + 0.42 * saturate(supply);
+		cell = lerp(cell, OrganicPuffs(p, PaintControl.y * 0.35, 1.0, 0.24, Seed + 1103u).xy, cellWeight);
+	}
+
+	// Fill the clear fraction only. Do not stack a second opaque condensate
+	// layer inside a saturated deck. Thin edges share a liquid veil.
+	const float deck = 1.0 - exp2(-2.6 * outflow);
+	const float pattern = lerp(lerp(0.32, 1.0, smoothstep(0.08, 0.72, cell.x)), 1.0, 0.38 * deck);
+	// Keep the live updraft open through the spreading shoulder. Old
+	// snapshots still supply cloud as they shear clear of the rising core.
+	const float2 uv = worldM * OutflowRects[0].zw + OutflowRects[0].xy;
+	const float2 fresh = TexOutflowSupply[0].SampleLevel(ClampSampler, uv, 0);
+	const float live = all(uv > 0.0) && all(uv < 1.0) ? smoothstep(0.06, 0.66, fresh.y) * (1.0 - fresh.x) : 0.0;
+	const float core = live * (1.0 - smoothstep(0.05, 0.14, OutflowStates[0].x));
+	const float coverage = (1.0 - geo.x) * CumulusOutflow * deck * pattern * (1.0 - core);
+	const float depth = lerp(100.0, 350.0, saturate(0.46 * deck + 0.54 * cell.y));
+	const float thickness = depth / MidHeightScaleMeters;
+	// A sloping inversion and shallower distal condensate break up long
+	// horizontal sightlines through the cloud skirt.
+	const float base = 0.5 + (176.0 * lift - 0.26 * depth * deck) / MidHeightScaleMeters;
+	geo += coverage * float4(1.0, base, thickness, thickness * lerp(0.30, 0.62, deck));
+	mat += coverage * float4(0.52, 0.76, 0.0, 0.0);
 }
 
 void EvaluateMiddleMoments(float2 worldM, float4 subpixelWave, out float4 geoMoment, out float4 matMoment, out float virgaMoment)
@@ -962,13 +1032,14 @@ void EvaluateMiddleMoments(float2 worldM, float4 subpixelWave, out float4 geoMom
 	const bool hasPaintedMat = PaintControl.w > 0.5;
 
 	if (paintedWeight < 1.0) {
-		EvaluateProceduralMiddle(worldM, MidShapeTexelMeters, subpixelWave, geoMoment, matMoment);
+		float retention;
+		EvaluateProceduralMiddle(worldM, MidShapeTexelMeters, subpixelWave, geoMoment, matMoment, retention);
 		if (matMoment.z > 0.0) {
 			const float source = matMoment.z / max(geoMoment.x * Microphysics.z, 1e-6);
 			virgaMoment = geoMoment.x * VirgaDepth * smoothstep(0.0, 0.65, source);
 		}
 		if (CumulusOutflow > 0.0)
-			EvaluateCumulusOutflow(worldM, max(MidShapeTexelMeters, subpixelWave.w), geoMoment, matMoment);
+			EvaluateCumulusOutflow(worldM, max(MidShapeTexelMeters, subpixelWave.w), retention, geoMoment, matMoment);
 	}
 
 	if (paintedWeight > 0.0) {

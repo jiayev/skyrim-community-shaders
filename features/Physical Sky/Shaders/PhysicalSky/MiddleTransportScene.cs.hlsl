@@ -40,7 +40,7 @@ RWTexture2D<float4> NewMidSkyBoundary : register(u3);
 	NewMidGrid[uint2(5, 0)] = float4(MiddleWindAndFlags.xy, 0.0, 0.0);
 }
 
-// Low-cloud shadow occlusion along grazing sunset rays when the solar path dips into [lowBase, lowTop].
+// Long grazing paths can leave the directional light cache.
 float MidLowCloudGrazingTransmission(float3 pos, float3 sunDir, VolumetricCloudData info)
 {
 	if (sunDir.z >= 0.14 || info.lowCloudTopAltitude <= info.lowCloudBaseAltitude)
@@ -110,9 +110,12 @@ float MidLowCloudGrazingTransmission(float3 pos, float3 sunDir, VolumetricCloudD
 					sumBroad += s.totalExtinction * broadFactor;
 					sumIce += s.iceExtinction;
 
-					// Incident solar spectrum at exact curved altitude, attenuated by cirrus above and grazing low clouds below.
+					// Incident solar spectrum at exact curved altitude, attenuated by cirrus and intersecting towers.
 					const float cirrusTr = exp(-CirrusSunDepth(pos, stepXY * GAME_UNITS_PER_METER) * info.sunExtinction);
-					const float lowTr = MidLowCloudGrazingTransmission(pos, MidTransportEmitter.xyz, info);
+					float lowTr = 1.0;
+					[branch] if (MidTransportEmitter.z >= 0.14)
+						lowTr = exp(-MiddleTowerSunDepth(pos, info));
+					else lowTr = MidLowCloudGrazingTransmission(pos, MidTransportEmitter.xyz, info);
 					const float3 sunTr = sampleExternalSunTransmittance(pos, MidTransportEmitter.xyz);
 					sumLit += s.totalExtinction * normalizedSun * sunTr * (cirrusTr * lowTr);
 				}
@@ -182,30 +185,35 @@ float MidLowCloudGrazingTransmission(float3 pos, float3 sunDir, VolumetricCloudD
 	const float3 pos = float3(centerXY, WeatherCloudWorldHeight(centerXY, altGU, info.cloudCurvatureRadius));
 	const float skyCoord = WeatherAmbientCoordinate(altGU, info, true);
 
-	// Estimate mean low-cloud coverage beneath the camera so sunlit low-cloud tops brighten
-	// middle-cloud undersides during daytime and dim them naturally under overcast twilight.
+	// Estimate the sunlit deck below this slice from registered weather,
+	// not the upper bound of the storm shell. Exclude penetrating columns.
+	const float lowBase = info.lowCloudBaseAltitude + WeatherLayerBaseOffsets(info).x * GAME_UNITS_PER_METER;
+	const float2 centerM = (centerXY - info.noiseWindOffset) * GAME_UNIT_TO_M;
 	float lowCoverage = 0.0;
-	if (info.lowCloudTopAltitude < info.middleLayer.x + 200.0 * GAME_UNITS_PER_METER) {
-		const bool useColumns = (FiniteCloudWeather & 4u) != 0u;
-		[unroll] for (uint sy = 0u; sy < 4u; ++sy)
+	float depthSum = 0.0;
+	if (altGU > lowBase) {
+		[loop] for (uint i = 0u; i < 16u; ++i)
 		{
-			[unroll] for (uint sx = 0u; sx < 4u; ++sx)
-			{
-				const float2 uv = (float2(sx, sy) + 0.5) * 0.25;
-				if (useColumns)
-					lowCoverage += saturate(TexCloudColumns.SampleLevel(TransmittanceSampler, uv, 3.0).r);
-				else
-					lowCoverage += saturate(TexCloudWeather.SampleLevel(TileableSampler, uv, 3.0).r);
-			}
+			const float2 xy = centerM + (float2(i & 3u, i >> 2u) - 1.5) * 3200.0;
+			const float2 uv = xy * ColumnFrequency - ColumnOriginUV + 0.5;
+			float4 column = 0.0;
+			if ((FiniteCloudWeather & WeatherHasColumns) != 0u && all(uv >= 0.0) && all(uv <= 1.0))
+				column = TexCloudColumns.SampleLevel(TransmittanceSampler, uv, 3.0);
+			const float2 profile = SampleCloudWeather(xy, info).xy;
+			const float depth = max(WeatherColumnDepth(column.xyz),
+				profile.x > 0.0 ? WeatherTypeProperties(profile.y, 0u).y * WeatherLayerDepthMeters.x : 0.0);
+			const float gap = (altGU - lowBase) * GAME_UNIT_TO_M - depth;
+			const float weight = max(column.x, profile.x) * smoothstep(0.0, 240.0, gap);
+			lowCoverage += weight;
+			depthSum += weight * depth;
 		}
-		lowCoverage *= (1.0 / 16.0);
 	}
-
-	// Upward diffuse reflection from sunlit low-cloud deck tops (albedo ~ 0.62 for cumulus/stratocumulus decks).
-	const float3 lowTopPos = float3(centerXY, WeatherCloudWorldHeight(centerXY, info.lowCloudTopAltitude, info.cloudCurvatureRadius));
+	const float lowTop = lowBase + depthSum * GAME_UNITS_PER_METER / max(lowCoverage, 1e-5);
+	lowCoverage = saturate(lowCoverage / 16.0);
+	const float3 lowTopPos = float3(centerXY, WeatherCloudWorldHeight(centerXY, lowTop, info.cloudCurvatureRadius));
 	const float sunElev = max(info.dirlightDir.z, 0.0);
 	const float3 sunAtLowTop = CloudIncidentSunlight(lowTopPos) * UpperSunTransmission(lowTopPos);
-	const float3 skyAtLowTop = WeatherAmbientClear(3u, WeatherAmbientCoordinate(info.lowCloudTopAltitude, info, true));
+	const float3 skyAtLowTop = WeatherAmbientClear(3u, WeatherAmbientCoordinate(lowTop, info, true));
 	const float3 lowDeckUpward = 0.62 * (sunAtLowTop * (sunElev * RCP_PI) + 0.75 * skyAtLowTop);
 	const float3 airTr = WeatherAmbientAirTransmission(pos, lowTopPos, float3(0.0, 0.0, -1.0), info);
 

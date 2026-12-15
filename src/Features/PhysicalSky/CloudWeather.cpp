@@ -2,6 +2,7 @@
 
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "I18n/I18n.h"
+#include "Menu.h"
 #include "State.h"
 #include "Util.h"
 
@@ -382,6 +383,10 @@ CloudWeatherSettings::CloudWeatherSettings()
 void CloudWeatherManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 {
 	generatedValid = false;
+	convectionValid = false;
+	lastConvectionTime = -1.0;
+	convectionEndpoints.clear();
+	failedConvectionWidth = 0;
 	bodyValid = false;
 	columnViewFilterValid = false;
 	failedColumnFilterWidth = 0;
@@ -394,13 +399,25 @@ void CloudWeatherManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 	a_shaders.Add(generatorProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl");
 	a_shaders.Add(stormParentProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "chooseStormParent");
 	a_shaders.Add(regionalParentProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "chooseRegionalStormParent");
+	a_shaders.Add(sourceProgram, L"Data\\Shaders\\PhysicalSky\\CloudConvection.cs.hlsl", {}, "findStormSources");
+	a_shaders.Add(convectionProgram, L"Data\\Shaders\\PhysicalSky\\CloudConvection.cs.hlsl", {}, "growStorm");
+	a_shaders.Add(resolveConvectionProgram, L"Data\\Shaders\\PhysicalSky\\CloudConvection.cs.hlsl", {}, "resolveStorm");
+	a_shaders.Add(publishConvectionProgram, L"Data\\Shaders\\PhysicalSky\\CloudConvection.cs.hlsl", {}, "publishStorm");
 	a_shaders.Add(columnProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "accumulateColumnWeather");
 	a_shaders.Add(columnFilterProgram, L"Data\\Shaders\\PhysicalSky\\CloudWeatherGenerate.cs.hlsl", {}, "filterColumnWeather");
 	a_shaders.Add(bodyProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "buildCloudBody");
+	eddyNoise = nullptr;
+	eddyAllocationFailed = false;
+	stagingFailed = false;
+	columnStagingFailed = false;
+	a_shaders.Add(eddyProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "buildCumulusEddies");
+	a_shaders.Add(cachedBodyProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", { { "CLOUD_EDDY_LUT", "" } }, "buildCloudBody");
 	a_shaders.Add(crownProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "growCumulus");
 	a_shaders.Add(frontProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "locateCumulusFront");
 	a_shaders.Add(feederProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "measureCumulusFeeders");
 	a_shaders.Add(advanceProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "advanceCumulusFront");
+	a_shaders.Add(packCrownProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "packCumulusCrowns");
+	a_shaders.Add(connectCrownProgram, L"Data\\Shaders\\PhysicalSky\\CloudBodyGenerate.cs.hlsl", {}, "connectCumulusCrowns");
 	a_shaders.Add(noiseProgram, L"Data\\Shaders\\PhysicalSky\\WeatherNoise.cs.hlsl");
 }
 
@@ -692,7 +709,7 @@ void CloudWeatherManager::UpdateLayoutNoiseInputs(const CloudWeatherSettings& se
 }
 
 void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layout, float weight, float4 weather, float2 span,
-	uint32_t columnWidth, bool rebuildProfiles, float2 flow, float shearSpeed, float2 lowWind, float continuousPhase, float fieldPhase, TextureManager& textures,
+	uint32_t columnWidth, bool rebuildProfiles, bool prepared, float2 flow, float shearSpeed, float2 lowWind, float continuousPhase, float fieldPhase, TextureManager& textures,
 	const std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>& noiseSources,
 	ID3D11ShaderResourceView*& previous, ID3D11ShaderResourceView*& previousColumns, uint32_t& target)
 {
@@ -725,7 +742,6 @@ void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layo
 	const float inversionHeight = FiniteClamp(layout.inversionHeightMeters, 0.f, 5700.f, 0.f);
 	hasConvectiveDepth |= paintedConvectiveDepth || (generateColumns && sourceStrength > 0.f && weather.x > 0.f);
 	hasProceduralColumns |= generateColumns && weather.x > 0.f;
-	hasCappedColumns |= generateColumns && inversionHeight > 0.f && sourceStrength > 0.f && weather.x > 0.f;
 	columnsOnly &= (paintedWeight == 0.f || columnSource) && (paintedWeight == 1.f || (generateColumns && weather.w == 0.f));
 	const float2 paintScale = registration == textures.registrations.end() ? float2{ 1.f, 1.f } :
 	                                                                         float2{ span.x / registration->second.span.x, span.y / registration->second.span.y };
@@ -749,7 +765,7 @@ void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layo
 		.updraftOrganization = FiniteClamp(layout.updraftOrganization, 0.f, 1.f, defaults.updraftOrganization),
 		.regionalCoverageStrength = FiniteClamp(layout.regionalCoverageStrength, 0.f, 1.f, 0.f),
 		.regionalCells = static_cast<uint32_t>(std::clamp(layout.regionalCells, 2, 8)),
-		.generateStorm = weather.w > 0.f ? 1u : 0u,
+		.generateStorm = weather.w > 0.f && weather.x > 0.f ? 1u : 0u,
 		.spanMeters = span,
 		.paintScale = paintScale,
 		.stormWidth = FiniteClamp(layout.stormWidthMeters, 1000.f, 30000.f, 8000.f),
@@ -771,7 +787,15 @@ void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layo
 		.profileSpan = profileSpan,
 		.profileOrigin = profileOrigin,
 	};
-	if (rebuildProfiles) {
+	if (rebuildProfiles && generateConvection) {
+		auto& endpoint = convectionEndpoints.emplace_back();
+		endpoint.parameters = data;
+		for (size_t i = 0; i < noiseSources.size(); ++i)
+			endpoint.noise[i].copy_from(noiseSources[i]);
+		// Only the ordinary background goes into the first profile pass.
+		data.generateStorm = 0;
+	}
+	if (rebuildProfiles && !convectionOnlyProfiles) {
 		generatorCb->Update(data);
 		std::array<ID3D11ShaderResourceView*, 2 + kWeatherNoiseFields> inputs{ paintedWeight > 0.f ? painted : nullptr, previous };
 		std::copy(noiseSources.begin(), noiseSources.end(), inputs.begin() + 2);
@@ -814,6 +838,17 @@ void CloudWeatherManager::DispatchWeatherEndpoint(const CloudWeatherLayout& layo
 		data.phase = continuousPhase;
 		if (columnSource)
 			data.paintScale = { columnSpan.x / registration->second.span.x, columnSpan.y / registration->second.span.y };
+		if (predictColumns) {
+			columnRecipe = data;
+			columnRecipeInputs[0].copy_from(painted);
+			for (size_t i = 0; i < noiseSources.size(); ++i)
+				columnRecipeInputs[i + 2].copy_from(noiseSources[i]);
+		}
+		if (prepared) {
+			columnMaps[0].swap(columnMaps[1]);
+			previousColumns = columnMaps[0]->srv.get();
+			return;
+		}
 		generatorCb->Update(data);
 		columnIndex = previousColumns ? columnIndex ^ 1u : 0u;
 		auto& map = columnMaps[columnIndex];
@@ -857,10 +892,11 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 	auto profile = profileWindow(paintedViewKm);
 	const bool sameRegion = std::memcmp(&nextRegion, &region, sizeof(region)) == 0;
 	// The slow local moisture changes update roughly three times a second at the default speed.
-	const double phaseInCycle = std::fmod(phase * 1.5, 4096.0);
+	const double phaseInCycle = std::fmod(phase * kFieldRate, 4096.0);
 	const float continuousPhase = static_cast<float>(phaseInCycle);
-	const auto fieldPhase = static_cast<float>(std::floor(phaseInCycle * 256.0) / 256.0);
-	const bool sameInputs = generatedValid && generatedLayout == settings.layout.states &&
+	const auto fieldPhase = static_cast<float>(std::floor(phaseInCycle * kFieldTicks) / kFieldTicks);
+	const bool convectionReady = sourceProgram && convectionProgram && resolveConvectionProgram && publishConvectionProgram;
+	const bool sameInputs = generatedValid && (weather.w == 0.f || convectionReady == hadConvectionShaders) && generatedLayout == settings.layout.states &&
 	                        (sameRegion || !generatedPaint.empty()) && textureRevision == textures.revision &&
 	                        generatedNoiseRevision == weatherNoiseRevision && generatedSpanKm == spanKm && generatedShear == shear &&
 	                        generatedLowWind == lowWind && weather == generatedWeather;
@@ -901,7 +937,7 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 	}
 	generatedPaint = std::move(paintKey);
 	const bool regional = nextRegion.strength > 0.f && generatedPaint.empty();
-	const bool rebuildProfiles = !regional || !sameInputs || !sameProfileWindow || generatedProfilePhase != fieldPhase;
+	bool rebuildProfiles = !regional || !sameInputs || !sameProfileWindow || generatedProfilePhase != fieldPhase;
 	region = regional ? nextRegion : RegionalWeatherParameters{};
 
 	// Resolve every endpoint into the same world-aligned window. A fully
@@ -915,12 +951,14 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 	bool hasWorldProfile = false;
 	bool hasProceduralDeck = false;
 	bool hasOrdinaryBackground = false;
+	bool hasPaint = false;
 	paintedViewKm = 0.f;
 	rollingColumns = false;
 	finiteOrdinary = false;
 	for (const auto& [layout, weight] : layouts) {
 		const auto registration = textures.registrations.find(TextureManager::Key(std::filesystem::u8path(layout.paintedMap)));
 		const bool validPaint = IsLinearTexture(textures.Query(layout.paintedMap), 4);
+		hasPaint |= validPaint && FiniteClamp(layout.paintedWeight, 0.f, 1.f, 1.f) > 0.f;
 		const bool procedural = layout.paintedWeight < 1.f || !validPaint;
 		rollingColumns |= layout.mixedColumns && procedural;
 		hasOrdinaryBackground |= (procedural && !layout.mixedColumns) ||
@@ -949,14 +987,43 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 	}
 	if (sharedPaintSpan)
 		span = firstSpan;
+	const bool sameWindow = rollingColumns && rolling.origin == columnOrigin && rolling.span == columnSpan;
 	columnOrigin = rollingColumns ? rolling.origin : (sharedPaintSpan && commonOrigin ? registeredOrigin : float2{});
 	columnSpan = rollingColumns ? rolling.span : span;
 	const uint32_t columnWidth = rollingColumns ? rolling.width : paintedWidth;
-	rollingProfiles = regional || hasProceduralDeck || (hasWorldProfile && !(sharedPaintSpan && commonOrigin));
+	// Preserve the signed BA encoding throughout blends with authored weather.
+	// A moving profile window lets old ice pass the finite source lattice.
+	hadConvectionShaders = convectionReady;
+	const bool useVolume = weather.w > 0.f && weather.x > 0.f && !hasPaint && convectionReady &&
+	                       PrepareConvection(rolling.width == kMapSize && !regional ? 128u : 256u);
+	rebuildProfiles |= generateConvection != useVolume;
+	generateConvection = useVolume;
+	convectionOnlyProfiles = useVolume && !hasOrdinaryBackground;
+	if (generateConvection) {
+		// The ordinary weather phase advances at 0.03 * development per
+		// second. Express history in seconds at the default development.
+		AdvanceConvectionWind(phase / .0075, shear);
+	} else {
+		lastConvectionTime = -1.0;
+		convectionScratch.reset();
+		convection.reset();
+		convectionMask.reset();
+		convectionSources.reset();
+	}
+	if (rebuildProfiles) {
+		convectionDirty = generateConvection;
+		convectionValid = false;
+		convectionEndpoints.clear();
+	}
+	rollingProfiles = generateConvection || regional || hasProceduralDeck || (hasWorldProfile && !(sharedPaintSpan && commonOrigin));
 	profile = profileWindow(paintedViewKm);
 	profileOrigin = rollingProfiles ? profile.origin : (sharedPaintSpan && commonOrigin ? registeredOrigin : float2{});
 	profileSpan = rollingProfiles ? profile.span : span;
 	profileWidth = rollingProfiles ? profile.width : (sharedPaintSpan && !rollingColumns ? paintedWidth : kMapSize);
+	// The projection alone contains at most 256x256 independent columns.
+	// The ordinary cumulus material retains its full rolling resolution.
+	if (convectionOnlyProfiles)
+		profileWidth = kMapSize;
 	regionalViewKm = std::max(regional ? nextViewKm : 0.f, paintedViewKm);
 	// With a column-only background the profile's RG channels contain only
 	// the low clouds feeding the finite storms in BA. Keep them together.
@@ -980,7 +1047,6 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 		uint32_t target = 0;
 		hasProceduralLayout = false;
 		hasProceduralColumns = false;
-		hasCappedColumns = false;
 		hasConvectiveDepth = false;
 		columnsOnly = true;
 		// ApplyWeatherTypeSpread is bounded by y +/- z. Leave room for
@@ -988,14 +1054,28 @@ bool CloudWeatherManager::Update(const CloudWeatherSettings& settings, TextureMa
 		shallowProfilesOnly = weather.w == 0.f && std::abs(weather.y) + weather.z <= .079f;
 		const float shearSpeed = std::hypot(shear.x, shear.y);
 		const float2 flow = shear * (1.f / std::max(shearSpeed, 1.f));
+		// The field tick selects the update frame, but the column generator
+		// samples continuous time. Both must match, including any overshoot.
+		const bool prepared = predictColumns && layouts.size() == 1 && sameInputs && sameWindow && sameProfileWindow &&
+		                      preparedField == fieldPhase && columnRecipe.phase == continuousPhase &&
+		                      columnMaps[1] && columnMaps[1]->desc.Width == columnWidth;
+		preparedField = -1.f;
+		predictColumns = !columnStagingFailed && layouts.size() == 1 && rollingColumns;
+		if (!predictColumns)
+			columnRecipeInputs = {};
 		for (size_t i = 0; i < layouts.size(); ++i) {
-			DispatchWeatherEndpoint(layouts[i].first, layouts[i].second, weather, span, columnWidth, rebuildProfiles, flow, shearSpeed, lowWind,
+			DispatchWeatherEndpoint(layouts[i].first, layouts[i].second, weather, span, columnWidth, rebuildProfiles, prepared, flow, shearSpeed, lowWind,
 				continuousPhase, fieldPhase, textures, layoutSources[i], previous, previousColumns, target);
 		}
 		hasColumns = previousColumns != nullptr;
 		columnViewFilterValid = false;
-		bodyValid = false;
-		if (hasConvectiveDepth && previousColumns)
+		columnsChanged = true;
+		if (!prepared)
+			readyBody = false;
+		if (!prepared || !pendingColumns)
+			bodyStep = 0;
+		pendingColumns = false;
+		if (!prepared && hasConvectiveDepth && previousColumns)
 			context->GenerateMips(previousColumns);
 		globals::profiler->EndPass();
 		cb = nullptr;
@@ -1051,23 +1131,183 @@ ID3D11ShaderResourceView* CloudWeatherManager::PrepareColumnViewFilter()
 	return columnViewFilter->srv.get();
 }
 
-bool CloudWeatherManager::UpdateBody(CumulusTextures textures, float phase, float detail, bool skipShapeNoise)
+// Keep the original publication clock. Speculation uses private targets.
+// A miss must finish on the due frame.
+uint32_t CloudWeatherManager::PlanBodyUpdate(double phase, bool transport, bool reset)
+{
+	const double elapsed = phase - std::exchange(lastBodyClock, phase);
+	const double previous = std::exchange(lastBodyInterval, elapsed);
+	// Variable frame times rarely predict the exact FP32 column phase.
+	// Continue to prepare quantized transport ticks even in that case.
+	steadyIntervals = elapsed > 0.0 && std::abs(elapsed - previous) <= 1.e-9 ? std::min(steadyIntervals + 1u, 3u) : 0u;
+	const float tick = std::floor(static_cast<float>(std::fmod(phase, 1.0)) / kBodyPhaseStep);
+	const float current = transport ? tick * kBodyPhaseStep : -1.f;
+	publishReady = false;
+	finishAhead = false;
+	if (reset || columnsChanged || current != bodyPhase) {
+		// A completed prediction is usable only for the exact phase and
+		// column generation being published. A cut invalidates both slots.
+		publishReady = !reset && readyBody && readyPhase == current && readyColumns == columnsChanged;
+		readyBody = false;
+		columnsChanged = false;
+		if (publishReady)
+			return 0;
+		if (reset || pendingBodyPhase != current || pendingColumns)
+			bodyStep = 0;
+		pendingColumns = false;
+		pendingBodyPhase = current;
+		return kBodyComplete;
+	}
+
+	if (elapsed <= 0.0 || (!transport && !hasProceduralLayout))
+		return 0;
+	const float nextTick = (tick + 1.f) * kBodyPhaseStep;
+	const double nextBody = transport ? std::floor(phase) + std::min(1.f, nextTick) : DBL_MAX;
+	constexpr double rate = kFieldRate * kFieldTicks;
+	const double nextField = hasProceduralLayout ? (std::floor(phase * rate) + 1.0) / rate : DBL_MAX;
+	const double first = std::min(nextField, nextBody);
+	const double second = std::max(nextField, nextBody);
+	// When the two clocks nearly coincide, finish the first generation
+	// early and reuse the scratch volumes to start the second one. There
+	// is only one future column map, so never speculate past its lifetime.
+	const bool canPredictField = predictColumns && (steadyIntervals == 3u || preparedField >= 0.f);
+	const bool pair = canPredictField && hasProceduralLayout && transport && nextBody < nextField + 1.0 / rate &&
+	                  nextField < nextBody + kBodyPhaseStep;
+	if (readyBody && (!pair || (readyColumns && readyPhase != current)))
+		return 0;
+	if (bodyStep == 0) {
+		const double display = phase + std::ceil((first - phase) / elapsed) * elapsed;
+		const bool together = pair && second <= display;
+		const double target = readyBody || together ? second : first;
+		bodyDeadline = readyBody ? second : first;
+		if (pair && !readyBody && !together && !stagingFailed)
+			bodyDeadline = std::min(first, (phase + second) * 0.5);
+		pendingColumns = nextField <= target;
+		if (pendingColumns) {
+			if (!canPredictField)
+				return 0;
+			// A tick on a frame boundary can land a few ulps beyond the
+			// integer count. Round only the prediction, never the acceptance test.
+			const double framesToField = std::max(1.0, std::ceil((nextField - phase) / elapsed - 1.e-7));
+			const double fieldDisplay = phase + framesToField * elapsed;
+			predictedColumnPhase = static_cast<float>(std::fmod(fieldDisplay * kFieldRate, 4096.0));
+		}
+		pendingBodyPhase = nextBody <= target ? (nextTick >= 1.f ? 0.f : nextTick) : current;
+	}
+	// Dispatch cost varies by more than an order of magnitude between a
+	// dry ascent slice and a distance transform. Weight work accordingly.
+	const uint32_t end = readyBody || stagingFailed ? kBodyComplete - 1 : kBodyComplete;
+	if (bodyStep >= end)
+		return 0;
+	const auto cost = [](uint32_t pass) {
+		if (pass < kAscentEnd)
+			return pass <= 24u ? 16u : (pass <= 37u ? 11u : 6u);
+		constexpr uint32_t crown[] = { 34, 76, 76, 76, 86, 33, 33, 33, 33, 60, 14, 36, 34, 76, 76, 76, 140 };
+		static_assert(std::size(crown) == kBodyComplete - kAscentEnd);
+		return crown[pass - kAscentEnd];
+	};
+	const double frames = std::max(1.0, std::floor((bodyDeadline - phase) / elapsed));
+	uint32_t remaining = 0;
+	for (auto i = bodyStep; i < end; ++i)
+		remaining += cost(i);
+	const double budget = remaining / frames;
+	uint32_t limit = bodyStep;
+	uint32_t spent = 0;
+	while (limit < end && (limit == bodyStep || spent + 0.5 * cost(limit) <= budget))
+		spent += cost(limit++);
+	finishAhead = limit == kBodyComplete;
+	return limit;
+}
+
+bool CloudWeatherManager::PrepareNextColumns()
+{
+	// Use the predicted display time. Update discards the entire prediction
+	// if the actual display time yields a different shader constant.
+	auto& next = columnMaps[1];
+	const UINT size = columnMaps[0]->desc.Width;
+	if (!next || next->desc.Width != size) {
+		try {
+			next = CreateWeatherTexture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CloudColumns", true);
+		} catch (const std::exception& e) {
+			logger::warn("[PhysicalSky] Preparing columns on their publication frame: {}", e.what());
+			predictColumns = false;
+			columnStagingFailed = true;
+			return false;
+		}
+	}
+	auto* context = globals::d3d::context;
+	ScopedCSSampler0 scopedSampler(context, sampler.get());
+	preparedField = std::fmod(generatedPhase + static_cast<float>(1.0 / kFieldTicks), 4096.f);
+	columnRecipe.phase = predictedColumnPhase;
+	generatorCb->Update(columnRecipe);
+	auto* constants = generatorCb->CB();
+	context->CSSetConstantBuffers(1, 1, &constants);
+	std::array<ID3D11ShaderResourceView*, 2 + kWeatherNoiseFields> sources{};
+	for (size_t i = 0; i < sources.size(); ++i)
+		sources[i] = columnRecipeInputs[i].get();
+	auto* output = next->uav.get();
+	globals::profiler->BeginPass("PhysicalSky::CloudWeather");
+	context->CSSetShaderResources(0, static_cast<UINT>(sources.size()), sources.data());
+	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	context->CSSetShader(columnProgram.get(), nullptr, 0);
+	context->Dispatch(size / 8, size / 8, 1);
+	output = nullptr;
+	context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	context->GenerateMips(next->srv.get());
+	globals::profiler->EndPass();
+	return true;
+}
+
+void CloudWeatherManager::AllocateEddyField(uint32_t airWidth)
+{
+	eddyNoise = nullptr;
+	eddyField.reset();
+	const auto adapter = globals::menu ? globals::menu->GetDXGIAdapter3() : nullptr;
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+	const uint64_t bytes = uint64_t(airWidth) * airWidth * 2u * kEddyLevels * sizeof(float4);
+	if (adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) && memory.Budget &&
+		memory.CurrentUsage + bytes + (256ull << 20) > memory.Budget) {
+		eddyAllocationFailed = true;
+		return;
+	}
+	try {
+		const D3D11_TEXTURE3D_DESC desc{ airWidth, airWidth, 2u * kEddyLevels, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+			D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+		auto field = eastl::make_unique<Texture3D>(desc, "PhysicalSky::CumulusEddies");
+		field->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 1 } });
+		field->CreateUAV({ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 0, 2u * kEddyLevels } });
+		eddyField = std::move(field);
+	} catch (const std::exception& e) {
+		logger::warn("[PhysicalSky] Evaluating cumulus eddies directly: {}", e.what());
+		eddyAllocationFailed = true;
+	}
+}
+
+bool CloudWeatherManager::UpdateBody(CumulusTextures textures, double phase, float detail, bool skipShapeNoise)
 {
 	const std::array resources{ textures.transport, textures.billowy, textures.shape, textures.parent, textures.profile, textures.adjustment };
-	if (!hasConvectiveDepth || !Columns() || !bodyProgram || !feederProgram || !advanceProgram || !frontProgram || !crownProgram || !textures.shape || !textures.parent || !textures.profile || !textures.adjustment) {
+	if (!hasConvectiveDepth || !Columns() || !bodyProgram || !feederProgram || !advanceProgram || !frontProgram || !crownProgram ||
+		!packCrownProgram || !connectCrownProgram || !textures.shape || !textures.parent || !textures.profile || !textures.adjustment) {
 		const bool changed = bodyValid;
 		bodyValid = false;
+		readyBody = false;
+		bodyStep = 0;
 		return changed;
 	}
 
-	const float quantizedPhase = textures.transport && phase >= 0.f ? std::floor(phase / kBodyPhaseStep) * kBodyPhaseStep : -1.f;
 	const float strength = textures.billowy ? std::clamp(detail, 0.f, 1.f) : 0.f;
-	if (bodyValid && bodyPhase == quantizedPhase && bodyDetail == strength && bodySkipShapeNoise == skipShapeNoise &&
-		std::equal(resources.begin(), resources.end(), bodyInputs.begin(), [](auto* a, const auto& b) { return a == b.get(); }))
+	const bool reset = !bodyValid || bodyDetail != strength || bodySkipShapeNoise != skipShapeNoise ||
+	                   !std::equal(resources.begin(), resources.end(), bodyInputs.begin(), [](auto* a, const auto& b) { return a == b.get(); });
+	uint32_t limit = PlanBodyUpdate(phase, textures.transport != nullptr, reset);
+	if (publishReady) {
+		bodyAtlas.swap(readyAtlas);
+		bodyMaterial.swap(readyMaterial);
+		bodyPhase = readyPhase;
+		return true;
+	}
+	if (limit == 0)
 		return false;
 
-	// Publish the connected front and liquid together. All consumers refine
-	// the same material at their own sample footprint.
 	const uint32_t width = CumulusBodyWidth(columnMaps[columnIndex]->desc.Width);
 	const uint32_t airWidth = 2u * width;
 	const auto allocate = [](auto& texture, uint32_t size, const char* name) {
@@ -1077,21 +1317,43 @@ bool CloudWeatherManager::UpdateBody(CumulusTextures textures, float phase, floa
 	allocate(bodyAtlas, 8u * width, "PhysicalSky::CloudBody");
 	allocate(bodyParent, 8u * width, "PhysicalSky::CloudParentFront");
 	allocate(bodyShoulders, 8u * width, "PhysicalSky::CloudShoulderFront");
+	allocate(bodyFront, 8u * width, "PhysicalSky::CloudPendingFront");
+	static_assert(kBodyLevels <= 64);
+	if (!crownMasks || crownMasks->desc.Width != width)
+		crownMasks = CreateWeatherTexture(width, DXGI_FORMAT_R32G32B32A32_UINT, "PhysicalSky::CumulusCrownMasks");
 	allocate(bodyFeeders, width, "PhysicalSky::CumulusFeeders");
 	allocate(risingAir[0], airWidth, "PhysicalSky::RisingAirA");
 	allocate(risingAir[1], airWidth, "PhysicalSky::RisingAirB");
-	constexpr uint32_t levels = 63;  // BodyLevels; the 64th atlas tile holds height bounds.
-	if (!bodyMaterial || bodyMaterial->desc.Width != width) {
-		const D3D11_TEXTURE3D_DESC desc{ width, width, levels, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+	const auto makeMaterial = [width](const char* name) {
+		const D3D11_TEXTURE3D_DESC desc{ width, width, kBodyLevels, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
 			D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
-		auto volume = eastl::make_unique<Texture3D>(desc, "PhysicalSky::CumulusMaterial");
+		auto volume = eastl::make_unique<Texture3D>(desc, name);
 		volume->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 1 } });
-		volume->CreateUAV({ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 0, levels } });
-		bodyMaterial = std::move(volume);
+		volume->CreateUAV({ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 0, kBodyLevels } });
+		return volume;
+	};
+	if (!bodyMaterial || bodyMaterial->desc.Width != width)
+		bodyMaterial = makeMaterial("PhysicalSky::CumulusMaterial");
+	if (finishAhead) {
+		try {
+			allocate(readyAtlas, 8u * width, "PhysicalSky::CumulusReady");
+			if (!readyMaterial || readyMaterial->desc.Width != width)
+				readyMaterial = makeMaterial("PhysicalSky::CumulusReadyMaterial");
+		} catch (const std::exception& e) {
+			logger::warn("[PhysicalSky] Finishing cumulus on its publication frame: {}", e.what());
+			readyAtlas.reset();
+			readyMaterial.reset();
+			stagingFailed = true;
+			finishAhead = false;
+			if (--limit == bodyStep)
+				return false;
+		}
 	}
+	auto* destination = finishAhead ? readyAtlas.get() : bodyAtlas.get();
+	auto* materialVolume = finishAhead ? readyMaterial.get() : bodyMaterial.get();
 
 	auto* context = globals::d3d::context;
-	constexpr std::array<UINT, 10> slots{ 0, 1, 2, 3, 4, 75, 11, 12, 6, 7 };
+	constexpr std::array<UINT, 13> slots{ 0, 1, 2, 3, 4, 75, 11, 12, 6, 7, 5, 8, 9 };
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, slots.size()> savedInputs;
 	winrt::com_ptr<ID3D11ComputeShader> savedShader;
 	winrt::com_ptr<ID3D11Buffer> savedCb;
@@ -1106,27 +1368,81 @@ bool CloudWeatherManager::UpdateBody(CumulusTextures textures, float phase, floa
 	context->CSGetUnorderedAccessViews(2, 1, savedOutputs[2].put());
 	context->CSGetShader(savedShader.put(), nullptr, nullptr);
 	context->CSGetConstantBuffers(1, 1, savedCb.put());
-	const std::array<ID3D11ShaderResourceView*, 10> inputs{ Columns(), nullptr, textures.transport, textures.billowy, textures.shape, textures.parent, textures.profile, textures.adjustment, nullptr, Columns() };
-	for (size_t i = 0; i < slots.size(); ++i)
-		context->CSSetShaderResources(slots[i], 1, &inputs[i]);
+	if (pendingColumns && preparedField < 0.f && !PrepareNextColumns()) {
+		bodyStep = 0;
+		pendingColumns = false;
+		return false;
+	}
 	const std::array samplers{ sampler.get(), bodyBorderSampler.get() };
 	context->CSSetSamplers(0, 2, samplers.data());
+	auto* columns = pendingColumns ? columnMaps[1]->srv.get() : Columns();
+	const std::array<ID3D11ShaderResourceView*, slots.size()> inputs{ columns, nullptr, textures.transport, textures.billowy, textures.shape, textures.parent, textures.profile, textures.adjustment, nullptr, columns, nullptr, nullptr, nullptr };
+	for (size_t i = 0; i < slots.size(); ++i)
+		context->CSSetShaderResources(slots[i], 1, &inputs[i]);
 	auto* cb = bodyCb->CB();
 	context->CSSetConstantBuffers(1, 1, &cb);
 	ID3D11UnorderedAccessView* nullOutputs[2]{};
 	ID3D11ShaderResourceView* nullInput = nullptr;
-	globals::profiler->BeginPass("PhysicalSky::CumulusAscent");
-	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, 0u, width, strength });
-	auto* feedersOut = bodyFeeders->uav.get();
-	context->CSSetShader(feederProgram.get(), nullptr, 0);
-	context->CSSetUnorderedAccessViews(1, 1, &feedersOut, nullptr);
-	context->Dispatch((width + 7u) / 8u, (width + 7u) / 8u, 1);
-	context->CSSetUnorderedAccessViews(1, 1, nullOutputs, nullptr);
+	// The coarse front lives in three scratch atlases. Only the last pass
+	// writes the visible normal atlas and 3D material, so every reader sees
+	// the same complete generation even when ascent spans many frames.
+	const auto parameters = [&](uint32_t level) {
+		bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, pendingBodyPhase, level, width, strength });
+	};
+	// Cache only the spatial noise. A changed window must use the same
+	// coordinates for every parcel, even during a speculative ascent.
+	// Build the LUT during prediction, outside the initial synchronous
+	// solve. Low-memory systems evaluate the same functions directly.
+	const bool predicting = limit < kBodyComplete || finishAhead;
+	const bool cacheEddies = bodyStep <= kEddyLevels && eddyProgram && cachedBodyProgram && !eddyAllocationFailed && bodyValid;
+	if (cacheEddies && predicting && (!eddyField || eddyField->desc.Width != airWidth))
+		AllocateEddyField(airWidth);
+	UINT cachedLevels = 0;
+	if (cacheEddies && !eddyAllocationFailed && eddyField && eddyField->desc.Width == airWidth) {
+		if (eddyNoise.get() != textures.parent || eddyOrigin != columnOrigin || eddySpan != columnSpan) {
+			eddyLayersReady = 0;
+			eddyNoise.copy_from(textures.parent);
+			eddySpan = columnSpan;
+			eddyOrigin = columnOrigin;
+		}
+		const UINT needed = std::min(kEddyLevels, limit - 1u);
+		if (predicting && eddyLayersReady < needed) {
+			parameters(eddyLayersReady);
+			auto* table = eddyField->uav.get();
+			context->CSSetShader(eddyProgram.get(), nullptr, 0);
+			context->CSSetUnorderedAccessViews(2, 1, &table, nullptr);
+			globals::profiler->BeginPass("PhysicalSky::CumulusEddies");
+			context->Dispatch((airWidth + 7u) / 8u, (airWidth + 7u) / 8u, needed - eddyLayersReady);
+			globals::profiler->EndPass();
+			context->CSSetUnorderedAccessViews(2, 1, nullOutputs, nullptr);
+			eddyLayersReady = needed;
+		}
+		cachedLevels = eddyLayersReady;
+		auto* field = eddyField->srv.get();
+		context->CSSetShaderResources(8, 1, &field);
+	}
+	if (bodyStep < kAscentEnd) {
+		globals::profiler->BeginPass("PhysicalSky::CumulusAscent");
+		if (bodyStep == 0) {
+			parameters(0);
+			auto* feedersOut = bodyFeeders->uav.get();
+			context->CSSetShader(feederProgram.get(), nullptr, 0);
+			context->CSSetUnorderedAccessViews(1, 1, &feedersOut, nullptr);
+			context->Dispatch((width + 7u) / 8u, (width + 7u) / 8u, 1);
+			context->CSSetUnorderedAccessViews(1, 1, nullOutputs, nullptr);
+			++bodyStep;
+		}
+		context->CSSetShader(bodyStep <= cachedLevels && cachedLevels > 0 ? cachedBodyProgram.get() : bodyProgram.get(), nullptr, 0);
+	}
 	auto* feeders = bodyFeeders->srv.get();
 	context->CSSetShaderResources(6, 1, &feeders);
-	context->CSSetShader(bodyProgram.get(), nullptr, 0);
-	for (uint32_t z = 0; z < levels; ++z) {
-		bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, z, width, strength });
+	const bool ascending = bodyStep < kAscentEnd;
+	const uint32_t end = std::min(kAscentEnd, limit);
+	for (; bodyStep < end; ++bodyStep) {
+		const uint32_t z = bodyStep - 1u;
+		if (z == cachedLevels && z > 0)
+			context->CSSetShader(bodyProgram.get(), nullptr, 0);
+		parameters(z);
 		auto* previous = z ? risingAir[(z - 1u) & 1u]->srv.get() : nullptr;
 		context->CSSetShaderResources(1, 1, &previous);
 		const std::array outputs{ bodyParent->uav.get(), risingAir[z & 1u]->uav.get() };
@@ -1135,72 +1451,73 @@ bool CloudWeatherManager::UpdateBody(CumulusTextures textures, float phase, floa
 		context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
 		context->CSSetShaderResources(1, 1, &nullInput);
 	}
-	globals::profiler->EndPass();
-	globals::profiler->BeginPass("PhysicalSky::CumulusCrowns");
-	const auto drawFront = [&](Texture2D* previous, Texture2D* target, bool grow, bool publish) {
-		auto* input = previous->srv.get();
-		auto* output = target->uav.get();
-		context->CSSetShaderResources(1, 1, &input);
-		context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-		if (publish) {
-			auto* material = bodyMaterial->uav.get();
-			context->CSSetUnorderedAccessViews(2, 1, &material, nullptr);
-		}
-		context->Dispatch((width + 3u) / 4u, grow ? (width + 3u) / 4u : (width + 1u) / 2u, grow ? (levels + 3u) / 4u : 1u);
-		context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
-		context->CSSetShaderResources(1, 1, &nullInput);
+	if (ascending)
+		globals::profiler->EndPass();
+
+	auto* parent = bodyParent.get();
+	auto* shoulders = bodyShoulders.get();
+	auto* front = bodyFront.get();
+	// Keep the parent immutable through each distance transform. Four
+	// relaxation passes carry the shoulder. Two packed passes resolve connectivity.
+	struct Pass
+	{
+		ID3D11ComputeShader* shader;
+		Texture2D *input, *output;
+		UINT level;
 	};
-	const auto locateFront = [&](Texture2D* source, Texture2D* first, Texture2D* second) {
-		context->CSSetShader(frontProgram.get(), nullptr, 0);
-		for (const uint32_t stride : { 0u, 4u, 2u, 1u }) {
-			auto* target = source == first ? second : first;
-			bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, stride, width, strength });
-			drawFront(source, target, true, false);
-			source = target;
-		}
-		return source;
+	auto* locate = frontProgram.get();
+	auto* grow = crownProgram.get();
+	auto* advance = advanceProgram.get();
+	const Pass passes[] = {
+		{ locate, parent, shoulders, 0 }, { locate, shoulders, front, 4 },
+		{ locate, front, shoulders, 2 }, { locate, shoulders, front, 1 },
+		{ grow, front, shoulders, 0 },
+		{ advance, shoulders, parent, 4 }, { advance, parent, shoulders, 4 },
+		{ advance, shoulders, parent, 4 }, { advance, parent, shoulders, 4 },
+		{ grow, shoulders, parent, 1 },
+		{ packCrownProgram.get(), parent, crownMasks.get(), 0 },
+		{ connectCrownProgram.get(), parent, shoulders, 0 },
+		{ locate, shoulders, front, 0 }, { locate, front, parent, 4 },
+		{ locate, parent, front, 2 }, { locate, front, parent, 1 },
+		{ grow, parent, destination, skipShapeNoise ? 3u : 2u }
 	};
-	Texture2D* source = locateFront(bodyParent.get(), bodyShoulders.get(), bodyAtlas.get());
-	context->CSSetShader(crownProgram.get(), nullptr, 0);
-	auto* root = bodyParent->srv.get();
-	context->CSSetShaderResources(0, 1, &root);
-	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, 0u, width, strength });
-	drawFront(source, bodyShoulders.get(), false, false);
-	context->CSSetShaderResources(0, 1, &nullInput);
-	context->CSSetShader(advanceProgram.get(), nullptr, 0);
-	// Each voxel starts with the roll projected from its nearest wet front.
-	// Relax competing neighbouring fronts before deriving the child shoulders.
-	constexpr uint32_t steps = 4;
-	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, steps, width, strength });
-	source = bodyShoulders.get();
-	for (uint32_t i = 0; i < steps; ++i) {
-		auto* dst = source == bodyParent.get() ? bodyShoulders.get() : bodyParent.get();
-		drawFront(source, dst, true, false);
-		source = dst;
+	static_assert(kBodyComplete == kAscentEnd + std::size(passes));
+	if (bodyStep < limit) {
+		globals::profiler->BeginPass("PhysicalSky::CumulusCrowns");
+		for (; bodyStep < limit; ++bodyStep) {
+			const auto& pass = passes[bodyStep - kAscentEnd];
+			const bool column = pass.shader == grow;
+			const bool publish = pass.output == destination;
+			parameters(pass.level);
+			auto* root = publish ? shoulders->srv.get() : (column && pass.level == 0u ? parent->srv.get() : nullptr);
+			auto* input = pass.input->srv.get();
+			auto* output = pass.output->uav.get();
+			context->CSSetShader(pass.shader, nullptr, 0);
+			context->CSSetShaderResources(0, 1, &root);
+			context->CSSetShaderResources(1, 1, &input);
+			context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+			if (publish) {
+				auto* material = materialVolume->uav.get();
+				context->CSSetUnorderedAccessViews(2, 1, &material, nullptr);
+			}
+			if (pass.shader == packCrownProgram.get()) {
+				context->Dispatch((width + 7u) / 8u, (width + 7u) / 8u, 1);
+			} else if (pass.shader == connectCrownProgram.get()) {
+				auto* masks = crownMasks->srv.get();
+				context->CSSetShaderResources(9, 1, &masks);
+				context->Dispatch((width + 15u) / 16u, (width + 15u) / 16u, 1);
+				context->CSSetShaderResources(9, 1, &nullInput);
+			} else {
+				context->Dispatch((width + 3u) / 4u, column ? (width + 1u) / 2u : (width + 3u) / 4u, column ? 1u : (kBodyLevels + 3u) / 4u);
+			}
+			context->CSSetUnorderedAccessViews(0, 1, nullOutputs, nullptr);
+			context->CSSetShaderResources(0, 1, &nullInput);
+			context->CSSetShaderResources(1, 1, &nullInput);
+		}
+		globals::profiler->EndPass();
 	}
-	context->CSSetShader(crownProgram.get(), nullptr, 0);
-	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, 1u, width, strength });
-	drawFront(source, bodyParent.get(), false, false);
-	// Mark launched lobes connected to the wet interior before rounding
-	// them by 80 metres. Keep the read and write atlases independent.
-	source = bodyParent.get();
-	context->CSSetShader(advanceProgram.get(), nullptr, 0);
-	for (uint32_t i = 0; i < 8; ++i) {
-		bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, i == 7 ? UINT32_MAX : 0u, width, strength });
-		auto* dst = source == bodyParent.get() ? bodyShoulders.get() : bodyParent.get();
-		drawFront(source, dst, true, false);
-		source = dst;
-	}
-	// The even number of support passes leaves the launch field in bodyParent.
-	// Finish the distance transform in bodyShoulders and publish into bodyAtlas.
-	source = locateFront(bodyParent.get(), bodyAtlas.get(), bodyShoulders.get());
-	context->CSSetShader(crownProgram.get(), nullptr, 0);
-	context->CSSetShaderResources(0, 1, &root);
-	bodyCb->Update(BodyParameters{ columnSpan, columnOrigin, quantizedPhase, skipShapeNoise ? 3u : 2u, width, strength });
-	drawFront(source, bodyAtlas.get(), false, true);
 	auto* previousMaterialOutput = savedOutputs[2].get();
 	context->CSSetUnorderedAccessViews(2, 1, &previousMaterialOutput, nullptr);
-	globals::profiler->EndPass();
 
 	for (size_t i = 0; i < slots.size(); ++i) {
 		auto* previous = savedInputs[i].get();
@@ -1215,12 +1532,204 @@ bool CloudWeatherManager::UpdateBody(CumulusTextures textures, float phase, floa
 	cb = savedCb.get();
 	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetShader(savedShader.get(), nullptr, 0);
+	if (bodyStep != kBodyComplete)
+		return false;
+
+	bodyStep = 0;
+	if (finishAhead) {
+		readyBody = true;
+		readyPhase = pendingBodyPhase;
+		readyColumns = pendingColumns;
+		return false;
+	}
 	bodyValid = true;
-	bodyPhase = quantizedPhase;
+	bodyPhase = pendingBodyPhase;
 	bodyDetail = strength;
 	bodySkipShapeNoise = skipShapeNoise;
 	for (size_t i = 0; i < resources.size(); ++i)
 		bodyInputs[i].copy_from(resources[i]);
+	return true;
+}
+
+void CloudWeatherManager::AdvanceConvectionWind(double seconds, float2 shear)
+{
+	// Keep an open interval and seventeen completed two-minute intervals.
+	// A jump or a new storm initializes the unknown past with the current wind.
+	constexpr float interval = 120.f;
+	const float speed = std::hypot(shear.x, shear.y);
+	double elapsed = seconds - lastConvectionTime;
+	if (lastConvectionTime < 0.0 || elapsed < 0.0 || elapsed >= interval * (shearIntervals.size() - 1)) {
+		shearIntervals.fill({ shear.x * interval, shear.y * interval, speed * interval, interval });
+		shearIntervals.front() = {};
+	} else {
+		while (elapsed > 0.0) {
+			auto& open = shearIntervals.front();
+			if (open.w >= interval) {
+				std::rotate(shearIntervals.rbegin(), shearIntervals.rbegin() + 1, shearIntervals.rend());
+				open = {};
+			}
+			const double dt = std::min(elapsed, static_cast<double>(interval - open.w));
+			open.x += shear.x * static_cast<float>(dt);
+			open.y += shear.y * static_cast<float>(dt);
+			open.z += speed * static_cast<float>(dt);
+			open.w += static_cast<float>(dt);
+			elapsed -= dt;
+		}
+	}
+	lastConvectionTime = seconds;
+}
+
+bool CloudWeatherManager::PrepareConvection(uint32_t width)
+{
+	if (failedConvectionWidth == width)
+		return false;
+	if (convection && convection->desc.Width == width)
+		return true;
+
+	const auto makeVolume = [width](uint32_t depth, DXGI_FORMAT format, const char* name) {
+		const D3D11_TEXTURE3D_DESC desc{ width, width, depth, 1, format,
+			D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+		auto texture = eastl::make_unique<Texture3D>(desc, name);
+		texture->CreateSRV({ .Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 1 } });
+		texture->CreateUAV({ .Format = format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, .Texture3D = { 0, 0, depth } });
+		return texture;
+	};
+	try {
+		if (!convectionCb)
+			convectionCb = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ConvectionParameters>(), "PhysicalSky::ConvectionConstants");
+		if (!convectionSources)
+			convectionSources = CreateWeatherTexture(64, DXGI_FORMAT_R32G32B32A32_FLOAT, "PhysicalSky::ConvectiveSources", false, 64 * 6 * 3);
+		// Two independent atomic fields. Only the compact, linearly filtered
+		// volume and its support mask are accessed during ray integration.
+		auto scratch = makeVolume(96, DXGI_FORMAT_R32_UINT, "PhysicalSky::ConvectiveDeposits");
+		auto volume = makeVolume(48, DXGI_FORMAT_R8G8_UNORM, "PhysicalSky::Convection");
+		auto mask = CreateWeatherTexture(width, DXGI_FORMAT_R32_UINT, "PhysicalSky::ConvectionMask");
+		convectionScratch = std::move(scratch);
+		convection = std::move(volume);
+		convectionMask = std::move(mask);
+		return true;
+	} catch (const std::exception& e) {
+		failedConvectionWidth = width;
+		logger::warn("Physical Sky convection cache unavailable, using profile weather: {}", e.what());
+		return false;
+	}
+}
+
+bool CloudWeatherManager::UpdateConvection(float baseDeltaMeters, bool bodyChanged)
+{
+	if (!generatedValid || !generateConvection || convectionEndpoints.empty() ||
+		(!bodyChanged && !convectionDirty && convectionBaseDelta == baseDeltaMeters))
+		return false;
+
+	auto* context = globals::d3d::context;
+	ScopedCSSampler0 scopedSampler(context, sampler.get());
+	constexpr UINT inputCount = 10, outputCount = 5;
+	ID3D11ShaderResourceView* savedInputs[inputCount]{};
+	ID3D11UnorderedAccessView* savedOutputs[outputCount]{};
+	ID3D11Buffer* savedBuffers[2]{};
+	winrt::com_ptr<ID3D11ComputeShader> savedShader;
+	context->CSGetShader(savedShader.put(), nullptr, nullptr);
+	context->CSGetShaderResources(0, inputCount, savedInputs);
+	context->CSGetUnorderedAccessViews(0, outputCount, savedOutputs);
+	context->CSGetConstantBuffers(1, 2, savedBuffers);
+	ID3D11UnorderedAccessView* nullOutputs[outputCount]{};
+	ID3D11ShaderResourceView* nullInputs[inputCount]{};
+	auto clearBindings = [&] {
+		context->CSSetUnorderedAccessViews(0, outputCount, nullOutputs, nullptr);
+		context->CSSetShaderResources(0, inputCount, nullInputs);
+	};
+	clearBindings();
+	globals::profiler->BeginPass("PhysicalSky::Convection");
+	const UINT zero[4]{};
+	context->ClearUnorderedAccessViewUint(convectionScratch->uav.get(), zero);
+	ID3D11Buffer* buffers[]{ generatorCb->CB(), convectionCb->CB() };
+	context->CSSetConstantBuffers(1, 2, buffers);
+
+	ConvectionParameters parameters{ columnSpan, baseDeltaMeters, 0u, shearIntervals };
+	for (size_t i = 1; i < parameters.drift.size(); ++i) {
+		auto& total = parameters.drift[i];
+		const auto& prior = parameters.drift[i - 1];
+		total = { prior.x + total.x, prior.y + total.y, prior.z + total.z, prior.w + total.w };
+	}
+	for (const auto& endpoint : convectionEndpoints) {
+		auto data = endpoint.parameters;
+		// In regional mode the column cache can scroll without rebuilding
+		// the larger profile cache. Sample the current body registration.
+		data.columnOrigin = columnOrigin;
+		generatorCb->Update(data);
+		const auto deposit = [&](bool regional, UINT x, UINT y) {
+			// Allow one successor per kilometre of parent diameter, up to
+			// six. Tiny cells do not need six nearly coincident searches.
+			const auto sourcesPerCell = std::min(6u, static_cast<UINT>(std::ceil(data.stormWidth / 1000.f)));
+			parameters.flags = (regional ? 1u : 0u) | (Body() ? 2u : 0u) | (convectionOnlyProfiles ? 4u : 0u);
+			convectionCb->Update(parameters);
+			ID3D11ShaderResourceView* inputs[inputCount]{};
+			for (size_t i = 0; i < endpoint.noise.size(); ++i)
+				inputs[i + 2] = endpoint.noise[i].get();
+			inputs[9] = BodyMaterial();
+			context->CSSetShaderResources(0, inputCount, inputs);
+			auto* sources = convectionSources->uav.get();
+			context->CSSetUnorderedAccessViews(1, 1, &sources, nullptr);
+			context->CSSetShader(sourceProgram.get(), nullptr, 0);
+			context->Dispatch(x, y, sourcesPerCell);
+			context->CSSetUnorderedAccessViews(1, 1, nullOutputs, nullptr);
+
+			auto* sites = convectionSources->srv.get();
+			context->CSSetShaderResources(6, 1, &sites);
+			auto* deposits = convectionScratch->uav.get();
+			context->CSSetUnorderedAccessViews(2, 1, &deposits, nullptr);
+			context->CSSetShader(convectionProgram.get(), nullptr, 0);
+			context->Dispatch(x, y, sourcesPerCell * 48);
+			clearBindings();
+		};
+		if (data.region.strength < 1.f) {
+			const auto cells = [&](float metres, uint32_t requested) {
+				return std::min(requested, static_cast<uint32_t>(std::ceil(metres / data.stormWidth)));
+			};
+			deposit(false, cells(data.spanMeters.x, data.storm[0]), cells(data.spanMeters.y, data.storm[1]));
+		}
+		if (data.region.strength > 0.f) {
+			const float spacing = std::max({ 32000.f, .35f / data.region.inverseScale, 2.5f * data.stormWidth, 1.6f * data.anvilLength });
+			deposit(true, static_cast<UINT>(std::ceil(profileSpan.x / spacing)) + 5u, static_cast<UINT>(std::ceil(profileSpan.y / spacing)) + 5u);
+		}
+	}
+
+	auto* deposits = convectionScratch->srv.get();
+	context->CSSetShaderResources(7, 1, &deposits);
+	ID3D11UnorderedAccessView* resolved[]{ convection->uav.get(), convectionMask->uav.get() };
+	context->CSSetUnorderedAccessViews(3, 2, resolved, nullptr);
+	context->CSSetShader(resolveConvectionProgram.get(), nullptr, 0);
+	context->Dispatch(convection->desc.Width / 8u, convection->desc.Height / 8u, 1u);
+	clearBindings();
+
+	auto* ordinary = convectionOnlyProfiles ? nullptr : Weather();
+	auto* mask = convectionMask->srv.get();
+	context->CSSetShaderResources(1, 1, &ordinary);
+	context->CSSetShaderResources(8, 1, &mask);
+	outputIndex ^= 1u;
+	auto* published = maps[outputIndex]->uav.get();
+	context->CSSetUnorderedAccessViews(0, 1, &published, nullptr);
+	context->CSSetShader(publishConvectionProgram.get(), nullptr, 0);
+	context->Dispatch(profileWidth / 8u, profileWidth / 8u, 1u);
+	clearBindings();
+	globals::profiler->EndPass();
+
+	context->CSSetUnorderedAccessViews(0, outputCount, savedOutputs, nullptr);
+	context->CSSetShaderResources(0, inputCount, savedInputs);
+	context->CSSetConstantBuffers(1, 2, savedBuffers);
+	context->CSSetShader(savedShader.get(), nullptr, 0);
+	for (auto* input : savedInputs)
+		if (input)
+			input->Release();
+	for (auto* output : savedOutputs)
+		if (output)
+			output->Release();
+	for (auto* buffer : savedBuffers)
+		if (buffer)
+			buffer->Release();
+	convectionBaseDelta = baseDeltaMeters;
+	convectionDirty = false;
+	convectionValid = true;
 	return true;
 }
 
@@ -1250,6 +1759,8 @@ bool CloudWeatherManager::SaveSnapshot(const std::array<double, 2>& windOffset, 
 		{ "generatorPhase", generatedPhase }, { "transportPhase", transportPhase } };
 	if (!columnsOnly && regionalViewKm > 0.f)
 		metadata["regionalViewKm"] = regionalViewKm;
+	if (convectionValid)
+		metadata["stormProjection"] = "core-and-ice";
 	if (columnsOnly) {
 		metadata["spanMeters"] = { columnSpan.x, columnSpan.y };
 		metadata["columnResolution"] = columnMaps[columnIndex]->desc.Width;
@@ -1374,7 +1885,8 @@ float2 MidCloudSettings::GetAltitudeRange(float regionalStrength) const
 		const float turret = FiniteClamp(layout.turretStrength, 0.f, 1.f, 0.f) > 0.f ?
 		                         FiniteClamp(layout.turretHeightMeters, 0.f, 2800.f, 0.f) * thickMul :
 		                         0.f;
-		const float virga = FiniteClamp(layout.virgaDensity, 0.f, 1.f, 0.f) > 0.f ?
+		const float virgaDensity = FiniteClamp(layout.virgaDensity, 0.f, 1.f, 0.f);
+		const float virga = virgaDensity > 0.f ?
 		                        FiniteClamp(layout.virgaDepthMeters, 0.f, kVirgaScaleMeters, 0.f) :
 		                        0.f;
 		// Upper limits of the sheet and cellular thickness multipliers in MidCloudGenerate.
@@ -1385,8 +1897,18 @@ float2 MidCloudSettings::GetAltitudeRange(float regionalStrength) const
 		const float thickness = std::min(kHeightScaleMeters,
 			baseH * sheet * (1.f + 0.50f * cells) * (1.f + 0.285f * waves) * fold + turret);
 		constexpr float margin = 140.f;
-		minOffset = std::min(minOffset, -undul - virga - margin);
-		maxOffset = std::max(maxOffset, undul + thickness + margin);
+		// Additional underside relief in MidCloudGenerate. Frontal
+		// lowering extends the base but leaves the cloud top in place.
+		const float relief = std::min(0.13f * baseH, 95.f) * cells * form;
+		const float lowering = fold > 1.f ?
+		                           std::min(0.35f * baseH, 640.f) * virgaDensity * FiniteClamp(regionalStrength, 0.f, 1.f, 0.f) :
+		                           0.f;
+		minOffset = std::min(minOffset, -undul - relief - lowering - virga - margin);
+		maxOffset = std::max(maxOffset, undul + relief + thickness + margin);
+		if (layout.cumulusOutflow > 0.f) {
+			minOffset = std::min(minOffset, -179.f - margin);
+			maxOffset = std::max(maxOffset, 438.f + margin);
+		}
 	});
 	const float bottom = std::max(refAlt + minOffset, 200.f);
 	const float top = std::min(refAlt + maxOffset, 16000.f);
@@ -1414,6 +1936,7 @@ float MidCloudSettings::GetLaminarStacking() const
 void MidCloudMapManager::SetupResources()
 {
 	parameters = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GenerationParameters>(), "PhysicalSky::MiddleCloudWeatherConstants");
+	sourceParameters = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SourceParameters>(), "PhysicalSky::MidCloudSourceConstants");
 	wrapSampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_WRAP, "PhysicalSky::MiddleCloudWrapSampler");
 	clampSampler = CreateLinearSampler(D3D11_TEXTURE_ADDRESS_CLAMP, "PhysicalSky::MiddleCloudClampSampler");
 }
@@ -1449,6 +1972,8 @@ void MidCloudMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 		res = nullptr;
 	weatherKey.clear();
 	constexpr auto path = L"Data\\Shaders\\PhysicalSky\\MidCloudGenerate.cs.hlsl";
+	outflowSamples = {};
+	a_shaders.Add(sourceShader, L"Data\\Shaders\\PhysicalSky\\MidCloudSource.cs.hlsl");
 	a_shaders.Add(nearShader, path);
 	a_shaders.Add(farShader, path, {}, "generateFar");
 }
@@ -1586,8 +2111,8 @@ void MidCloudMapManager::DispatchWindow(WindowPair& window, uint32_t size, bool 
 				const auto& source = outflowSamples[i];
 				if (source.phase >= 0.0 && outflowPhase - source.phase < 0.30) {
 					data.outflowRects[i] = source.rect;
-					data.outflowStates[i] = { static_cast<float>(outflowPhase - source.phase), source.baseMeters - altitude, 1.f, 0.f };
-					srvs[6 + i] = source.columns->srv.get();
+					data.outflowStates[i] = { static_cast<float>(outflowPhase - source.phase), source.baseMeters - altitude, 1.f, source.texelsPerMeter };
+					srvs[6 + i] = source.supply->srv.get();
 				}
 			}
 		}
@@ -1700,38 +2225,87 @@ bool MidCloudMapManager::AdvanceGeneration(TextureManager& textures)
 	return true;
 }
 
-void MidCloudMapManager::CaptureOutflow(const CloudWeatherManager& lowWeather, double phase, float2 layerWindDelta, float lowBaseMeters)
+void MidCloudMapManager::CaptureOutflow(const CloudWeatherManager& lowWeather, double phase, float2 layerWindDelta, float2 lowBasesMeters, float altitude)
 {
 	constexpr double sampleInterval = 0.10;
-	auto* lowColumns = lowWeather.CappedColumns();
-	if (!lowColumns || (outflowSamples.front().phase >= 0.0 && phase - outflowSamples.front().phase < sampleInterval))
+	constexpr uint32_t size = 512;
+	auto* columns = lowWeather.OutflowColumns();
+	auto* storm = lowWeather.Convection();
+	if (!sourceShader || !sourceParameters || (!columns && !storm))
 		return;
-	const auto [width, height] = GetSrvDimensions2D(lowColumns);
+	const auto& latest = outflowSamples.front();
+	if (latest.phase >= 0.0 && phase - latest.phase < sampleInterval && std::abs(altitude - latest.baseMeters) < 350.f)
+		return;
+
 	auto& oldest = outflowSamples.back();
-	if (oldest.columns && GetSrvDimensions2D(oldest.columns->srv.get()) != std::pair{ width, height })
-		oldest.columns.reset();
-	if (!oldest.columns) {
+	if (!oldest.supply) {
 		try {
-			oldest.columns = CreateWeatherTexture(width, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CumulusOutflowHistory", false, height);
+			oldest.supply = CreateWeatherTexture(size, DXGI_FORMAT_R16G16_FLOAT, "PhysicalSky::CumulusOutflowHistory", true);
 		} catch (const std::exception& e) {
 			logger::warn("Physical Sky cumulus outflow snapshot unavailable: {}", e.what());
 			return;
 		}
 	}
-	winrt::com_ptr<ID3D11Resource> lowResource;
-	lowColumns->GetResource(lowResource.put());
-	globals::d3d::context->CopySubresourceRegion(oldest.columns->resource.get(), 0, 0, 0, 0, lowResource.get(), 0, nullptr);
-	const auto invSpan = lowWeather.ColumnFrequency();
-	const auto origin = lowWeather.ColumnOriginUV();
-	oldest.rect = { 0.5f + layerWindDelta.x * invSpan.x - origin.x, 0.5f + layerWindDelta.y * invSpan.y - origin.y, invSpan.x, invSpan.y };
-	oldest.baseMeters = lowBaseMeters;
+
+	// The storm field uses the larger profile window. Capture both sources
+	// there when present, with a separate transform for the rolling Cu body.
+	SourceParameters data{};
+	auto* body = columns ? lowWeather.BodyMaterial() : nullptr;
+	if (columns) {
+		const auto frequency = lowWeather.ColumnFrequency();
+		const auto origin = lowWeather.ColumnOriginUV();
+		data.columnRect = { 0.5f - origin.x, 0.5f - origin.y, frequency.x, frequency.y };
+	}
+	if (storm) {
+		const auto span = lowWeather.SpanMeters();
+		const auto origin = lowWeather.ProfileOriginUV();
+		data.stormRect = { 0.5f - origin.x, 0.5f - origin.y, 1.f / span.x, 1.f / span.y };
+	}
+	data.contactHeight = { altitude - lowBasesMeters.x, altitude - lowBasesMeters.y };
+	data.hasBody = body != nullptr;
+	data.hasStorm = storm != nullptr;
+	sourceParameters->Update(data);
+
+	auto* context = globals::d3d::context;
+	ScopedCSSampler0 sampler(context, clampSampler.get());
+	winrt::com_ptr<ID3D11ComputeShader> shader;
+	winrt::com_ptr<ID3D11Buffer> constants;
+	winrt::com_ptr<ID3D11UnorderedAccessView> output;
+	ID3D11ShaderResourceView* inputs[3]{};
+	context->CSGetShader(shader.put(), nullptr, nullptr);
+	context->CSGetConstantBuffers(1, 1, constants.put());
+	context->CSGetShaderResources(0, 3, inputs);
+	context->CSGetUnorderedAccessViews(0, 1, output.put());
+	ID3D11ShaderResourceView* srvs[]{ columns, body, storm };
+	auto* cb = sourceParameters->CB();
+	auto* uav = oldest.supply->uav.get();
+	context->CSSetShader(sourceShader.get(), nullptr, 0);
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShaderResources(0, 3, srvs);
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->Dispatch(size / 8u, size / 8u, 1);
+	uav = output.get();
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->CSSetShaderResources(0, 3, inputs);
+	for (auto* input : inputs)
+		if (input)
+			input->Release();
+	cb = constants.get();
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetShader(shader.get(), nullptr, 0);
+	context->GenerateMips(oldest.supply->srv.get());
+
+	const auto& r = storm ? data.stormRect : data.columnRect;
+	oldest.rect = { r.x + layerWindDelta.x * r.z, r.y + layerWindDelta.y * r.w, r.z, r.w };
+	oldest.texelsPerMeter = size * std::max(r.z, r.w);
+	oldest.baseMeters = altitude;
 	oldest.phase = phase;
 	std::rotate(outflowSamples.rbegin(), outflowSamples.rbegin() + 1, outflowSamples.rend());
 }
 
 bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager& textures, double phase, float2 airPositionMeters,
 	const RegionalWeatherSettings& regionSettings, float2 layerWindDelta, const CloudWeatherManager& lowWeather,
-	float lowBaseMeters, std::string_view worldspace)
+	float2 lowBasesMeters, std::string_view worldspace)
 {
 	if (!settings.enabled || !nearShader || !farShader || !parameters || !wrapSampler || !clampSampler) {
 		valid = false;
@@ -1746,6 +2320,14 @@ bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager
 		return layout.cumulusOutflow > 0.f &&
 		       !(layout.paintedWeight >= 1.f && CloudWeatherManager::IsLinearTexture(textures.Query(layout.paintedMap), 4));
 	});
+	// Clear stale history before the zero-coverage fast path, including
+	// switching out of a tower-only scene and rewinding the weather clock.
+	if (outflowWorldspace != worldspace || outflowPhase > phase || (!wantsOutflow && outflowSamples.front().phase >= 0.0)) {
+		if (outflowSamples.front().phase >= 0.0)
+			generation.reset();
+		outflowSamples = {};
+		outflowWorldspace = worldspace;
+	}
 	if (FiniteClamp(settings.coverage, 0.f, 1.f, 0.58f) == 0.f) {
 		const bool hasPaint = std::ranges::any_of(states, [&](const auto& state) {
 			const auto& layout = state.first;
@@ -1754,7 +2336,10 @@ bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager
 		});
 		// Regional modulation preserves zero coverage. Use the absent middle
 		// layer so neither its generation nor its transport needs to run.
-		if (!hasPaint && !wantsOutflow) {
+		const auto& latest = outflowSamples.front();
+		const bool retained = latest.phase >= 0.0 && phase - latest.phase < 0.30;
+		const bool feeding = sourceShader && (lowWeather.OutflowColumns() || lowWeather.Convection());
+		if (!hasPaint && !(wantsOutflow && (retained || feeding))) {
 			generation.reset();
 			return std::exchange(valid, false);
 		}
@@ -1778,18 +2363,13 @@ bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager
 		return state.first.paintedWeight >= 1.f && CloudWeatherManager::IsLinearTexture(textures.Query(state.first.paintedMap), 4);
 	});
 	const auto region = fullyPainted ? RegionalWeatherParameters{} : MakeRegionalWeather(regionSettings, layerWindDelta);
-	if (outflowWorldspace != worldspace || outflowPhase > phase || (!wantsOutflow && outflowSamples.front().phase >= 0.0)) {
-		if (outflowSamples.front().phase >= 0.0)
-			generation.reset();
-		outflowSamples = {};
-		outflowWorldspace = worldspace;
-	}
+	const float altitude = FiniteClamp(settings.altitude, 1000.f, 12000.f, 3800.f);
 	auto sharedWeatherKey = nlohmann::json{
 		settings.weather,
 		FiniteClamp(settings.coverage, 0.f, 1.f, 0.58f),
 		FiniteClamp(settings.cloudForm, 0.f, 1.f, 0.62f),
 		FiniteClamp(settings.thicknessScale, 0.25f, 2.5f, 1.f),
-		wantsOutflow ? FiniteClamp(settings.altitude, 1000.f, 12000.f, 3800.f) : 0.f,
+		wantsOutflow ? altitude : 0.f,
 		fullyPainted ? 0.f : quantizedPhase, region.strength, region.fronts, region.normal.x, region.normal.y, region.displacement,
 		region.inverseScale, region.windDelta.x, region.windDelta.y, region.seed
 	}
@@ -1804,7 +2384,7 @@ bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager
 	}
 	outflowPhase = phase;
 	if (wantsOutflow)
-		CaptureOutflow(lowWeather, phase, layerWindDelta, lowBaseMeters);
+		CaptureOutflow(lowWeather, phase, layerWindDelta, lowBasesMeters, altitude);
 	if (weatherChanged && !fullyPainted && !states.empty() && !generationBuffersUnavailable) {
 		const bool blend = states.size() > 1;
 		try {
@@ -2269,8 +2849,8 @@ static void DrawMiddleCloudLayout(SceneBlend& weather, TextureManager& textures)
 				changed |= ImGui::SliderFloat(T(TKEY("middle_base_thickness"), "Generating layer thickness (m)"), &layout.baseThicknessMeters, 100.f, 3500.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 				changed |= ImGui::SliderFloat(T(TKEY("middle_layer_lift"), "Broad layer displacement (m)"), &layout.layerLiftMeters, -400.f, 800.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 				Util::AddTooltip(T(TKEY("middle_layer_lift_hint"), "Lifts or lowers the same moist layer. Broad uplift fills more of the layer before local waves and turrets shape it."));
-				changed |= ImGui::SliderFloat(T(TKEY("middle_cumulus_outflow"), "Cloud from capped cumulus"), &layout.cumulusOutflow, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-				Util::AddTooltip(T(TKEY("middle_cumulus_outflow_hint"), "Spreads cloud from thermals reaching an inversion near the base of the middle layer. The patches then drift with the middle wind."));
+				changed |= ImGui::SliderFloat(T(TKEY("middle_cumulus_outflow"), "Cloud from rising towers"), &layout.cumulusOutflow, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				Util::AddTooltip(T(TKEY("middle_cumulus_outflow_hint"), "Cumulus tops and cumulonimbus towers reaching the middle layer feed patches of altocumulus. The patches drift with the middle wind. Set coverage to zero to isolate them."));
 				changed |= ImGui::SliderFloat(T(TKEY("middle_stability_bias"), "Layer stability (unstable to stable)"), &layout.stabilityBias, -1.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 				changed |= ImGui::SliderFloat(T(TKEY("middle_optical_density"), "Optical density factor"), &layout.opticalDensity, 0.05f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 				ImGui::TreePop();

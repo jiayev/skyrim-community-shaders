@@ -1,6 +1,8 @@
 #ifndef PHYSICAL_SKY_MID_CLOUD_HLSLI
 #define PHYSICAL_SKY_MID_CLOUD_HLSLI
 
+#include "PhysicalSky/MiddleTransportCommon.hlsli"
+
 // Unified dual-window physical middle-cloud representation (Altostratus & Altocumulus).
 // Near window (48 km): 1024^2, Geo t99 and Mat t101.
 // Far window (256 km): 512^2, Geo t102 and Mat t103.
@@ -9,7 +11,7 @@
 // Map C (Virga) R16F: F*virgaDepth/2000, sampled only for columns producing virga.
 
 Texture2D<float4> TexMiddleGeoNear : register(t99);
-Texture2D<float2> TexUpperSunDepth : register(t100);
+Texture2D<float4> TexUpperSunDepth : register(t100);
 Texture2D<float4> TexMiddleMatNear : register(t101);
 Texture2D<float4> TexMiddleGeoFar : register(t102);
 Texture2D<float4> TexMiddleMatFar : register(t103);
@@ -18,13 +20,24 @@ Texture2D<float4> TexMiddleVirgaFar : register(t120);
 
 static const float MidHeightScaleMeters = 4000.0;
 static const float MidVirgaScaleMeters = 2000.0;
-static const float MidFilamentPeriod = 112.0;
-static const float MidFilamentVerticalPeriod = 2400.0;
+static const float MidTuftPeriod = 438.0;
+static const float MidFilamentPeriod = 238.0;
+static const float MidFilamentVerticalPeriod = 340.0;
+static const float2 MidLiquidTilt = float2(0.39, -0.53);
 
 float2 MiddleStrain(float2 horizontal)
 {
-	return horizontal - 0.86 * MiddleFilamentAxis * dot(horizontal, MiddleFilamentAxis);
+	return horizontal - 0.69 * MiddleFilamentAxis * dot(horizontal, MiddleFilamentAxis);
 }
+
+// The third axis is perpendicular to both tilted horizontal axes. A
+// vertical slice through a tuft then has roughly the same scale as a
+// horizontal slice. Only the filament's along-wind axis is stretched.
+float3 MiddleLiquidCoordinates(float2 xy, float z, float2 tilt)
+{
+	return float3(xy - tilt * z, z + dot(xy, tilt));
+}
+
 // Fixed by MidCloudMapManager::kNearSize and kFarSize in CloudWeather.h.
 static const uint MidNearTextureSize = 1024u;
 static const uint MidFarTextureSize = 512u;
@@ -43,17 +56,33 @@ float2 UpperSunGridCenter()
 float CirrusSheetDistance(float3 origin, float3 direction, bool solarRay = false);
 float CirrusSolarDepthAtSheet(float3 hit, float footprintWidth);
 
+// Project both ends of a light ray onto one plane through the reference
+// base. Tilt near the horizon to keep the projection well conditioned.
+float3 UpperSunPlaneNormal(float3 sun)
+{
+	return float3(sun.xy * max(0.22 - sun.z, 0.0), 1.0);
+}
+
 float UpperSunTransmission(float3 position)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	float transmission = 1.0;
 	[branch] if (info.middleLayer.z > 0.0)
 	{
-		const float2 uv = (position.xy - UpperSunGridCenter()) / (2.0 * info.rayMarchRange) + 0.5;
-		const float2 depth = TexUpperSunDepth.SampleLevel(TransmittanceSampler, uv, 0);
-		const float altitude = WeatherCloudAltitude(position, info.cloudCurvatureRadius);
-		const float height = saturate((altitude - info.lowCloudBaseAltitude) / max(info.lowCloudTopAltitude - info.lowCloudBaseAltitude, 1.0));
-		transmission = exp(-lerp(depth.x, depth.y, height) * info.sunExtinction);
+		const float3 normal = UpperSunPlaneNormal(info.dirlightDir);
+		const float3 delta = position - float3(UpperSunGridCenter(), info.middleLayer.w);
+		const float distance = dot(delta, normal) / max(dot(info.dirlightDir, normal), 0.05);
+		const float2 uv = (delta.xy - distance * info.dirlightDir.xy) / (2.0 * info.rayMarchRange) + 0.5;
+		const float4 layer = TexUpperSunDepth.SampleLevel(TransmittanceSampler, uv, 0);
+		// The centroid and width are premultiplied to keep a clear neighbor
+		// from pulling a thin cloud down to the reference level.
+		const float2 chord = layer.yz / max(layer.x, 1e-5);
+		const float t = distance * (0.001 * GAME_UNIT_TO_M);
+		const float remaining = 1.0 - smoothstep(chord.x - max(chord.y, 0.02), chord.x + max(chord.y, 0.02), t);
+		const float cirrus = WeatherCloudAltitude(position, info.cloudCurvatureRadius) < info.cirrusAltitude ? layer.w : 0.0;
+		const float2 edge = min(uv, 1.0 - uv);
+		const float weight = saturate(32.0 * min(edge.x, edge.y));
+		transmission = exp(-(remaining * layer.x * layer.x + cirrus) * weight * info.sunExtinction);
 	}
 	else if (info.cirrusEnabled != 0u)
 	{
@@ -98,7 +127,8 @@ struct MiddleSample
 	float liquidExtinction;  // 1/m supercooled liquid droplets
 	float iceExtinction;     // 1/m ice crystals (main-layer ice + sub-cloud virga)
 	float totalExtinction;   // liquid + ice
-	float heightFraction;    // normalized [0, 1] height inside generating layer
+	float shallowWeight;     // liquid Ac contribution to sub-grid scattering
+	float rayOffset;         // centre of the occupied segment, in steps from the midpoint
 };
 
 float MidHgPhase(float cosTheta, float g)
@@ -123,16 +153,132 @@ struct MiddleMoments
 	float4 geo;
 	float4 mat;
 	float virga;
+	float3 sheet;  // Filtered As and shallow Ac extinction in map units, filter weight.
 };
 
-float4 ReadMiddleMoment(Texture2D<float4> field, float2 uv, CloudColumnFilter filter, bool reconstruct)
+// Shared by the centre sample and the four projected subcolumns. Shallow
+// Ac retains the top-heavy supercooled liquid profile (Carey 2008, Barrett 2020).
+float4 MiddleStratiformProfile(float4 h)
 {
-	if (reconstruct)
-		return SampleCloudColumnMoments(field, TransmittanceSampler, filter);
-	return field.SampleLevel(TransmittanceSampler, uv, 0);
+	return smoothstep(0.0, 0.24, h) * (1.0 - smoothstep(0.72, 1.0, h));
 }
 
-MiddleMoments SampleMiddleMoments(float2 airMeters, bool needVirga, bool reconstruct = true)
+float4 MiddleShallowProfile(float4 h)
+{
+	return smoothstep(0.0, 0.14, h) * pow(saturate(h), 0.38) * (1.0 - smoothstep(0.76, 1.0, h)) * 1.18;
+}
+
+// Keep cubic reconstruction for short steps. Long steps integrate
+// geometry along the ray while sharing material, noise and lighting.
+struct MiddleFilter
+{
+	CloudColumnFilter spline;
+	float2 uv;
+	float2 segment;
+	float spanTexels;
+	float lineWeight;
+	bool farMap;
+};
+
+MiddleFilter MakeMiddleFilter(float2 uv, float2 segment, uint size)
+{
+	MiddleFilter f;
+	f.spline = MakeCloudColumnFilter(uv, size);
+	f.uv = uv;
+	f.segment = segment;
+	f.spanTexels = length(segment) * size;
+	f.lineWeight = smoothstep(1.25, 2.5, f.spanTexels);
+	f.farMap = size == MidFarTextureSize;
+	return f;
+}
+
+float4 MiddleLineTap(Texture2D<float4> field, float2 uv, bool farGeometry, float diagonal)
+{
+	if (!farGeometry)
+		return field.SampleLevel(TransmittanceSampler, uv, 0);
+	// Far texels span 500 m. Alternate the diagonals of a symmetric
+	// pair to soften isolated height peaks before testing overlap.
+	const float2 offset = (0.33 / float(MidFarTextureSize)) * float2(1.0, diagonal);
+	return 0.5 * (field.SampleLevel(TransmittanceSampler, uv - offset, 0) +
+					 field.SampleLevel(TransmittanceSampler, uv + offset, 0));
+}
+
+float4 ReadMiddleLine(Texture2D<float4> field, float2 uv, float2 segment, bool geometry, bool farGeometry, float2 rayHeight, out float2 profile)
+{
+	profile = 0.0;
+	const float2 delta = segment * 0.125;
+	const float4 a = MiddleLineTap(field, uv - 3.0 * delta, farGeometry, 1.0);
+	const float4 b = MiddleLineTap(field, uv - delta, farGeometry, -1.0);
+	const float4 c = MiddleLineTap(field, uv + delta, farGeometry, 1.0);
+	const float4 d = MiddleLineTap(field, uv + 3.0 * delta, farGeometry, -1.0);
+	float4 average = 0.25 * (a + b + c + d);
+	if (geometry) {
+		// Concentrate the representative slab at the optically important
+		// columns. Preserve mean coverage and integrated water (x and w).
+		const float4 cover = float4(a.x, b.x, c.x, d.x);
+		const float4 water = float4(a.w, b.w, c.w, d.w);
+		const float4 w = water / max(cover, 1e-6);
+		const float2 slab = w.x * a.yz + w.y * b.yz + w.z * c.yz + w.w * d.yz;
+		average.yz = average.w > 1e-6 ? slab * (0.25 * average.x / max(average.w, 1e-6)) : average.yz;
+
+		// A ray can leave and re-enter a folded sheet inside this step.
+		// Evaluate the vertical profiles before averaging. All four
+		// taps still share one noise and lighting evaluation.
+		const float4 z = rayHeight.x + rayHeight.y * float4(-0.375, -0.125, 0.125, 0.375);
+		const float4 invDepth = rcp(max(float4(a.z, b.z, c.z, d.z), 1e-6));
+		const float4 h = (cover * z - float4(a.y, b.y, c.y, d.y)) * invDepth;
+		const float4 extinction = 0.25 * cover * water * invDepth;
+		profile = float2(dot(MiddleStratiformProfile(h), extinction), dot(MiddleShallowProfile(h), extinction));
+	}
+	return average;
+}
+
+float4 ReadMiddleMoment(Texture2D<float4> field, MiddleFilter f, bool reconstruct, bool geometry, float2 rayHeight, out float3 sheet)
+{
+	sheet = 0.0;
+	if (!reconstruct)
+		return field.SampleLevel(TransmittanceSampler, f.uv, 0);
+
+	float4 value = 0.0;
+	[branch] if (f.lineWeight < 1.0)
+		value = SampleCloudColumnMoments(field, TransmittanceSampler, f.spline);
+	[branch] if (f.lineWeight > 0.0)
+	{
+		float4 average = 0.0;
+		float2 profiles = 0.0;
+		if (geometry && !f.farMap) {
+			// At a tangent even four taps can miss a whole cloud top.
+			// Limit their spacing to about two near texels where possible.
+			// The last group grows continuously from zero weight.
+			const float groups = clamp(f.spanTexels / 8.0, 1.0, 6.0);
+			const float width = rcp(groups);
+			[loop] for (uint i = 0u; i < uint(ceil(groups)); ++i)
+			{
+				const float start = float(i) * width;
+				const float weight = min(width, 1.0 - start);
+				const float offset = start + 0.5 * weight - 0.5;
+				const float2 heights = float2(rayHeight.x + offset * rayHeight.y, weight * rayHeight.y);
+				float2 profile;
+				average += weight * ReadMiddleLine(field, f.uv + offset * f.segment, weight * f.segment, true, false, heights, profile);
+				profiles += weight * profile;
+			}
+		} else {
+			average = ReadMiddleLine(field, f.uv, f.segment, geometry, geometry && f.farMap, rayHeight, profiles);
+		}
+		if (geometry)
+			sheet = float3(profiles, 1.0) * f.lineWeight;
+		value = lerp(value, average, f.lineWeight);
+	}
+	return value;
+}
+
+float4 ReadMiddleMoment(Texture2D<float4> field, MiddleFilter f, bool reconstruct)
+{
+	float3 unused;
+	return ReadMiddleMoment(field, f, reconstruct, false, 0.0, unused);
+}
+
+MiddleMoments SampleMiddleMoments(float2 airMeters, bool needVirga, bool reconstruct = true, float2 segmentM = 0.0, float2 rayHeight = 0.0)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	const float2 nearUV = (airMeters - info.middleNearWindow.xy) * info.middleNearWindow.zw + 0.5;
@@ -140,13 +286,15 @@ MiddleMoments SampleMiddleMoments(float2 airMeters, bool needVirga, bool reconst
 	const float nearWeight = smoothstep(0.0, 0.0625, min(edgeDist.x, edgeDist.y));
 
 	MiddleMoments moments = (MiddleMoments)0;
+	float3 sheet;
 	if (nearWeight > 0.0) {
-		const CloudColumnFilter filter = MakeCloudColumnFilter(nearUV, MidNearTextureSize);
-		moments.geo = ReadMiddleMoment(TexMiddleGeoNear, nearUV, filter, reconstruct) * nearWeight;
+		const MiddleFilter filter = MakeMiddleFilter(nearUV, segmentM * info.middleNearWindow.zw, MidNearTextureSize);
+		moments.geo = ReadMiddleMoment(TexMiddleGeoNear, filter, reconstruct, true, rayHeight, sheet) * nearWeight;
+		moments.sheet = sheet * nearWeight;
 		if (moments.geo.x > 0.0) {
-			moments.mat = ReadMiddleMoment(TexMiddleMatNear, nearUV, filter, reconstruct) * nearWeight;
+			moments.mat = ReadMiddleMoment(TexMiddleMatNear, filter, reconstruct) * nearWeight;
 			if (needVirga && moments.mat.z > 0.0)
-				moments.virga = ReadMiddleMoment(TexMiddleVirgaNear, nearUV, filter, reconstruct).r * nearWeight;
+				moments.virga = ReadMiddleMoment(TexMiddleVirgaNear, filter, reconstruct).r * nearWeight;
 		}
 	}
 	if (nearWeight < 1.0) {
@@ -155,14 +303,15 @@ MiddleMoments SampleMiddleMoments(float2 airMeters, bool needVirga, bool reconst
 		const float farInside = smoothstep(0.0, 0.02, min(farEdge.x, farEdge.y));
 		const float farWeight = (1.0 - nearWeight) * farInside;
 		if (farWeight > 0.0) {
-			const CloudColumnFilter filter = MakeCloudColumnFilter(farUV, MidFarTextureSize);
-			const float4 farGeo = ReadMiddleMoment(TexMiddleGeoFar, farUV, filter, reconstruct);
+			const MiddleFilter filter = MakeMiddleFilter(farUV, segmentM * MiddleFarWindow.zw, MidFarTextureSize);
+			const float4 farGeo = ReadMiddleMoment(TexMiddleGeoFar, filter, reconstruct, true, rayHeight, sheet);
 			moments.geo += farGeo * farWeight;
+			moments.sheet += sheet * farWeight;
 			if (farGeo.x > 0.0) {
-				const float4 farMat = ReadMiddleMoment(TexMiddleMatFar, farUV, filter, reconstruct);
+				const float4 farMat = ReadMiddleMoment(TexMiddleMatFar, filter, reconstruct);
 				moments.mat += farMat * farWeight;
 				if (needVirga && farMat.z > 0.0)
-					moments.virga += ReadMiddleMoment(TexMiddleVirgaFar, farUV, filter, reconstruct).r * farWeight;
+					moments.virga += ReadMiddleMoment(TexMiddleVirgaFar, filter, reconstruct).r * farWeight;
 			}
 		}
 	}
@@ -212,11 +361,8 @@ float MiddleVerticalProfile(float h, float cumuliform, float thicknessMeters, fl
 	if (h <= 0.0 || h >= 1.0)
 		return 0.0;
 
-	// Stratiform smooth dome (As translucidus / opacus).
-	const float strat = smoothstep(0.0, 0.24, h) * (1.0 - smoothstep(0.72, 1.0, h));
-
-	// Shallow Ac supercooled liquid generating top (peaking at h ~ 0.68-0.74, Carey 2008 / Barrett 2020).
-	const float shallowAc = smoothstep(0.0, 0.14, h) * pow(saturate(h), 0.38) * (1.0 - smoothstep(0.76, 1.0, h)) * 1.18;
+	const float strat = MiddleStratiformProfile(h).x;
+	const float shallowAc = MiddleShallowProfile(h).x;
 
 	// Compact Ac castellanus turret profile: crisp flat common base + rounded billowy convective crown.
 	const float tallCast = smoothstep(0.0, 0.08, h) * (1.0 - 0.24 * smoothstep(0.24, 0.84, h)) * (1.0 - smoothstep(0.78, 1.0, h));
@@ -242,9 +388,37 @@ float MiddleVerticalProfile(float h, float cumuliform, float thicknessMeters, fl
 	return saturate(profile);
 }
 
-// Evaluate mixed-phase extinction at world position using shared low-cloud 3D assets
-// (TexWeatherWorley + NoiseVoxel) with proper pixel-footprint mip filtering.
-void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDetailWeight, out MiddleSample result, float filamentFootprintWidth = 0.0)
+// The sun columns use the same shallow Ac blend and the mean of the
+// zero-centred detail terms used by the view march.
+float MiddleShallowLiquid(float liquidFraction, float thicknessM)
+{
+	return liquidFraction * (1.0 - smoothstep(300.0, 740.0, thicknessM));
+}
+
+float MiddleLiquidActivity(float shallowLiquid, float detailStrength)
+{
+	return smoothstep(0.40, 0.68, shallowLiquid) * saturate(detailStrength * 2.0);
+}
+
+float MiddleLiquidMeanWater(float mixing)
+{
+	return 0.78 - 0.26 * mixing;
+}
+
+// Integrate the fine liquid structure along the occupied part of a ray.
+// All four positions share one weather column, curl and lighting solve.
+float2 MiddleLiquidDetail(float3 uv, float3 delta, float mip)
+{
+	const float3 d = 0.125 * delta;
+	return 0.25 * (NoiseVoxel.SampleLevel(TileableSampler, uv - 3.0 * d, mip).bg +
+					  NoiseVoxel.SampleLevel(TileableSampler, uv - d, mip).bg +
+					  NoiseVoxel.SampleLevel(TileableSampler, uv + d, mip).bg +
+					  NoiseVoxel.SampleLevel(TileableSampler, uv + 3.0 * d, mip).bg);
+}
+
+// Evaluate mixed-phase extinction at world position using shared low-cloud 3D assets.
+void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDetailWeight, out MiddleSample result,
+	float filamentFootprintWidth = 0.0, float heightDelta = 0.0, float2 segmentM = 0.0, bool reconstruct = true, bool resolveLiquid = false)
 {
 	result = (MiddleSample)0;
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
@@ -260,55 +434,106 @@ void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDeta
 
 	// 1. Main generating layer evaluation.
 	const bool needVirga = (info.useVoxelNoise & MidFlagHasVirga) != 0u;
-	const MiddleColumn col = DecodeMiddleColumn(SampleMiddleMoments(airMeters, needVirga));
+	// Use signed heights in the same coordinates as the base moment. A
+	// downward ray meets the same four columns in the opposite order.
+	const float verticalSpan = abs(heightDelta);
+	const float2 rayHeight = float2(0.5, 0.0) + float2(altitude - info.middleLayer.w, heightDelta) * (GAME_UNIT_TO_M / MidHeightScaleMeters);
+	const MiddleMoments moments = SampleMiddleMoments(airMeters, needVirga, reconstruct, segmentM, rayHeight);
+	const MiddleColumn col = DecodeMiddleColumn(moments);
 
 	if (col.footprint > 0.0) {
 		const float thickM = col.thickness * GAME_UNIT_TO_M;
 		const float marginM = lerp(25.0, 130.0, col.erosion);
-		const float margin = marginM * GAME_UNITS_PER_METER;
+		const float margin = marginM * GAME_UNITS_PER_METER + 0.5 * verticalSpan;
 
-		if (altitude >= col.baseAlt - margin && altitude <= col.baseAlt + col.thickness + margin) {
+		// Keep the analytic overlap for very thin slabs and the distinct
+		// vertical profiles of turrets and stacked lenses.
+		// Shallow Ac keeps some of the noise-displaced centre profile.
+		const float turret = smoothstep(480.0, 880.0, thickM);
+		const float sheetWeight = (1.0 - smoothstep(1.6, 3.6, verticalSpan / col.thickness)) *
+		                          (1.0 - MiddleOptics.y) * (1.0 - col.cumuliform * (0.20 + 0.80 * turret));
+		const float2 sheet = float2(lerp(moments.sheet.x, moments.sheet.y, col.cumuliform), moments.sheet.z) * sheetWeight;
+		if ((altitude >= col.baseAlt - margin && altitude <= col.baseAlt + col.thickness + margin) || sheet.x > 0.0) {
+			const float liquidFraction = col.cumuliform * (1.0 - col.glaciation);
+			const float shallowLiquid = MiddleShallowLiquid(liquidFraction, thickM);
+			const float shallow = smoothstep(0.40, 0.68, shallowLiquid);
+			// A step straddling the base or cap can have its midpoint in clear
+			// air. Centre the shared noise and light within the clipped slab.
+			// Retain the full step for the four geometry taps and optical depth.
+			float offset = 0.0;
+			float occupied = 1.0;
+			[branch] if (resolveLiquid && shallow > 0.0 && verticalSpan > 0.0)
+			{
+				const float bottom = altitude - col.baseAlt;
+				const float2 outside = saturate(0.5 - float2(bottom, col.thickness - bottom) / max(verticalSpan, 1.0));
+				offset = 0.5 * shallow * sign(heightDelta) * (outside.x - outside.y);
+				occupied = saturate(1.0 - shallow * (outside.x + outside.y));
+			}
+			const float3 liquidPos = float3(airMeters + offset * segmentM, (altitude - info.middleLayer.w + offset * heightDelta) * GAME_UNIT_TO_M);
 			float altShaped = altitude;
 			float cloudFraction = col.footprint;
 			float coarseMod = 0.0;
 			float curl = 0.0;
 
 			if (col.erosion > 0.02 && info.skipShapeNoise == 0u) {
-				const float turretFactor = smoothstep(480.0, 880.0, thickM);
-				// A shallow cloudlet stays coherent through the liquid slab.
-				// Shorter vertical correlation lets deeper turrets develop rising lobes.
-				const float3 worleyPeriod = float3(980.0, 980.0, lerp(3200.0, 1500.0, turretFactor));
-				const float3 worleyCoord = float3(airMeters, (altitude - col.baseAlt) * GAME_UNIT_TO_M) / worleyPeriod;
-				const float worleyMip = clamp(log2(max(footprintM * (128.0 / worleyPeriod.x), 1.0)), 0.0, 5.0);
-				// Traverse oblique slices of the tile so successive cloudlets do
-				// not repeat the same 2D cross-section of the volume.
-				const float w0 = TexWeatherWorley.SampleLevel(TileableSampler,
-					float3(worleyCoord.xy, worleyCoord.z + dot(worleyCoord.xy, float2(0.37, -0.29))), worleyMip);
-				const float2 wRot = float2(0.80 * worleyCoord.x - 0.60 * worleyCoord.y, 0.60 * worleyCoord.x + 0.80 * worleyCoord.y);
-				const float3 eddyUV = float3(wRot * float2(3.8, 5.6), worleyCoord.z * 3.8) +
-				                      float3(0.37, 0.19, 0.61 + dot(wRot, float2(2.14, 1.77))) + (w0 - 0.55) * float3(1.63, -1.18, 0.87);
-				const float eddyMip = clamp(log2(max(footprintM * (128.0 * 5.6 / worleyPeriod.x), 1.0)), 0.0, 7.0);
-				const float w1 = TexWeatherWorley.SampleLevel(TileableSampler, eddyUV, eddyMip);
-				const float w = lerp(w0, w1, 0.38);
-				curl = 0.77 * (w0 - 0.55) + 0.23 * (w1 - 0.55);
-				const float hRaw = saturate((altitude - col.baseAlt) / max(col.thickness, 1.0));
-				const float liftAmpM = min(thickM * 0.34, 135.0) * col.erosion * lerp(0.25, 1.0, hRaw);
-				altShaped += (w - 0.50) * (2.0 * liftAmpM * GAME_UNITS_PER_METER);
+				// The same moist patch spans many cells. Traverse two oblique
+				// sections of the existing volume in the middle wind frame.
+				// The longer wave bends the smaller eddies without repeating
+				// their phase at the edge of a texture tile.
+				const float z = liquidPos.z;
+				const float2 patch = liquidPos.xy / 3270.0;
+				const float3 bankUV = float3(patch, z / 4380.0 + dot(patch, float2(0.463, -0.267)));
+				const float bankMip = clamp(log2(max(footprintM * (128.0 / 3270.0), 1.0)), 0.0, 7.0);
+				const float bank = TexWeatherWorley.SampleLevel(TileableSampler, bankUV, bankMip) - 0.548;
+				const float2 flow = mul(float2x2(0.857, -0.515, 0.515, 0.857), liquidPos.xy) / float2(514.0, 659.0);
+				const float2 tilt = float2(-0.361, 0.619);
+				// Use the material fraction for the coordinate frame. Filtered
+				// thickness changes with the ray chord and would twist the noise.
+				const float liquid = smoothstep(0.40, 0.68, liquidFraction);
+				const float3 eddyUV = lerp(float3(flow, z / 1430.0 + dot(flow, tilt)), MiddleLiquidCoordinates(flow, z / 650.0, tilt), liquid) +
+				                      bank * lerp(1.0, 0.44, liquid) * float3(1.12, -0.85, 1.27);
+				const float eddyMip = clamp(log2(max(footprintM * (128.0 / 514.0), 1.0)), 0.0, 7.0);
+				const float eddy = TexWeatherWorley.SampleLevel(TileableSampler, eddyUV, eddyMip) - 0.548;
+				curl = bank * 0.78 + eddy * 0.22;
 
-				// Redistribute the mixed fraction of a column into cloudlets.
-				// Keep a zero footprint empty and a fully covered footprint filled.
-				const float cellular = sqrt(col.erosion);
+				// Keep the liquid interior coherent. Entrainment reshapes the
+				// marginal columns and the upper surface of deeper towers.
+				const float hRaw = saturate((altitude - col.baseAlt) / col.thickness);
+				const float liftM = min(thickM * 0.38, 135.0) * col.erosion * lerp(0.60, 1.0, hRaw);
+				altShaped -= clamp(0.75 * bank + 1.60 * eddy, -0.95, 0.95) * (liftM * GAME_UNITS_PER_METER);
+				const float cellular = sqrt(col.erosion) * col.cumuliform;
 				const float mixed = 4.0 * col.footprint * (1.0 - col.footprint);
-				// Entrainment changes the local wet fraction through the entire fringe.
-				// Smaller eddies vary around the larger lobe, including inside its rim.
-				const float cells = clamp(1.85 * (w0 - 0.55) + 2.65 * (w1 - 0.55), -0.84, 0.84);
-				cloudFraction = saturate(col.footprint + mixed * cellular * col.cumuliform * cells);
-				const float relief = 3.8 * (w1 - 0.55);
-				coarseMod = lerp((w - 0.49) * 0.50 * col.erosion, relief * cellular, col.cumuliform);
+				cloudFraction = saturate(col.footprint + mixed * cellular * (1.06 * bank + 1.05 * eddy - 0.09));
+				// Convective towers have more relief than shallow cells, even
+				// over a saturated column where the mixed fraction vanishes.
+				const float relief = 1.09 * bank + (0.82 + 1.58 * col.erosion) * eddy;
+				coarseMod = lerp(curl * 0.56 * col.erosion, max(-0.88, cellular * relief), col.cumuliform);
 			}
 
-			const float h = (altShaped - col.baseAlt) / max(col.thickness, 1.0);
-			const float vert = MiddleVerticalProfile(h, col.cumuliform, thickM, col.erosion, col.footprint);
+			// At a grazing view a whole generating cell can fit inside a
+			// single march step. Integrate the overlap at its own centre so
+			// crossing the sample plane does not switch the cloud on and off.
+			float h = (altShaped - col.baseAlt) / max(col.thickness, 1.0);
+			float fill = 1.0;
+			const float span = verticalSpan / col.thickness;
+			if (verticalSpan > 0.001 * col.thickness) {
+				const float2 limits = saturate(h + float2(-0.5, 0.5) * span);
+				const float covered = limits.y - limits.x;
+				h = 0.5 * (limits.x + limits.y);
+				// Account for the profile taper at both ends of a full slab.
+				fill = saturate(covered / max(span, 1e-6)) * (1.0 - 0.26 * covered * covered);
+			}
+			float centre = fill * MiddleVerticalProfile(h, col.cumuliform, thickM, col.erosion, col.footprint);
+			// Resolve the steep liquid-water taper even on short horizontal
+			// projections, where the geometry filter only sees one column.
+			[branch] if (resolveLiquid && shallow > 0.0 && span > 0.0)
+			{
+				const float4 heights = (altShaped - col.baseAlt) / col.thickness + span * float4(-0.375, -0.125, 0.125, 0.375);
+				const float profileWeight = shallow * (1.0 - smoothstep(0.6, 1.2, span));
+				const float4 profiles = lerp(MiddleStratiformProfile(heights), MiddleShallowProfile(heights), col.cumuliform);
+				centre = lerp(centre, dot(profiles, 0.25), profileWeight);
+			}
+			const float vert = centre * (1.0 - sheet.y) + sheet.x * info.middleLayer.z / max(col.extinction * col.footprint, 1e-8);
 			if (vert > 0.0) {
 				float density = cloudFraction * vert;
 
@@ -320,34 +545,48 @@ void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDeta
 
 				const float detailStrength = MiddleOptics.x * col.erosion * fineDetailWeight;
 				if (detailStrength > 0.0 && info.skipShapeNoise == 0u && (info.useVoxelNoise & MidFlagHasVoxelNoise) != 0u && density > 1e-4) {
-					const float3 posM = float3(airMeters, (altitude - info.middleLayer.w) * GAME_UNIT_TO_M);
 					// Round updrafts supply the body. Wind draws out its liquid fringe.
-					const float shallowLiquid = col.cumuliform * (1.0 - col.glaciation) * (1.0 - smoothstep(300.0, 740.0, thickM));
 					[branch] if (shallowLiquid > 0.40)
 					{
-						// Oblique slices desynchronise the strands along each crest.
-						const float mixing = smoothstep(0.47, 0.80, col.erosion);
-						const bool drawn = mixing > 0.32;
-						const float2 strain = drawn ? MiddleStrain(airMeters) / MidFilamentPeriod : airMeters / 260.0;
-						const float3 uv = float3(strain, posM.z / (drawn ? MidFilamentVerticalPeriod : 620.0) + dot(strain, float2(0.39, -0.53))) +
-						                  curl * float3(0.72, -0.90, 0.47);
-						const float widthM = drawn && filamentFootprintWidth > 0.0 ? max(filamentFootprintWidth * GAME_UNIT_TO_M, 1.0) : footprintM;
-						const float mip = clamp(log2(max(1.0, 128.0 * widthM / (drawn ? MidFilamentPeriod : 260.0))), 0.0, 7.0);
-						const float2 liquid = NoiseVoxel.SampleLevel(TileableSampler, uv, mip).rg;
-						const float rim = 1.0 - smoothstep(0.23, 0.94, col.footprint);
-						const float activity = smoothstep(0.40, 0.68, shallowLiquid) * saturate(detailStrength * 2.0);
-						// Let the common cellular condensate carry the transition
-						// between isotropic tufts and the advected liquid coordinate.
-						const float textureWeight = drawn ? smoothstep(0.32, 0.73, mixing) : 1.0 - smoothstep(0.02, 0.32, mixing);
-						const float feather = drawn ? 0.68 + 0.32 * rim : 0.36 + 0.44 * rim;
-						const float thread = smoothstep(0.025, 0.30, 0.68 * liquid.y + 0.32 * liquid.x);
-						const float cellWater = lerp(0.44, 1.0, smoothstep(-0.14, 0.11, curl));
-						density *= lerp(1.0, lerp(cellWater, 0.055 + 0.945 * thread, feather * textureWeight), activity);
+						// Shear acts most strongly on the evaporating fringe.
+						const float rim = 1.0 - smoothstep(0.16, 0.90, cloudFraction);
+						const float mixing = smoothstep(0.52, 0.86, col.erosion);
+						const bool drawn = mixing > 0.50;
+						const float period = drawn ? MidFilamentPeriod : MidTuftPeriod;
+						const float2 strain = (drawn ? MiddleStrain(liquidPos.xy) : liquidPos.xy) / period;
+						const float verticalPeriod = drawn ? MidFilamentVerticalPeriod : MidTuftPeriod;
+						const float z = liquidPos.z / verticalPeriod;
+						const float3 uv = MiddleLiquidCoordinates(strain, z, MidLiquidTilt) + curl * float3(0.52, -0.38, 0.42);
+						float2 liquid;
+						[branch] if (resolveLiquid)
+						{
+							const float2 xy = (drawn ? MiddleStrain(segmentM) : segmentM) / period;
+							const float3 chord = MiddleLiquidCoordinates(xy, heightDelta * GAME_UNIT_TO_M / verticalPeriod, MidLiquidTilt);
+							const float3 delta = chord * occupied;
+							const float width = max(filamentFootprintWidth * GAME_UNIT_TO_M / period, 0.07 * length(delta));
+							liquid = MiddleLiquidDetail(uv, delta, clamp(log2(max(1.0, 128.0 * width)), 0.0, 7.0));
+						}
+						else
+						{
+							const float widthM = drawn && filamentFootprintWidth > 0.0 ? max(filamentFootprintWidth * GAME_UNIT_TO_M, 1.0) : footprintM;
+							const float mip = clamp(log2(max(1.0, 128.0 * widthM / period)), 0.0, 7.0);
+							liquid = NoiseVoxel.SampleLevel(TileableSampler, uv, mip).bg;
+						}
+						const float activity = MiddleLiquidActivity(shallowLiquid, detailStrength);
+						// Fade through the common body at the coordinate switch.
+						// Centre B/G about their weighted volume mean so the last
+						// mip carries the average condensate without extra contrast.
+						const float contrast = smoothstep(0.0, 0.46, abs(mixing - 0.50));
+						const float thread = dot(liquid, float2(0.68, 0.32)) - 0.302;
+						const float water = MiddleLiquidMeanWater(mixing) + 0.66 * curl + thread * (1.02 + 2.30 * rim) * contrast;
+						density *= lerp(1.0, clamp(water, 0.13, 1.60), activity);
 					}
 					else
 					{
 						const float mip = clamp(log2(max(1.0, 128.0 * footprintM / 1320.0)), 0.0, 5.0);
-						const float4 noise = NoiseVoxel.SampleLevel(TileableSampler, float3(posM.xy, 0.56 * posM.z) / 1320.0, mip);
+						const float3 uv = float3(liquidPos.xy, 0.56 * liquidPos.z) / 1320.0 +
+						                  curl * col.cumuliform * float3(-0.64, 0.48, 0.55);
+						const float4 noise = NoiseVoxel.SampleLevel(TileableSampler, uv, mip);
 						const float billowWeight = saturate(col.cumuliform * (1.0 - 0.55 * col.glaciation) * smoothstep(0.08, 0.60, density));
 						const float2 thresholds = NubisErosionThresholds(noise, density);
 						const float edgeActivity = (1.0 - 0.65 * smoothstep(0.35, 0.88, density)) * footGate;
@@ -363,7 +602,8 @@ void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDeta
 					const float ext = density * col.extinction;
 					result.liquidExtinction = ext * (1.0 - col.glaciation);
 					result.iceExtinction = ext * col.glaciation;
-					result.heightFraction = saturate(h);
+					result.shallowWeight = shallow;
+					result.rayOffset = offset;
 				}
 			}
 		}
@@ -381,7 +621,7 @@ void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDeta
 			const float2 shearShiftM = MiddleOptics.zw * (fallClampedM * (1.0 + 0.5 * vApprox));
 			MiddleColumn vCol = col;
 			if (dot(shearShiftM, shearShiftM) > 100.0) {
-				vCol = DecodeMiddleColumn(SampleMiddleMoments(airMeters - shearShiftM, true));
+				vCol = DecodeMiddleColumn(SampleMiddleMoments(airMeters - shearShiftM, true, reconstruct, segmentM));
 			}
 			if (vCol.footprint > 0.0 && vCol.virgaStrength > 0.005) {
 				const float exactFall = vCol.baseAlt + 0.12 * vCol.thickness - altitude;
@@ -401,9 +641,11 @@ void EvaluateMiddleDensity(float3 position, float footprintWidth, float fineDeta
 						const float mip1 = clamp(log2(max(footprintM * (128.0 / 1510.0), 1.0)), 0.0, 5.0);
 						const float4 nv0 = NoiseVoxel.SampleLevel(TileableSampler, sc0, mip0);
 						const float4 nv1 = NoiseVoxel.SampleLevel(TileableSampler, sc1, mip1);
-						const float rawStreak = smoothstep(0.24, 0.84, 0.45 * nv0.r + 0.25 * nv0.g + 0.30 * nv1.r);
-						// Broad soft rain-curtain sheets under stratiform As; distinct fibrous commas under Ac floccus.
-						streak = lerp(lerp(0.55, 0.88, rawStreak), rawStreak, vCol.cumuliform);
+						// The broad ice plume survives between neighbouring
+						// filaments. Its source still follows the parent turret.
+						const float plume = smoothstep(0.16, 0.60, nv1.b);
+						const float fibres = smoothstep(0.04, 0.33, 0.65 * nv0.r + 0.35 * nv0.g);
+						streak = lerp(0.52 + 0.21 * plume, (0.15 + 0.85 * plume) * (0.32 + 0.94 * fibres), vCol.cumuliform);
 					}
 					const float virgaExtScale = (0.26 + 0.22 * vCol.virgaStrength) * vCol.virgaStrength;
 					result.iceExtinction += vCol.footprint * vProfile * streak * virgaExtScale * vCol.extinction;
@@ -423,9 +665,20 @@ float MiddleCloudDensity(float3 position, float footprintWidth)
 	return s.totalExtinction;
 }
 
-// Fast analytic ray optical depth through the curved middle-cloud shell (for UpperSunDepth & WeatherAmbientBoundary).
-// Returns float2(rayOpticalDepth, meanVerticalOpticalDepth).
-float2 MiddleRayDepth(float3 origin, float3 direction, float maxDistance = 1e30)
+// Average a compact Ac profile over the entire step, including clear air.
+// The integral of MiddleShallowProfile is about 0.69. The quadratic
+// 6h(1-h) has unit area and variance 0.05 in units of column thickness.
+float MiddleAmbientAcProfile(float h, float heightSpan)
+{
+	const float2 bounds = saturate(h + float2(-0.5, 0.5) * heightSpan);
+	const float center = 0.5 * (bounds.x + bounds.y);
+	const float width = bounds.y - bounds.x;
+	return 0.70 * (width / heightSpan) * (6.0 * center * (1.0 - center) - 0.5 * width * width);
+}
+
+// Ray and vertical optical depths, followed by the fractions of ray
+// depth in Ac and in Ac without a narrow beam in MiddleSunChord.
+float4 MiddleRayDepth(float3 origin, float3 direction, float maxDistance = 1e30, bool ambient = false)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (info.middleLayer.z <= 0.0)
@@ -447,6 +700,8 @@ float2 MiddleRayDepth(float3 origin, float3 direction, float maxDistance = 1e30)
 
 	float rayDepth = 0.0;
 	float verticalDepth = 0.0;
+	float2 acDepth = 0.0;
+	float acVertical = 0.0;
 	[unroll] for (uint s = 0u; s < 2u; ++s)
 	{
 		if (s >= count)
@@ -455,7 +710,8 @@ float2 MiddleRayDepth(float3 origin, float3 direction, float maxDistance = 1e30)
 		if (span.y <= span.x)
 			continue;
 		const float len = span.y - span.x;
-		const uint steps = clamp(uint(ceil(len * GAME_UNIT_TO_M / 4500.0)), 2u, 10u);
+		// Limit only long ambient chords. Keep the sun path from cirrus intact.
+		const uint steps = clamp(uint(ceil(len * GAME_UNIT_TO_M / 4500.0)), 2u, ambient ? 7u : 10u);
 		const float stepLen = len / float(steps);
 		const float stepMeters = stepLen * GAME_UNIT_TO_M;
 		[loop] for (uint i = 0u; i < steps; ++i)
@@ -466,66 +722,75 @@ float2 MiddleRayDepth(float3 origin, float3 direction, float maxDistance = 1e30)
 			if (col.footprint <= 0.0)
 				continue;
 			const float thickM = col.thickness * GAME_UNIT_TO_M;
-			const float h = (alt - col.baseAlt) / max(col.thickness, 1.0);
+			const float h = (alt - col.baseAlt) / col.thickness;
+			const float stack = MiddleOptics.y * saturate(1.0 - 3.0 * col.erosion);
+			const float ac = ambient ? smoothstep(0.20, 0.70, col.cumuliform) * (1.0 - stack) : 0.0;
 			float ext = 0.0;
-			if (h > 0.0 && h < 1.0) {
-				ext += col.footprint * MiddleVerticalProfile(h, col.cumuliform, thickM, col.erosion, col.footprint) * col.extinction;
+			if (ac < 1.0 && h > 0.0 && h < 1.0) {
+				ext = col.footprint * MiddleVerticalProfile(h, col.cumuliform, thickM, col.erosion, col.footprint) * col.extinction;
+			}
+			if (ac > 0.0) {
+				// Both midpoints can miss a thin generating layer inside the
+				// much taller weather shell. Integrate using the local radial slope.
+				const float slope = abs(dot(p, direction) + 0.5 * info.cloudCurvatureRadius * direction.z) /
+				                    max(0.5 * info.cloudCurvatureRadius + alt, 1.0);
+				const float heightSpan = max(1e-4, stepLen * slope / col.thickness);
+				const float acExt = col.footprint * MiddleAmbientAcProfile(h, heightSpan) * col.extinction;
+				ext = lerp(ext, acExt, ac);
+				const float shallow = MiddleShallowLiquid(col.cumuliform * (1.0 - col.glaciation), thickM);
+				const float liquid = smoothstep(0.40, 0.68, shallow) * (1.0 - col.glaciation);
+				const float depth = ac * acExt * stepMeters;
+				acDepth += depth * float2(1.0, 1.0 - liquid);
+				acVertical += depth * slope;
 			}
 			if (col.virgaStrength > 0.005 && alt < col.baseAlt && alt > col.baseAlt - col.virgaDepth) {
 				const float v = saturate((col.baseAlt - alt) / max(col.virgaDepth, 1.0));
 				ext += col.footprint * smoothstep(0.0, 0.12, v) * pow(1.0 - v, 1.35) * 0.65 * (0.26 + 0.22 * col.virgaStrength) * col.virgaStrength * col.extinction;
 			}
 			rayDepth += ext * stepMeters;
-			// Estimate vertical column depth contribution cleanly.
+			// Keep the peak column estimate for stratiform clouds and virga.
 			const float colVert = col.footprint * (0.58 * thickM + 0.18 * col.virgaStrength * (col.virgaDepth * GAME_UNIT_TO_M) * (0.26 + 0.22 * col.virgaStrength)) * col.extinction;
 			verticalDepth = max(verticalDepth, colVert);
 		}
 	}
-	return float2(rayDepth, verticalDepth);
+	const float2 fraction = saturate(acDepth / max(rayDepth, 1e-6));
+	return float4(rayDepth, verticalDepth * (1.0 - fraction.x) + acVertical, fraction);
 }
 
-// Unified local solar relief probe:
-//   - farFallback == false: ultra-lean 2-tap probe strictly inside [0, 300 m], paired with MiddleSolarDepth (> 300 m)
-//   - farFallback == true: 4-tap cold-start fallback over [0, 1650 m] on frame 1 before MiddleTransport publishes
-float MiddleLocalSunDepth(float3 position, float3 lightDir, float localExtinction, float fallbackWeight)
+// Integrate to the same handoff used by InjectMidSolar. Three-point
+// Gauss-Radau includes the view sample at zero, leaving two new probes.
+// Integrate the uncovered tail separately when the solar cache fades out.
+float MiddleLocalSunDepth(float3 position, float3 lightDir, float localExtinction, float fallbackWeight, float footprintWidth, float fineDetailWeight)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	static const float reliefDists[4] = { 80.0, 240.0, 620.0, 1650.0 };
-	const uint count = fallbackWeight > 0.0 ? 4u : 2u;
-	float opticalDepth = 0.0;
-	float prevDistM = 0.0;
-	float prevExt = localExtinction;
+	const float axis = dot(position, lightDir) + 0.5 * info.cloudCurvatureRadius * lightDir.z;
+	const float2 delta = dot(position.xy, position.xy) + (position.z - info.middleLayer.xy) *
+	                                                         (info.cloudCurvatureRadius + position.z + info.middleLayer.xy);
+	const float rangeM = fallbackWeight > 0.0 ? 1650.0 : MidLocalShadowRangeMeters;
+	const float3 path = MiddleSunPath(axis, delta, rangeM * GAME_UNITS_PER_METER) * GAME_UNIT_TO_M;
+	const float gap = path.y - path.x;
+	const float localM = min(path.x, MidLocalShadowRangeMeters) + max(0.0, min(path.z, MidLocalShadowRangeMeters) - path.y);
+	const float tailM = max(0.0, path.x - MidLocalShadowRangeMeters) + max(0.0, path.z - max(path.y, MidLocalShadowRangeMeters));
 
+	static const float nodes[4] = { 0.35505103, 0.84494897, 0.21132487, 0.78867513 };
+	static const float weights[4] = { 0.51248583, 0.37640306, 0.5, 0.5 };
+	float depth = localExtinction * (localM / 9.0);
+	const uint count = tailM > 0.0 && fallbackWeight > 0.0 ? 4u : 2u;
 	[loop] for (uint i = 0u; i < count; ++i)
 	{
-		const float distM = reliefDists[i];
-		const float weight = i < 2u ? 1.0 : fallbackWeight;
-		const float3 samplePos = position + lightDir * (distM * GAME_UNITS_PER_METER);
-		const float alt = WeatherCloudAltitude(samplePos, info.cloudCurvatureRadius);
-		if (alt > info.middleLayer.y || alt < info.middleLayer.x) {
-			const float edgeAlt = alt > info.middleLayer.y ? info.middleLayer.y : info.middleLayer.x;
-			const float prevAlt = WeatherCloudAltitude(position + lightDir * (prevDistM * GAME_UNITS_PER_METER), info.cloudCurvatureRadius);
-			const float remainM = clamp(abs(edgeAlt - prevAlt) * GAME_UNIT_TO_M / max(abs(lightDir.z), 0.08), 0.0, distM - prevDistM);
-			opticalDepth += weight * (0.5 * prevExt * remainM);
-			break;
-		}
-		const MiddleColumn col = SampleMiddleColumn(samplePos.xy);
-		float ext = 0.0;
-		if (col.footprint > 0.0) {
-			const float thickM = col.thickness * GAME_UNIT_TO_M;
-			const float h = (alt - col.baseAlt) / max(col.thickness, 1.0);
-			if (h > 0.0 && h < 1.0)
-				ext += col.footprint * MiddleVerticalProfile(h, col.cumuliform, thickM, col.erosion, col.footprint) * col.extinction;
-			if (col.virgaStrength > 0.005 && alt < col.baseAlt && alt > col.baseAlt - col.virgaDepth) {
-				const float v = saturate((col.baseAlt - alt) / max(col.virgaDepth, 1.0));
-				ext += col.footprint * smoothstep(0.0, 0.12, v) * pow(1.0 - v, 1.35) * 0.55 * (0.26 + 0.22 * col.virgaStrength) * col.virgaStrength * col.extinction;
-			}
-		}
-		opticalDepth += weight * (0.5 * (prevExt + ext) * (distM - prevDistM));
-		prevDistM = distM;
-		prevExt = ext;
+		const float widthM = i < 2u ? localM : tailM;
+		const float along = (i < 2u ? 0.0 : localM) + nodes[i] * widthM;
+		const float distM = along + (along > path.x ? gap : 0.0);
+		const float3 pos = position + lightDir * (distM * GAME_UNITS_PER_METER);
+		// Share the view's relief, coverage and erosion. Bilinear columns
+		// keep these probes cheap. Filter at least to the view footprint.
+		MiddleSample probe;
+		const float width = max(footprintWidth, 0.125 * widthM * GAME_UNITS_PER_METER);
+		const float detail = i < 2u && UsePerformanceCloudSteps == 0u ? fineDetailWeight : 0.0;
+		EvaluateMiddleDensity(pos, width, detail, probe, 0.0, 0.0, 0.0, false);
+		depth += weights[i] * widthM * probe.totalExtinction * (i < 2u ? 1.0 : fallbackWeight);
 	}
-	return opticalDepth;
+	return depth;
 }
 
 float3 MiddleCloudDisplacement(float3 position)

@@ -554,7 +554,7 @@ float2 WeatherColumnBounds(float2 position, VolumetricCloudData info)
 	const float base = info.lowCloudBaseAltitude;
 	const float2 bases = WeatherLayerBaseOffsets(info);
 	const float lowSupport = WeatherTypeProperties(weather.y, 0u).y;
-	const float stormSupport = WeatherTypeProperties(weather.w, 1u).y;
+	const float stormSupport = (FiniteCloudWeather & WeatherHasConvection) != 0u ? 1.0 : WeatherTypeProperties(weather.w, 1u).y;
 	const float lowTop = bases.x + max(weather.x > 0.0 ? lowSupport * WeatherLayerDepthMeters.x : 0.0, columnDepth);
 	const float stormTop = bases.y + stormSupport * WeatherLayerDepthMeters.y;
 	const bool ordinary = weather.x > 0.0 || columnDepth > 0.0;
@@ -844,32 +844,44 @@ float3 sampleExternalSunTransmittance(float3 pos, float3 sun_dir)
 #	define WEATHER_CUMULUS_MARCH
 #	if defined(WEATHER_CUMULUS_FAST) || defined(WEATHER_CUMULUS_QUALITY)
 #		define WEATHER_CUMULUS_REFINED
-#		include "Common/Random.hlsli"
 #	endif
 #endif
 #include "PhysicalSky/WeatherSunColumns.hlsli"
 
+#if defined(WEATHER_CUMULUS_REFINED) || defined(WEATHER_MIXED_SUN_MARCH)
+#	include "Common/Random.hlsli"
+uint2 CloudTracePixel(uint2 tid);
+#endif
+
 #ifdef WEATHER_MIXED_SUN_MARCH
-// With quadratic endpoints the three intervals cover 1/9, 3/9
-// and 5/9 of the handoff distance. The first also uses the view sample.
-static const uint MixedSunIntervals = 3u;
+float MixedWeatherSampleOffset(uint2 pixel)
+{
+	// Keep the phase fixed across checkerboard revisits. Rotate the gradient
+	// noise once per 2x2 block of traces to break up long diagonal patterns
+	// while retaining the distribution within each native 4x4 footprint.
+	const uint2 tile = pixel >> 3u;
+	const uint bits = Random::fmix(tile.x * 0x9e3779b9u + tile.y);
+	const float shift = float(bits >> 8u) * (1.0 / 16777216.0);
+	return frac(Random::InterleavedGradientNoise(float2(pixel)) + shift) - 0.5;
+}
+
 // Sun distances are in metres. View spacings are in metres at unit march scale.
 #	ifdef WEATHER_MIXED_VIEW_GUIDED
 static const float MixedSunReach = 576.0;
 static const float MixedRimStep = 84.0;
-static const float MixedInletStep = 460.0;
+static const float MixedInletStep = 336.0;
 static const float MixedSunMip = 0.5;
 #	else
 static const float MixedSunReach = 750.0;
 static const float MixedRimStep = 66.0;
-static const float MixedInletStep = 240.0;
+static const float MixedInletStep = 208.0;
 static const float MixedSunMip = -0.5;
 #	endif
 
 // In the crowns a distance-scaled step can absorb the whole beam on
 // the wrong side of a billow. Limit the step through the visible surface,
 // relaxing it in dry air and once the foreground has absorbed the beam.
-float MixedWeatherViewStep(float3 pos, float distance, float width, float opacityBoost, float stepsLeft,
+float MixedWeatherViewStep(float3 pos, float distance, float width, float opacityBoost, float stepsLeft, float rayZ,
 	WeatherDensityParameters parameters, VolumetricCloudData info)
 {
 	const float metres = distance * GAME_UNIT_TO_M;
@@ -896,18 +908,28 @@ float MixedWeatherViewStep(float3 pos, float distance, float width, float opacit
 #	else
 	const float localStep = surfaceStep;
 #	endif
-	return lerp(localStep, max(1.6 * width, pitch * MixedInletStep), inlet);
+	const float lower = lerp(localStep, max(1.6 * width, pitch * MixedInletStep), inlet);
+	// Only relax the spacing after an ascending ray has cleared the
+	// entire ordinary cloud shell. Keep its entry and all probes below
+	// that ceiling on the original lattice, even with deep convection.
+	const float high = (altitude - info.weatherBaseTopAltitude) * GAME_UNIT_TO_M;
+	const float upper = (FiniteCloudWeather & WeatherHasConvection) != 0u ? smoothstep(0.0, 900.0, high) * saturate(10.0 * rayZ) : 0.0;
+	// 96 m at half scale, just under half a 9700 / 48 m slice.
+	return max(lower, pitch * 192.0 * upper);
 }
 
 // The regional field is much coarser than the sun-aligned columns. Extend
 // the resolved part of the ray as it leaves the atlas, then look up both
 // tails at that same endpoint. No segment is counted twice during a fade.
-float2 MixedWeatherSunTail(float3 pos, float diskWeight, VolumetricCloudData info, CloudLayer layer, WeatherDensityParameters parameters, out float extent)
+float2 MixedWeatherSunTail(float3 pos, float diskWeight, VolumetricCloudData info, CloudLayer layer, WeatherDensityParameters parameters, bool columnOnly, out float extent)
 {
 	const float3 ray = info.dirlightDir * GAME_UNITS_PER_METER;
 	float3 uvw;
-	const float nearCoverage = WeatherSunColumnLookup(pos + SunColumnHandoff * ray, uvw);
-	extent = lerp(MixedSunReach, SunColumnHandoff, nearCoverage);
+	// Match the dedicated cumulus march's outer handoff for a receiver
+	// entirely in a column. Storm receivers retain the longer resolved chord.
+	const float localReach = columnOnly ? SunColumnSpacing + SunColumnFineSpacing : SunColumnHandoff;
+	const float nearCoverage = WeatherSunColumnLookup(pos + localReach * ray, uvw);
+	extent = lerp(MixedSunReach, localReach, nearCoverage);
 	const float3 boundary = pos + extent * ray;
 	const float coverage = WeatherSunColumnLookup(boundary, uvw);
 	float2 tail = 1.0;
@@ -1146,10 +1168,10 @@ float WeatherGeometricAdvance(float gap, float step, float rate)
 
 #	if defined(WEATHER_CUMULUS_REFINED) || defined(WEATHER_NO_DIRECTIONAL_LIGHT) || defined(WEATHER_MIXED_SUN_MARCH)
 // Keep the same displaced, first-generation billows for both light sources.
-float WeatherBankHeadTravel(float3 eddy, float4 parent, float surface, float travel, float reach)
+float WeatherBankHeadTravel(float4 parent, float surface, float travel, float reach)
 {
 	const float front = surface + travel;
-	const float head = CumulusHeadDistance(eddy + 128.0 * (parent.gba - 0.25), front);
+	const float head = CumulusLobeDistances(parent, front).x;
 	return min(CumulusRoundUnion(front - 64.0, head, 52.0) - surface, reach);
 }
 #	endif
@@ -1169,7 +1191,7 @@ float CumulusSkyOpening(float3 p, float width, float strength, bool local)
 		float reach;
 		const float travel = CumulusParentTravel(eddy, p.z, material.y, 0.0, parent, reach);
 		const float relief = strength * CumulusCrownShell(material, p.z);
-		surface += relief * WeatherBankHeadTravel(eddy, parent, material.z, travel, reach);
+		surface += relief * WeatherBankHeadTravel(parent, material.z, travel, reach);
 		const float pw = TexCloudShapeNoise.SampleLevel(TileableSampler, eddy.yzx / 940.0 + float3(0.17, 0.63, 0.42), 2.0).r;
 		moisture += relief * travel + (1.75 * CumulusPWDepth) * strength * (pw - 0.5);
 	}
@@ -1293,7 +1315,7 @@ float WeatherBankDistance(float3 p, float lobeWeight, float relief)
 	float4 parent;
 	float reach;
 	const float travel = CumulusParentTravel(eddy, p.z, material.y, 0.0, parent, reach);
-	const float headTravel = WeatherBankHeadTravel(eddy, parent, material.z, travel, reach);
+	const float headTravel = WeatherBankHeadTravel(parent, material.z, travel, reach);
 	const float development = smoothstep(0.006, 0.12, material.w);
 	const float offset = lerp(travel, headTravel, lobeWeight * development);
 	return material.z + relief * CumulusCrownShell(material, p.z) * offset;
@@ -1379,8 +1401,6 @@ static const float2 CumulusLocalSpacing = float2(20.8, 34.0);
 static const float CumulusLocalGrowth = 0.096;
 #		endif
 static const float CumulusTailTransmission = 0.10;
-
-uint2 CloudTracePixel(uint2 tid);
 
 float CumulusSampleOffset(uint2 pixel)
 {
@@ -1513,7 +1533,7 @@ float SampleWeatherStratum(float3 pos, float t, float filterWidth, CloudLayer la
 	// Filter along the march as well as across the pixel footprint.
 	const float footprint = filterWidth * GAME_UNIT_TO_M * (128.0 / WeatherDetailPeriod);
 	float detailFloor = searching ? 8.0 : max(0.8, log2(max(1.0, footprint)));
-#	elif defined(WEATHER_MIXED_SUN_MARCH) && !defined(WEATHER_MIXED_VIEW_GUIDED)
+#	elif defined(WEATHER_MIXED_SUN_MARCH)
 	const float footprint = filterWidth * GAME_UNIT_TO_M * (128.0 / WeatherDetailPeriod);
 	float detailFloor = searching ? 8.0 : log2(max(0.25, footprint));
 #	else
@@ -1588,13 +1608,17 @@ float SampleWeatherStratum(float3 pos, float t, float filterWidth, CloudLayer la
 		{
 #		ifdef WEATHER_MIXED_SUN_MARCH
 			float extent;
-			sunTail = MixedWeatherSunTail(pos, diskWeight, info, layer, parameters, extent);
+			const bool columnOnly = optical.columnExtinction == density;
+			sunTail = MixedWeatherSunTail(pos, diskWeight, info, layer, parameters, columnOnly, extent);
+			// Spend the saved column probe on resolving the low inlet along
+			// the view ray. All sun probes still test both weather maps.
+			const uint intervals = columnOnly ? 2u : 3u;
 			// Two-node Radau on the first interval reuses the view density.
-			firstWidth = extent / (MixedSunIntervals * MixedSunIntervals);
+			firstWidth = extent / (intervals * intervals);
 			sunDepth = 0.25 * firstWidth * density * info.sunExtinction;
 			if (sunDepth >= cutoff || sunTail.y <= 1e-9)
 				break;
-			last = MixedSunIntervals;
+			last = intervals;
 			probeWidth = 0.75 * firstWidth;
 			site = pos + ((2.0 / 3.0) * firstWidth * GAME_UNITS_PER_METER) * info.dirlightDir;
 			probe.detailTexelsPerUnit = 0.0;
@@ -1991,6 +2015,7 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 			end -= max(0.0, emptyTail - 2.0 * GAME_UNITS_PER_METER);
 		}
 #	elif defined(WEATHER_MIXED_SUN_MARCH)
+		const float sampleOffset = MixedWeatherSampleOffset(CloudTracePixel(tracePixel));
 #		ifdef WEATHER_MIXED_VIEW_GUIDED
 		// The guided pass integrates the remaining water in its coarse tail.
 		const float storedTransmissionCutoff = 0.012;
@@ -2034,7 +2059,7 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 #	if defined(WEATHER_MIXED_SUN_MARCH) && !defined(WEATHER_MIXED_VIEW_GUIDED)
 			// Grow the dry search from shell entry. The first occupied probe
 			// rewinds the entire interval before taking any lighting samples.
-			const float searchWidth = min(176.0 * GAME_UNITS_PER_METER, 48.0 * GAME_UNITS_PER_METER + 0.07 * (stepBegin - begin));
+			const float searchWidth = min(272.0 * GAME_UNITS_PER_METER, 48.0 * GAME_UNITS_PER_METER + 0.07 * (stepBegin - begin));
 			const float coarseStep = max(rawStep * 3.4, searchWidth);
 #	elif defined(WEATHER_PROFILES_ONLY)
 			// Keep the original shallow-cloud spacing. Higher up, the
@@ -2057,7 +2082,7 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 			const float floorStep = deep * lerp(96.0, 165.0, ice) * info.marchStepScale * opacityBoost * GAME_UNITS_PER_METER;
 			integrationStep = max(integrationStep, floorStep);
 #	elif defined(WEATHER_MIXED_SUN_MARCH)
-			integrationStep = MixedWeatherViewStep(eye + direction * stepBegin, stepBegin, integrationStep, opacityBoost, cloudStepsLeft, weatherParameters, info);
+			integrationStep = MixedWeatherViewStep(eye + direction * stepBegin, stepBegin, integrationStep, opacityBoost, cloudStepsLeft, direction.z, weatherParameters, info);
 #	endif
 #	ifdef WEATHER_CUMULUS_MARCH
 			if (traceCumulus) {
@@ -2151,6 +2176,10 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 			// neighbouring rays do not resolve the same stack of slices.
 #	ifdef WEATHER_CUMULUS_REFINED
 			const float offset = sampleOffset * lerp(1.0, 0.52, smoothstep(720.0, 3200.0, stepBegin * GAME_UNIT_TO_M));
+#	elif defined(WEATHER_MIXED_SUN_MARCH)
+			// A dry probe only decides whether to rewind. Keep its coverage
+			// coherent and decorrelate the density integral after the rewind.
+			const float offset = searching ? 0.0 : sampleOffset;
 #	else
 			// Probe the second of the two covered midpoints. On a hit we
 			// rewind both intervals, keeping the first wet edge in the sum.
@@ -2179,8 +2208,10 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 			const float filterWidth = lerp(0.15 * lerp(baseWidth, nearWidth, 0.48), 0.10 * intervalWidth, CumulusViewRefinement(t));
 #	elif defined(WEATHER_CUMULUS_MARCH) && defined(WEATHER_CUMULUS_QUALITY)
 			const float filterWidth = 0.20 * (stepBegin < farStart ? lerp(intervalWidth, substep, 0.48) : intervalWidth);
-#	elif defined(WEATHER_MIXED_SUN_MARCH) && !defined(WEATHER_MIXED_VIEW_GUIDED)
-			const float filterWidth = min(22.0 * GAME_UNITS_PER_METER * opacityBoost, 0.36 * curStep);
+#	elif defined(WEATHER_MIXED_SUN_MARCH)
+			// Resolve the displaced surface across the staggered rays. A
+			// footprint spanning the full inlet stride erases narrow billows.
+			const float filterWidth = min(14.0 * GAME_UNITS_PER_METER * opacityBoost, 0.155 * curStep);
 #	else
 			const float filterWidth = 0.20 * curStep;
 #	endif
@@ -3078,11 +3109,12 @@ groupshared uint g_density_segment[NTHREADS];
 	}
 }
 
-	// Each lane integrates one light ray; neighbouring lanes sample neighbouring
-	// columns. Keep the slanted sampling grid, wrap resets and half-voxel integral,
-	// without a group-wide prefix scan or shared-memory barriers at every voxel.
-	[numthreads(8, 8, 1)] void renderShadowColumns(uint2 ray : SV_DispatchThreadID)
-{
+// Evaluate consecutive depths together. The XY lanes sample adjacent
+// columns, then each depth lane consumes the same short prefix in order.
+groupshared float ShadowTileExtinction[256];
+groupshared uint ShadowTileSegment[256];
+[numthreads(8, 4, 8)] void renderShadowColumns(uint3 tid : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 group : SV_GroupID) {
+	const uint2 ray = tid.xy;
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	uint3 dims;
 	RWShadowVolume.GetDimensions(dims.x, dims.y, dims.z);
@@ -3093,7 +3125,7 @@ groupshared uint g_density_segment[NTHREADS];
 	const float maximum = max(max(abs(increment.x), abs(increment.y)), abs(increment.z));
 	const uint axis = abs(increment.x) == maximum ? 0u : (abs(increment.y) == maximum ? 1u : 2u);
 	const uint2 columns = axis == 0u ? dims.yz : (axis == 1u ? dims.xz : dims.xy);
-	if (any(ray >= columns))
+	if (any(group.xy * uint2(8, 4) >= columns))
 		return;
 	uint3 start;
 	if (axis == 0u)
@@ -3104,37 +3136,51 @@ groupshared uint g_density_segment[NTHREADS];
 		start = uint3(ray, increment.z > 0.0 ? 0u : dims.z - 1u);
 	increment /= maximum;
 	const float3 uvIncrement = increment * rcpDims;
-	const float3 startUv = (start + 0.5) * rcpDims;
 	const float stepLength = length(uvIncrement * scale);
 	const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust.xy, info.shadowVolumeRange, dims.xy);
 	const CloudLayer layer = GetCloudLayer(info);
+	const float optScale = info.sunExtinction * GAME_UNIT_TO_M;
 	float accumulated = 0.0;
 	uint previousSegment = 0u;
-	[loop] for (uint step = 0u; step < dims[axis]; ++step)
+	[loop] for (uint first = 0; first < dims[axis]; first += 8u)
 	{
-		const float3 rawUv = startUv + step * uvIncrement;
-		const float3 uv = rawUv - floor(rawUv);
-		const uint3 pixel = uv * dims;
-		const uint3 wrap = asuint(int3(floor(rawUv))) & 255u;
+		const uint step = first + tid.z;
+		// Round the shift before adding the integer column. A half-texel
+		// tie must choose the same side for every ray in the slice.
+		const float3 offset = 0.5 + step * increment;
+		const int3 cell = int3(start) + int3(floor(offset));
+		const uint3 pixel = asuint(cell) & (dims - 1u);
+		// Match the original light-ray sample including its floating-point
+		// rounding. Resolve ties on a wrap in the cell selected above.
+		const float3 rawUv = (start + 0.5) * rcpDims + step * uvIncrement;
+		const float3 uv = clamp(rawUv - floor(float3(cell) * rcpDims), pixel * rcpDims, (pixel + 1u) * rcpDims);
+		const uint3 wrap = asuint(int3(floor(float3(cell) * rcpDims))) & 255u;
 		const uint segment = wrap.x | (wrap.y << 8u) | (wrap.z << 16u);
-		// Crossing a side of the finite volume starts a new light column.
-		if (step == 0u || segment != previousSegment)
-			accumulated = 0.0;
-		previousSegment = segment;
-		const float optScale = info.sunExtinction * GAME_UNIT_TO_M;
-		if (accumulated * optScale >= 12.0) {
-			RWShadowVolume[pixel] = 0.0;
-			continue;
-		}
 		const float3 position = float3(center + (uv.xy - 0.5) * info.shadowVolumeRange, info.shadowVolumeBottom + thickness * uv.z);
 		const float extinction = SampleShadowColumnExtinction(position, layer, 2.5, 2000.0, info.shadowVolumeRange / min(dims.x, dims.y));
 		const float density = extinction * stepLength;
-		accumulated += density;
-		RWShadowVolume[pixel] = exp(-max(accumulated - 0.5 * density, 0.0) * optScale);
+		ShadowTileSegment[index] = segment;
+		ShadowTileExtinction[index] = extinction;
+		GroupMemoryBarrierWithGroupSync();
+		// Accumulate in ray order and reset at each wrap of the finite grid.
+		[unroll] for (uint i = 0u; i < 8u; ++i)
+		{
+			const uint j = (index % 32u) + i * 32u;
+			const uint key = ShadowTileSegment[j];
+			if (previousSegment != key)
+				accumulated = 0.0;
+			previousSegment = key;
+			const bool opaque = accumulated * optScale >= 12.0;
+			accumulated += ShadowTileExtinction[j] * stepLength;
+			if (i == tid.z)
+				RWShadowVolume[pixel] = opaque ? 0.0 : exp(-max(accumulated - 0.5 * density, 0.0) * optScale);
+		}
+		GroupMemoryBarrierWithGroupSync();
 	}
 }
 
-[numthreads(8, 8, 4)] void resampleShadowVolume(uint3 pixel : SV_DispatchThreadID) {
+	[numthreads(8, 8, 4)] void resampleShadowVolume(uint3 pixel : SV_DispatchThreadID)
+{
 	uint3 dims;
 	RWShadowVolume.GetDimensions(dims.x, dims.y, dims.z);
 	if (any(pixel >= dims))

@@ -14,6 +14,14 @@
 
 ## 中低云何时重叠，何时分开
 
+从地面看，积云顶和中层云幕重叠时，可以沿着塔身观察云块的连接方式，再结合风向判断来源。
+
+- **独立湿层。** [高积云可以由一片湿层逐渐分裂形成](https://cloudatlas.wmo.int/en/explanatory-remarks-altocumulus.html)。下方没有积云的晴隙上方也能有云块。比较[漏隙高积云](https://cloudatlas.wmo.int/images/compressed/5172_main_altocumulus-stratiformis-translucidus-perlucidus-undulatus_clouds.jpg)和[连续波带](https://cloudatlas.wmo.int/images/compressed/5653_main_altocumulus-stratiformis-opacus-undulatus_clouds.jpg)时，留意云块间的薄缘是否连通。
+- **塔顶受阻。** [浓积云抵达稳定层后可向侧面铺展](https://cloudatlas.wmo.int/en/altocumulus-may-form.html)。[逆温处的外流实拍](https://cloudatlas.wmo.int/images/compressed/5953_main_altocumulus-cumulogenitus-and-cumulus-congestus_clouds.JPG)可用来比较塔肩和下风侧云片。改变两层风速差时，观察云片能否逐渐离开母塔。
+- **塔身穿透。** [高层云机载观测](https://cloudatlas.wmo.int/en/observation-of-clouds-from-aircraft-descriptions-altostratus.html)中可见浓积云和积雨云穿过已有云幕。穿出云幕的塔尖能直接受光，下方塔身仍可被遮挡。对照时要同时检查塔顶、交汇处和云下的明暗。
+
+[配云操作](cloud-ui.md#combining-low-and-middle-clouds)列出这几种情形的预设与高度设置。单张照片难以区分短暂铺展与持续穿透，判断过程还需要云层高度和连续观测。
+
 温带气旋中，上升的暖湿气流可以沿倾斜路径形成广阔云盾。北大西洋同一条暖传送带被 A-Train 多次采样，随着温湿垂直结构变得更不稳定，雷达剖面从层状转为包含对流。海洋冷锋的四年合成则显示，锋后常见低云，更高云层和降水在靠近地面锋的暖区更常见。前者是过程个例，后者是海洋合成统计；山地和大陆的偏移方向、强度和云量需要单独验证。[暖传送带个例](https://doi.org/10.1175/MWR-D-15-0435.1) · [全球海洋冷锋观测](https://doi.org/10.1175/JCLI-D-15-0052.1)
 
 独立检查选了芬兰 Hyytiälä 森林站的固定整周，2024-04-01 至 04-07，共 20,160 个 30 秒廓线。下表是**各类回波被探测到的时间比例**，分母为当日全部 2,880 个廓线。两层同时出现包含贯穿分界的厚云或降雪。冰晶也可能从更高处落入中层，云属或成因需要额外观测。[ACTRIS Cloudnet 分类产品](https://cloudnet.fmi.fi/product/classification)
