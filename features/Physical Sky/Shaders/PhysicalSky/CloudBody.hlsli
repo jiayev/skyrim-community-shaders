@@ -43,8 +43,8 @@ float4 SampleCloudColumnMoments(Texture2D<float4> field, SamplerState state, Clo
 	return lerp(low, high, filter.highWeight.y);
 }
 
-// Sixty-three samples of retained updraft air and a conservative height bound.
-static const uint BodyLevels = 63u;
+// Sixteen samples of retained updraft air and a conservative height bound.
+static const uint BodyLevels = 16u;
 static const float BodyHeight = 5700.0;
 static const float BodyMaxLift = 520.0;
 static const float BodyFeederSpacing = 1320.0;
@@ -56,13 +56,14 @@ uint2 BodyTile(uint level, uint width) { return uint2(level & 7u, level >> 3u) *
 // clouds can occupy just a few hundred metres.
 float BodySampleHeight(float index)
 {
-	const float u = index / BodyLevels;
-	return 0.5 * BodyHeight * u * (1.0 + u);
+	// Continue along the tangent above 2992.5 m. This keeps the
+	// uppermost sample within 23 m of the top of the layer.
+	return index < 10.5 ? index * (33. + 24. * index) : 2992.5 + 537. * (index - 10.5);
 }
 
 float BodySampleIndex(float z)
 {
-	return 0.5 * BodyLevels * (sqrt(1.0 + 8.0 * max(z, 0.0) / BodyHeight) - 1.0) - 0.5;
+	return z < 2992.5 ? (sqrt(1089. + 96. * max(z, 0.)) - 33.) / 48. - .5 : 10. + (z - 2992.5) / 537.;
 }
 
 float SampleBodyAir(Texture2D<float> atlas, SamplerState state, uint width, float2 uv, float z)

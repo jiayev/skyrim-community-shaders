@@ -1059,10 +1059,33 @@ void CloudStormManager::UpdateLighting(float dropletDiameter)
 void PhysicalSky::UpdateCloudWind()
 {
 	auto* ui = globals::game::ui;
-	if (!ui || ui->GameIsPaused())
-		return;
-	const double elapsed = RE::GetSecondsSinceLastFrame();
-	if (!std::isfinite(elapsed) || elapsed <= 0.0)
+	const double frame = ui && !ui->GameIsPaused() ? RE::GetSecondsSinceLastFrame() : 0.0;
+	double elapsed = std::isfinite(frame) && frame > 0.0 ? frame : 0.0;
+	// Pausing freezes ordinary advection, but a wait, a load or a console
+	// time edit must not wait for unpause to replace the previous sky.
+	if (const auto* calendar = globals::game::calendar) {
+		const float hours = calendar->GetHoursPassed();
+		const float hourOfDay = calendar->GetHour();
+		const double scale = calendar->timeScale ? calendar->GetTimescale() : 0.;
+		if (std::isfinite(hours) && std::isfinite(hourOfDay)) {
+			// GameHour can change independently of GameDaysPassed. Use the
+			// latter to disambiguate midnight and multi-day waits.
+			const double clockDelta = double(hourOfDay) - lastCloudHourOfDay;
+			const double days = std::round((hours - lastCloudHours - clockDelta) / 24.0);
+			const double delta = (clockDelta + 24.0 * days) * 3600.0;
+			// Paused clock edits have no normal frame increment. When running,
+			// allow for the calendar and render hooks landing one frame apart.
+			const double expected = std::isfinite(scale) && scale > 0. ? elapsed * scale : 0.;
+			const double tolerance = elapsed == 0. ? .01 : std::max(1., 2. * expected);
+			if (lastCloudHours >= 0.f && std::abs(delta - expected) > tolerance) {
+				cloudTimeCut = true;
+				elapsed = std::isfinite(scale) && scale > 0. ? delta / scale : delta;
+			}
+			lastCloudHours = hours;
+			lastCloudHourOfDay = hourOfDay;
+		}
+	}
+	if (elapsed == 0.0)
 		return;
 
 	const auto& layer = settings.cloudLayer;
@@ -1076,8 +1099,12 @@ void PhysicalSky::UpdateCloudWind()
 	volWind.middleOffset[0] += highVelocity.x * midAdvect * elapsed;
 	volWind.middleOffset[1] += highVelocity.y * midAdvect * elapsed;
 	volWind.phase += CloudUnitParameter(layer.wind.development) * 0.03 * elapsed;
-	volWind.stormTime += elapsed;
-	volWind.disturbance = std::lerp(volWind.disturbance, CloudUnitParameter(layer.wind.disturbance), static_cast<float>(-std::expm1(-elapsed / 2.0)));
+	// The 24-frame velocity cycle, 4096-unit weather cycle (rate 1.5)
+	// and middle layer all repeat after 8192 phase units.
+	if (volWind.phase < 0.0)
+		volWind.phase -= 8192.0 * std::floor(volWind.phase / 8192.0);
+	volWind.stormTime += std::max(0.0, frame);
+	volWind.disturbance = std::lerp(volWind.disturbance, CloudUnitParameter(layer.wind.disturbance), static_cast<float>(-std::expm1(-std::abs(elapsed) / 2.0)));
 }
 
 static float CoronaDiameter(float value)
@@ -1303,7 +1330,7 @@ PhysicalSky::VolumetricCloudCB PhysicalSky::BuildVolumetricCloudCB(const float3&
 		.voxelAltitude = voxelCloudManager.Altitude(),
 		.skipShapeNoise = settings.cloudNoise.skipShapeNoise ? 1u : 0u,
 		.useVoxelNoise = middleFlags,
-		.noisePadding = { volMainHistoryValid ? volHistoryCurvatureRadius : cloudCurvatureRadius, cloudSettingsChanged ? 1.f / 32.f : 0.f },
+		.noisePadding = { volMainHistoryValid ? volHistoryCurvatureRadius : cloudCurvatureRadius, cloudSettingsChanged ? .25f : 0.f },
 		.middleLayer = { KilometersToGameUnits(middleAltitude.x * .001f), KilometersToGameUnits(middleAltitude.y * .001f),
 			bool(a_middleTextures) && std::isfinite(middle.densityScale) ? std::clamp(middle.densityScale, 0.f, 1.f) : 0.f,
 			KilometersToGameUnits(middleRefAltM * .001f) },
@@ -1886,7 +1913,7 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		const bool hasTransportSolar = !noEmitter && a_cloudData.msStrength > 0.f;
 		const bool hasTransportSky = a_cloudData.ambientStrength > 0.f;
 		const bool canTransport = (hasTransportSolar || hasTransportSky) && a_cloudData.msAlbedo > 0.f && a_cloudData.viewExtinction > 0.f;
-		const bool transportMediumCut = cloudSettingsChanged && weatherFadeStart < 0.0;
+		const bool transportMediumCut = cloudSettingsChanged;
 		const auto mediumState = [&](bool middle) {
 			const auto& c = a_cloudData;
 			uint64_t key = middle ? middleTransportMapRevision : lowTransportMapRevision;
@@ -1946,7 +1973,7 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 				zMinM,
 				zMaxM,
 				traceRadiusM,
-				weatherFadeStart < 0.0
+				true
 			};
 		};
 		if (a_cloudData.middleLayer.z > 0.f && canTransport) {

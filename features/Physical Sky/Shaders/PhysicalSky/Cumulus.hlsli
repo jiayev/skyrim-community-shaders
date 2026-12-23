@@ -9,16 +9,19 @@ Texture3D<unorm float> TexCumulusParent : register(t75);
 // Metres below the nominal LCL reserved in the ray and light grids.
 static const float CumulusBaseAllowance = 192.;
 static const float CumulusInletHeight = 690.;  // Maximum depth of the reconstructed feeder in metres.
-// Mean green tracer and B/A billow values of the packed NoiseVoxel tile.
-// Multiplying by the travel in metres bounds the outward motion of each band.
-static const float2 CumulusRollMean = float2(.135, .380);
+// Scale the quadratic thermal field into metres near a mature cap.
+static const float CumulusReferenceRadius = 850.;
+static const float CumulusCellSize = 324.;  // Rolling columns only.
+// The quadratic cap peaks at or below .95. Both NVDF channels are unorm.
+// Bound their combined outward displacement for the dry-space tests.
+static const float CumulusRollMean = .389;
+static const float CumulusRollPeak = .95;
+static const float CumulusRollTravel = 70.;
 static const float2 CumulusFringeMean = float2(.135, .398);
-static const float2 CumulusRollTravel = float2(138., 86.);
-static const float2 CumulusFringeTravel = float2(43., 26.);
-static const float CumulusMixingReach = dot(CumulusRollMean, CumulusRollTravel) + dot(CumulusFringeMean, CumulusFringeTravel);
+static const float2 CumulusFringeTravel = float2(9., 25.);
+static const float CumulusMixingReach = (CumulusRollPeak - CumulusRollMean) * CumulusRollTravel + dot(CumulusFringeMean, CumulusFringeTravel);
 
-// Positive inside. Sampling two interleaved lattices gives the nearest lobe
-// centre in the air mass. The distance varies in all three directions.
+// A diagonal half-cell translation exchanges the two shoulder lattices.
 float CumulusLobeDistance(float3 position, float spacing, float3 phase)
 {
 	const float3 cell = position / spacing + phase;
@@ -61,7 +64,7 @@ CumulusMixture CumulusMoisture(float3 p, float4 column, float water, float local
 	float coarse = .5, full = .5, mid = .5, inner = .5, shoulder = .5;
 	if (!skipNoise) {
 		coarse = TexCumulusParent.SampleLevel(TileableSampler, uv, max(0., mip - 2.5));
-		shoulder = TexCumulusParent.SampleLevel(TileableSampler, uv * (3400. / 1740.) + float3(.62, .15, .34), max(0., mip - 1.6));
+		shoulder = TexCumulusParent.SampleLevel(TileableSampler, uv * (3400. / 1740.) + float3(.62, .15, .34), max(0., mip - (broad ? 2.5 : 1.6)));
 		full = TexCloudShapeNoise.SampleLevel(TileableSampler, uv, max(0., mip - 2.5)).r;
 		if (!broad) {
 			mid = TexCloudShapeNoise.SampleLevel(TileableSampler, uv.yzx * (3400. / 940.) + float3(.17, .63, .42), max(0., mip - .71)).r;
@@ -98,7 +101,11 @@ CumulusMixture CumulusMoisture(float3 p, float4 column, float water, float local
 	const float threshold = .87 + .155 * m.fed - (.80 + .01 * m.fed) * m.saturation + (1. - m.fed) * (.46 * (1. - smoothstep(0., .28, m.saturation)) - .09 * lower) - .075 * shred * smoothstep(.28, .74, column.x) + .22 * developing * trough;
 	const float parent = .5 + (1. - .27 * m.fed + .90 * developing) * (coarse - .5) - threshold;
 	const float octave = (1. - m.compact) * ((1. + .80 * developing) * (full - coarse) + (.50 + developing) * (mid - .5) - .065 - .06 * developing);
-	m.margin = min(parent / .22, (parent + octave) / .24);
+	// Torn low-supply clouds retain a wet core only where the two
+	// neighbouring eddy scales support the same shallow updraft.
+	const float shredMix = (1. - smoothstep(.16, .34, billow)) * (1. - smoothstep(210., 440., regional));
+	const float tear = saturate(1.45 - 1.60 * coarse - 1.42 * (shoulder - .31));
+	m.margin = min(parent / .22, (parent + octave) / .24) + .90 * shredMix * (.320 - tear);
 	return m;
 }
 
@@ -114,23 +121,22 @@ float4 CumulusMaterial(float3 p, float4 column, float4 body, float2 feeder, bool
 {
 	if (body.y <= .001 && body.x < -350.)
 		return float4(-5., 0., -1450., 0.);
-	const CumulusMixture m = CumulusMoisture(p, column, body.y, body.z, feeder.x, 0., skipNoise, true);
-	const float shoulder = smoothstep(-160., 40., body.x);
-	const float compact = hasBody ? m.compact * max(shoulder, smoothstep(.18, .92, max(column.x, body.y))) : 0.;
+	const float support = max(smoothstep(-160., 40., body.x), smoothstep(.18, .92, max(column.x, body.y)));
+	const float compact = hasBody ? smoothstep(720., 3100., body.z) * support : 0.;
+	const float donor = smoothstep(.60, .90, feeder.y);
+	const float retained = lerp(.33, 1., body.y) * lerp(smoothstep(.04, .90, body.y), 1., donor);
+	const float transported = hasBody ? smoothstep(640., 1650., body.z) : 0.;
+	// At full transport only the plume can supply this parcel. Its
+	// inlet profile and PW octaves have zero weight.
+	[branch] if (transported >= 1.) return float4(clamp(body.x / 175., -5., 5.), lerp(body.y, retained, compact), body.x, compact);
+
+	// Filter the transported parcel at mip 2. A subcell inlet still needs
+	// the original spectrum when the ray reconstructs it at the base.
+	const CumulusMixture m = CumulusMoisture(p, column, body.y, body.z, feeder.x, hasBody ? 4.5 : 0., skipNoise, true);
 	const float travel = max(0., body.x - min(m.margin * 187., m.lcl)) * (1. - smoothstep(-42., 145., m.margin * 187.));
 	float native = m.margin + travel * .0056 * m.fed;
 	if (hasBody)
 		native = lerp(native, min(native, 1. + body.x / 96.), m.fed);
-	// A developed roll inherits liquid from the feeding updraft even
-	// after it moves beyond the painted footprint. Uniform grey inlets
-	// carry their own smaller water budget all the way up.
-	const float donor = smoothstep(.60, .90, feeder.y);
-	const float retained = lerp(.33, 1., body.y) * lerp(smoothstep(.04, .90, body.y), 1., donor);
-	// Once the transported plume supplies the parcel, its dilute mixture
-	// and its billowing core must cross the same condensation front. Falling
-	// back to the inlet's vertical profile here extrudes the footprint on
-	// the lower sides, even when the advancing wet front itself is rounded.
-	const float transported = hasBody ? smoothstep(640., 1650., body.z) : 0.;
 	native = lerp(native, body.x / 175., transported);
 	const float liquid = lerp(lerp(min(column.x, m.coverage), retained, compact),
 		lerp(body.y, retained, compact), transported);

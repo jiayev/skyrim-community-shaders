@@ -2022,8 +2022,7 @@ void PhysicalSky::Reset()
 	const auto worldspaceID = GetCurrentWorldspaceEditorID();
 	if (weatherLightWorldspace != worldspaceID) {
 		weatherLightWorldspace = worldspaceID;
-		weatherSceneValid = false;
-		weatherFadeStart = -1.0;
+		cloudTimeCut = true;
 		weatherTransport.Invalidate();
 		middleTransport.Invalidate();
 		weatherLightValid = false;
@@ -2345,6 +2344,7 @@ void PhysicalSky::Prepass()
 		const bool generatedAdjustment = settings.cloudNoise.procedural;
 		const bool generatedNoise = generatedShape || generatedAdjustment;
 		if (generatedNoise && cloudNoiseGenerator.Update(settings.cloudNoise, importedAdjustmentLutSrv.get())) {
+			weatherMap.InvalidateBody();
 			volMainHistoryValid = false;
 		}
 		auto* shape = generatedShape && cloudNoiseGenerator.Shape() ? cloudNoiseGenerator.Shape() : importedShapeNoiseSrv.get();
@@ -2386,7 +2386,23 @@ void PhysicalSky::Prepass()
 				{ "cloudRadius", settings.cloudLayer.curvatureRadius },
 				{ "bottom", cbData.zBottom }
 			}.dump();
-			cloudSettingsChanged = cloudSettingsKey != volCloudSettingsKey;
+			const bool wasChanging = cloudSettingsChanged;
+			const auto* sky = globals::game::sky;
+			const auto id = sky && sky->currentWeather ? sky->currentWeather->GetFormID() : 0u;
+			const float progress = sky ? sky->currentWeatherPct : 0.f;
+			const bool timeCut = std::exchange(cloudTimeCut, false);
+			const bool sceneCut = timeCut || id != weatherSceneId || std::abs(progress - weatherSceneProgress) > .1f;
+			weatherSceneId = id;
+			weatherSceneProgress = progress;
+			cloudSettingsChanged = sceneCut || cloudSettingsKey != volCloudSettingsKey;
+			// Discard the old checkerboard on a cut or isolated edit. A
+			// continuous blend keeps reconstructing from its current samples.
+			if (sceneCut || (cloudSettingsChanged && !wasChanging)) {
+				volMainHistoryValid = false;
+				InvalidateWeatherSunColumns();
+			}
+			if (timeCut)
+				weatherMap.InvalidateTime();
 			if (cloudSettingsChanged) {
 				// A continuous weather blend changes values every frame. Keep the
 				// accumulated image and transport solution across continuous changes.
@@ -2394,7 +2410,6 @@ void PhysicalSky::Prepass()
 				cloudCrossSectionDirty = true;
 			}
 			const float2 airPosition{ cameraMeters.x - static_cast<float>(volWind.lowOffset[0]), cameraMeters.y - static_cast<float>(volWind.lowOffset[1]) };
-			UpdateWeatherScene(cloudSettingsChanged);
 			const bool mapChanged = weatherMap.Update(VisibleWeather(), cloudTextures, volWind.phase, settings.cloudLayer.wind.VelocityShear(),
 				settings.cloudLayer.wind.LowVelocity(), VisibleLow().weatherSize, airPosition, settings.rayMarchRange);
 			auto* billowy = VisibleLow().nvdfDetail > 0.f ? voxelCloudManager.Noise() : nullptr;
@@ -2418,7 +2433,7 @@ void PhysicalSky::Prepass()
 				static_cast<float>(volWind.middleOffset[1] - volWind.lowOffset[1]) };
 			if (VisibleMiddle().enabled && midCloudMapManager.Update(VisibleMiddle(), cloudTextures, volWind.phase, midAirPosition,
 											   VisibleWeather().region, layerWindDelta, weatherMap,
-											   { lowBasesKm.x * 1000.f, lowBasesKm.y * 1000.f }, weatherLightWorldspace)) {
+											   { lowBasesKm.x * 1000.f, lowBasesKm.y * 1000.f }, weatherLightWorldspace, sceneCut)) {
 				++middleTransportMapRevision;
 				middleBoundsDirty = true;
 			}

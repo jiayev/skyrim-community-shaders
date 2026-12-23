@@ -468,23 +468,15 @@ struct PhysicalSky final : public Feature
 	}
 	TextureManager cloudTextures{ "Cloud Map" };
 	CloudWeatherManager weatherMap;
-	// Preserve the visible generation recipe when Skyrim forces a new weather
-	// without its ordinary transition, including a second switch during a fade.
-	struct WeatherScene
-	{
-		CloudWeatherSettings low;
-		MidCloudSettings middle;
-		LowCloudSettings layer;
-	};
-	WeatherScene shownWeather, weatherFadeSource;
-	bool weatherSceneValid = false;
-	double weatherFadeStart = -1.0;
-	uint32_t weatherSceneId{};
-	float weatherSceneProgress{};
-	void UpdateWeatherScene(bool settingsChanged);
-	const MidCloudSettings& VisibleMiddle() const { return weatherFadeStart >= 0.0 ? shownWeather.middle : settings.cloudLayer.middle; }
-	const LowCloudSettings& VisibleLow() const { return weatherFadeStart >= 0.0 ? shownWeather.layer : settings.cloudLayer.low; }
-	const CloudWeatherSettings& VisibleWeather() const { return weatherFadeStart >= 0.0 ? shownWeather.low : settings.cloudWeather; }
+	// The scene controller already interpolates the weather recipe.
+	const MidCloudSettings& VisibleMiddle() const { return settings.cloudLayer.middle; }
+	const LowCloudSettings& VisibleLow() const { return settings.cloudLayer.low; }
+	const CloudWeatherSettings& VisibleWeather() const { return settings.cloudWeather; }
+	float lastCloudHours = -1.f;
+	float lastCloudHourOfDay = -1.f;
+	bool cloudTimeCut = false;
+	uint32_t weatherSceneId = 0;
+	float weatherSceneProgress = 0.f;
 	CirrusMapManager cirrusMapManager;
 	MidCloudMapManager midCloudMapManager;
 
@@ -652,7 +644,9 @@ struct PhysicalSky final : public Feature
 	};
 	CloudWindState volWind;
 	CloudWindState volHistoryWind;
-	float TransportPhase() const { return convectiveTransportSrv ? static_cast<float>(std::fmod(volWind.phase, 1.0)) : -1.f; }
+	// The rising lobe field shares the eight-unit cycle of the thermal solve.
+	// ReadConvectiveAir takes the fractional part for the 24-frame velocity LUT.
+	float TransportPhase() const { return convectiveTransportSrv ? static_cast<float>(std::fmod(volWind.phase, 8.0)) : -1.f; }
 	float4x4 volHistoryViewProj = {};
 	float3 volHistoryCamera = {};
 	float3 volHistoryLightDirection = {};

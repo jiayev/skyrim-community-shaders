@@ -1,0 +1,132 @@
+--- a/features/Physical Sky/Shaders/PhysicalSky/WeatherCloudShape.hlsli
++++ b/features/Physical Sky/Shaders/PhysicalSky/WeatherCloudShape.hlsli
+@@ -99,9 +99,9 @@
+ // zero, and the next band works on the resulting interface.
+ #if defined(WEATHER_VIEW_GUIDED)
+ #	define WEATHER_DRY_BAND_REJECTION
+-bool ErodeCloudBand(inout float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float2 wetLimit)
++bool ErodeCloudBand(inout float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float2 wetLimit, float basal, inout float3 offsets)
+ #else
+-float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow)
++float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float basal, inout float3 offsets)
+ #endif
+ {
+ 	const float x = margin / radius;
+@@ -120,7 +120,13 @@
+ 	// Mixed air retains a recessed part of the lobe and the folded wet
+ 	// sheet. Either can reach the surface within the parent mixing band.
+ 	const float mixedFront = max(lobe - 0.50, filament);
+-	const float displacement = strength * lerp(lobe, mixedFront, mixing);
++	// Reuse the NVDF tracers through the mixed depth of a developed
++	// base. The signed displacement stays below the .562 dry bound.
++	const float tracer = .55 * (.055 - wisp) / (.055 + wisp);
++	// Bend the next band with the two existing tracer channels.
++	const float2 stream = noise.rg / (.088 + noise.rg) - .45;
++	offsets += basal * radius * float3(.32 * stream, .56 * (stream.x - stream.y));
++	const float displacement = strength * lerp(lerp(lobe, mixedFront, mixing), tracer, basal);
+ #ifdef WEATHER_DRY_BAND_REJECTION
+ 	const float numerator = x + displacement;
+ 	const float denominator = 1.0 + displacement * x;
+@@ -146,7 +152,7 @@
+ #endif
+ 
+ float ResolveWeatherInterface(float margin, float3 position, float mip, float strength, float billow,
+-	float width = 1.0, bool column = true, bool needDryEdge = true, float crownFilter = 0.0)
++	float width = 1.0, bool column = true, bool needDryEdge = true, float crownFilter = 0.0, float basal = 0.)
+ {
+ #ifndef CLOUD_MAIN_DISPATCH
+ 	[branch] if (mip < 2.2 && strength > 0.0 && margin < 1.0 && margin > -width)
+@@ -158,6 +164,7 @@
+ 		const float coreFloor = 2.0 * margin - 1.0;
+ 		// Each band filters its own world period against the same ray footprint.
+ 		const float middleFrequency = column ? ColumnMiddleFrequency : 0.75;
++		float3 offsets = 0.;
+ 		const float3 uv = position / WeatherDetailPeriod;
+ #ifdef WEATHER_DRY_BAND_REJECTION
+ 		// Invert the remaining bands at zero using their largest possible
+@@ -166,31 +173,31 @@
+ 		const float enabled = !needDryEdge && strength <= 1.0 && coreFloor <= 0.0 ? 1.0 : 0.0;
+ 		const float2 afterCoarse = float2(-0.57 * 1.38 * cap, enabled * (1.0 + 0.38 * cap * cap));
+ 		if (column) {
+-			if (!ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, afterCoarse))
++			if (!ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, afterCoarse, basal, offsets))
+ 				return -1.0;
+ 		}
+ 		const float midWidth = column ? 0.57 * width : width;
+ 		[branch] if (abs(margin) < midWidth)
+ 		{
+ 			const float2 afterMiddle = float2(-0.38 * cap, enabled);
+-			if (!ErodeCloudBand(margin, midWidth, uv.yzx * middleFrequency + 0.31,
+-					mip + log2(middleFrequency), strength, column, billow, afterMiddle))
++			if (!ErodeCloudBand(margin, midWidth, (uv + offsets).yzx * middleFrequency + 0.31,
++					mip + log2(middleFrequency), strength, column, billow, afterMiddle, basal, offsets))
+ 				return -1.0;
+ 			const float fineWidth = 0.38 * midWidth;
+ 			[branch] if (mip < 1.0 && abs(margin) < fineWidth)
+ 			{
+-				if (!ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, float2(0.0, enabled)))
++				if (!ErodeCloudBand(margin, fineWidth, (uv + offsets).zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, float2(0.0, enabled), basal, offsets))
+ 					return -1.0;
+ 			}
+ 		}
+ #else
+ 		if (column)
+-			margin = ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow);
++			margin = ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, basal, offsets);
+ 		const float midWidth = column ? 0.57 * width : width;
+ 		[branch] if (abs(margin) < midWidth)
+ 		{
+-			margin = ErodeCloudBand(margin, midWidth, uv.yzx * middleFrequency + 0.31,
+-				mip + log2(middleFrequency), strength, column, billow);
++			margin = ErodeCloudBand(margin, midWidth, (uv + offsets).yzx * middleFrequency + 0.31,
++				mip + log2(middleFrequency), strength, column, billow, basal, offsets);
+ 			const float fineWidth = 0.38 * midWidth;
+ 			[branch] if (mip < 1.0 && abs(margin) < fineWidth)
+ 			{
+@@ -198,16 +205,16 @@
+ 				// A growing march footprint crosses mip one in the middle of
+ 				// the cloud. Fade both the displacement and the gain it drives.
+ 				const float fineStrength = strength * (1.0 - smoothstep(0.8, 1.0, mip));
+-				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, fineStrength, column, billow);
++				margin = ErodeCloudBand(margin, fineWidth, (uv + offsets).zxy * 4.0 + 0.37, mip + 2.0, fineStrength, column, billow, basal, offsets);
+ #	else
+-				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow);
++				margin = ErodeCloudBand(margin, fineWidth, (uv + offsets).zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, basal, offsets);
+ #	endif
+ 			}
+ 		}
+ #endif
+ 		// Across a coherent liquid front condensate rises over a shorter
+ 		// mixing distance than in the surrounding diluted parcel.
+-		float gain = strength * lerp(1.0, 5.0, billow);
++		float gain = strength * lerp(lerp(1.0, 5.0, billow), .06, basal);
+ #ifdef WEATHER_FILTERED_INTERFACE
+ 		// Box average of max(margin, 0) across the saturation boundary.
+ 		// A displaced crown crosses it in a fraction of a stride. Widen the
+@@ -693,7 +700,14 @@
+ 	[branch] if (!needDryEdge && !WeatherInterfaceCanCondense(margin, shaping.x, 1.))
+ #endif
+ 		return float2(0., margin);
+-	margin = ResolveWeatherInterface(margin, position, detailMip, shaping.x, active, 1., true, needDryEdge, crownFilter);
++	// The underside follows the local condensation height. Fade out
++	// before the parent noise is skipped and keep the shallow inlet intact.
++	const float baseEnd = min(460., shaping.z + .24 * shaping.y + CumulusBaseAllowance);
++	const float basal = smoothstep(.19, .72, compact) * (1. - smoothstep(.5 * baseEnd, baseEnd, z)) * saturate(shaping.x);
++	const float liftOffset = base * max(12., shaping.z) - z;
++	const float3 interfacePos = position + float3(0., 0., basal * (1.7 * (z - 105.) + 1.85 * liftOffset));
++	margin = ResolveWeatherInterface(margin - .115 * basal, interfacePos, detailMip, shaping.x,
++		active * (1. - basal), 1., true, needDryEdge, crownFilter, basal);
+ 	[branch] if (margin <= 0.) return float2(0., margin);
+ 
+ 	const float profile = saturate(margin);
+@@ -727,7 +741,9 @@
+ 	float fedHead;
+ 	const float liquid = CumulusParcelWater(material, z, surface, crest, waterDetail, fedHead);
+ 	const float headWater = max(wet, profile * (.55 + .27 * noise.r));
+-	const float extinction = .72 * liquid * lerp(wet, headWater, .62 * fedHead);
++	// The folded profile already carries the wet fraction at the base.
++	const float droplets = .72 * liquid * lerp(wet, headWater, .62 * fedHead);
++	const float extinction = lerp(droplets, (.675 - .24 * liquid) * liquid * profile, basal);
+ 	return float2(lerp(extinction, headExtinction, headWeight), margin);
+ }
+ 

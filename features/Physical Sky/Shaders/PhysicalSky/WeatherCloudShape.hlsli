@@ -99,9 +99,9 @@ float RefineCloudMixture(float parent, float worley)
 // zero, and the next band works on the resulting interface.
 #if defined(WEATHER_VIEW_GUIDED)
 #	define WEATHER_DRY_BAND_REJECTION
-bool ErodeCloudBand(inout float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float2 wetLimit)
+bool ErodeCloudBand(inout float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float2 wetLimit, float basal)
 #else
-float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow)
+float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float strength, bool column, inout float billow, float basal)
 #endif
 {
 	const float x = margin / radius;
@@ -120,7 +120,10 @@ float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float str
 	// Mixed air retains a recessed part of the lobe and the folded wet
 	// sheet. Either can reach the surface within the parent mixing band.
 	const float mixedFront = max(lobe - 0.50, filament);
-	const float displacement = strength * lerp(lobe, mixedFront, mixing);
+	// In the mixed base, use the full NVDF tracer instead of extracting
+	// a narrow filament. Both endpoints stay inside the .562 dry bound.
+	const float tracer = 0.55 * (0.071 - wisp) / (0.071 + wisp);
+	const float displacement = strength * lerp(lerp(lobe, mixedFront, mixing), tracer, basal);
 #ifdef WEATHER_DRY_BAND_REJECTION
 	const float numerator = x + displacement;
 	const float denominator = 1.0 + displacement * x;
@@ -146,8 +149,10 @@ float ErodeCloudBand(float margin, float radius, float3 uv, float mip, float str
 #endif
 
 float ResolveWeatherInterface(float margin, float3 position, float mip, float strength, float billow,
-	float width = 1.0, bool column = true, bool needDryEdge = true, float crownFilter = 0.0)
+	float width = 1.0, bool column = true, bool needDryEdge = true, float crownFilter = 0.0, float basal = 0.,
+	float developedFilter = 0.)
 {
+	float erodedMargin = margin;
 #ifndef CLOUD_MAIN_DISPATCH
 	[branch] if (mip < 2.2 && strength > 0.0 && margin < 1.0 && margin > -width)
 	{
@@ -166,7 +171,7 @@ float ResolveWeatherInterface(float margin, float3 position, float mip, float st
 		const float enabled = !needDryEdge && strength <= 1.0 && coreFloor <= 0.0 ? 1.0 : 0.0;
 		const float2 afterCoarse = float2(-0.57 * 1.38 * cap, enabled * (1.0 + 0.38 * cap * cap));
 		if (column) {
-			if (!ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, afterCoarse))
+			if (!ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, afterCoarse, basal))
 				return -1.0;
 		}
 		const float midWidth = column ? 0.57 * width : width;
@@ -174,23 +179,23 @@ float ResolveWeatherInterface(float margin, float3 position, float mip, float st
 		{
 			const float2 afterMiddle = float2(-0.38 * cap, enabled);
 			if (!ErodeCloudBand(margin, midWidth, uv.yzx * middleFrequency + 0.31,
-					mip + log2(middleFrequency), strength, column, billow, afterMiddle))
+					mip + log2(middleFrequency), strength, column, billow, afterMiddle, basal))
 				return -1.0;
 			const float fineWidth = 0.38 * midWidth;
 			[branch] if (mip < 1.0 && abs(margin) < fineWidth)
 			{
-				if (!ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, float2(0.0, enabled)))
+				if (!ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, float2(0.0, enabled), basal))
 					return -1.0;
 			}
 		}
 #else
 		if (column)
-			margin = ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow);
+			margin = ErodeCloudBand(margin, width, uv * ColumnCoarseFrequency, mip + log2(ColumnCoarseFrequency), strength, true, billow, basal);
 		const float midWidth = column ? 0.57 * width : width;
 		[branch] if (abs(margin) < midWidth)
 		{
 			margin = ErodeCloudBand(margin, midWidth, uv.yzx * middleFrequency + 0.31,
-				mip + log2(middleFrequency), strength, column, billow);
+				mip + log2(middleFrequency), strength, column, billow, basal);
 			const float fineWidth = 0.38 * midWidth;
 			[branch] if (mip < 1.0 && abs(margin) < fineWidth)
 			{
@@ -198,16 +203,16 @@ float ResolveWeatherInterface(float margin, float3 position, float mip, float st
 				// A growing march footprint crosses mip one in the middle of
 				// the cloud. Fade both the displacement and the gain it drives.
 				const float fineStrength = strength * (1.0 - smoothstep(0.8, 1.0, mip));
-				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, fineStrength, column, billow);
+				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, fineStrength, column, billow, basal);
 #	else
-				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow);
+				margin = ErodeCloudBand(margin, fineWidth, uv.zxy * 4.0 + 0.37, mip + 2.0, strength, column, billow, basal);
 #	endif
 			}
 		}
 #endif
 		// Across a coherent liquid front condensate rises over a shorter
 		// mixing distance than in the surrounding diluted parcel.
-		float gain = strength * lerp(1.0, 5.0, billow);
+		float gain = strength * lerp(lerp(1.0, 5.0, billow), 1.95, basal);
 #ifdef WEATHER_FILTERED_INTERFACE
 		// Box average of max(margin, 0) across the saturation boundary.
 		// A displaced crown crosses it in a fraction of a stride. Widen the
@@ -222,6 +227,7 @@ float ResolveWeatherInterface(float margin, float3 position, float mip, float st
 		const float halfWidth = 0.16;
 #	endif
 		const float radius = halfWidth * saturate(2.0 * VolumetricCloudBuffer[0].marchStepScale);
+		erodedMargin = margin;
 		const float ramp = saturate(0.5 + 0.5 * margin / max(radius, 1e-6));
 		if (abs(margin) < radius)
 			margin = radius * ramp * ramp;
@@ -230,6 +236,15 @@ float ResolveWeatherInterface(float margin, float3 position, float mip, float st
 		const float wet = saturate(margin);
 		margin += (wet * (1.0 - wet) * gain) / (1.0 + wet * gain);
 		margin = max(margin, coreFloor);
+	}
+	// Integrate a parabolic footprint on the eroded front before the
+	// condensate gain. Its dry limit stays inside the -1 rejection bound.
+	// The old ramp returns signed distance outside its support. Blend
+	// only its positive part with coverage to avoid a jump at -radius.
+	if (developedFilter > 0.) {
+		const float radius = lerp(.45, 1.17, developedFilter);
+		const float coverage = smoothstep(0.44 - radius, 0.44 + radius, erodedMargin);
+		margin = lerp(max(0., margin), coverage, developedFilter);
 	}
 	return margin;
 }
@@ -261,7 +276,7 @@ uint CloudBodyWidth()
 {
 	uint w, h;
 	TexCloudBody.GetDimensions(w, h);
-	return w / 8u;
+	return w;
 }
 
 float BodyBound(float2 map)
@@ -271,18 +286,71 @@ float BodyBound(float2 map)
 		return 0.0;
 	const uint width = CloudBodyWidth();
 	const int2 cell = (int2)floor(uv * width - 0.5);
-	const int2 tile = int2(BodyTile(BodyLevels, width));
 	float bound = 0.0;
 	[unroll] for (int y = 0; y < 2; ++y)
 		[unroll] for (int x = 0; x < 2; ++x)
-			bound = max(bound, TexCloudBody.Load(int3(tile + clamp(cell + int2(x, y), 0, int(width) - 1), 0)).r);
+			bound = max(bound, TexCloudBody.Load(int3(clamp(cell + int2(x, y), 0, int(width) - 1), 0)).r);
 	return bound;
 }
 
-float4 SampleCumulusMaterial(float2 uv, float z)
+#if defined(WEATHER_VIEW) && defined(WEATHER_CUMULUS_QUALITY) && !defined(WEATHER_NO_DIRECTIONAL_LIGHT) && !defined(WEATHER_VIEW_GUIDED)
+static const bool CumulusPreciseView = true;
+#else
+static const bool CumulusPreciseView = false;
+#endif
+
+float4 SampleCumulusMaterial(float2 uv, float z, bool preciseXY = false, bool preciseZ = false)
 {
 	const float layer = clamp(BodySampleIndex(z), 0., float(BodyLevels - 1u));
-	return TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(uv, (layer + .5) / BodyLevels), 0);
+	const float h = (layer + .5) / BodyLevels;
+	float4 material;
+	if (!preciseXY)
+		material = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(uv, h), 0.);
+
+	uint width, height, levels;
+	TexCumulusMaterial.GetDimensions(width, height, levels);
+	const float3 f = frac(float3(uv * float2(width, height) - .5, layer));
+	if (preciseXY && preciseZ) {
+		// Compute all three weights in FP32 on the view ray. The parent
+		// probe and its children must see the same moving interface.
+		const int3 cell = int3(floor(float3(uv * float2(width, height) - .5, layer)));
+		const int3 last = int3(width, height, levels) - 1;
+		const int3 lo = clamp(cell, 0, last);
+		const int3 hi = clamp(cell + 1, 0, last);
+		const float4 c000 = TexCumulusMaterial.Load(int4(lo, 0));
+		const float4 c100 = TexCumulusMaterial.Load(int4(hi.x, lo.yz, 0));
+		const float4 c010 = TexCumulusMaterial.Load(int4(lo.x, hi.y, lo.z, 0));
+		const float4 c110 = TexCumulusMaterial.Load(int4(hi.xy, lo.z, 0));
+		const float4 c001 = TexCumulusMaterial.Load(int4(lo.xy, hi.z, 0));
+		const float4 c101 = TexCumulusMaterial.Load(int4(hi.x, lo.y, hi.z, 0));
+		const float4 c011 = TexCumulusMaterial.Load(int4(lo.x, hi.yz, 0));
+		const float4 c111 = TexCumulusMaterial.Load(int4(hi, 0));
+		const float4 lower = lerp(lerp(c000, c100, f.x), lerp(c010, c110, f.x), f.y);
+		const float4 upper = lerp(lerp(c001, c101, f.x), lerp(c011, c111, f.x), f.y);
+		material = lerp(lower, upper, f.z);
+	} else if (preciseXY) {
+		// A 1/256 texel XY increment can move a front by over a metre.
+		// Interpolate between column centres in FP32, keeping hardware Z.
+		const float2 size = float2(width, height);
+		const float2 lo = (floor(uv * size - .5) + .5) / size;
+		const float2 hi = lo + 1. / size;
+		const float4 a = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(lo, h), 0.);
+		const float4 b = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(hi.x, lo.y, h), 0.);
+		const float4 c = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(lo.x, hi.y, h), 0.);
+		const float4 d = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(hi, h), 0.);
+		material = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+	}
+	// For (r^2 - |p-c|^2) / (2R), the difference from a chord over
+	// each axis is h^2 f(1-f) / (2R), independent of the sphere centre.
+	// Only the rolling solve stores convexity above full development.
+	const float dz = min(537., 81. + 48. * floor(layer));  // Difference of adjacent BodySampleHeight values.
+	const float3 step = float3(CumulusCellSize, CumulusCellSize, dz);
+	const float chord = dot(f * (1. - f), step * step) * (.5 / CumulusReferenceRadius);
+	const float shift = chord * saturate(material.w - 1.);
+	material.w = saturate(material.w);
+	material.z += shift;
+	material.x += shift / 175.;
+	return material;
 }
 
 float CumulusCrownShell(float4 material, float z)
@@ -292,25 +360,91 @@ float CumulusCrownShell(float4 material, float z)
 }
 
 // Bound the geometric displacement independently of the two mixing bands.
-static const float CumulusCrownReach = 215.;
-// Native mean wet fraction of the B and A billows after the ramp below.
-static const float2 CumulusWetMean = float2(.604, .576);
+static const float CumulusCrownReach = 210.;
+static const float CumulusTowerExpansion = 1.42;
 static const float CumulusPWDepth = 150.;  // metres per unit of PW moisture margin
 static const float CumulusCrestContrast = 2.8;
+static const float CumulusTowerFull = .74;
 
-// The density march and the wider scattering footprint share the same
-// displaced parent and first generation of billows.
-float CumulusParentTravel(float3 eddy, float z, float water, float mip, out float4 parent, out float reach)
+float CumulusHeadMaturity(float compact, float z)
 {
-	// Shear the air in a different direction along each axis. The
-	// displacements are continuous across cell and atlas boundaries.
-	const float3 shift = 245. * sin(eddy.yzx * .00168 - eddy.zxy * .00072);
-	const float3 parentUV = (eddy + shift) / 2490. + float3(.19, .61, .27);
-	parent = TexCloudShapeNoise.SampleLevel(TileableSampler, parentUV, max(2., mip - 2.));
+	return smoothstep(CumulusTowerFull, 1., compact) * saturate((z - CumulusInletHeight) / 620.);
+}
+
+// Follow the local material surface from the stem into the crown.
+// A tetrahedral stencil estimates the inward gradient in world metres.
+// Sample the smooth parcel here, before the per-cell chord correction.
+float3 CumulusBranchAxis(float2 uv, float2 frequency, float z, float compact)
+{
+	const float maturity = CumulusHeadMaturity(compact, z);
+	[branch] if (maturity <= 0.) return 0.;
+
+	const float radius = 135.;
+	const float3 corners[4] = {
+		float3(-1., -1., 1.), float3(1., -1., -1.),
+		float3(-1., 1., -1.), float3(1., 1., 1.)
+	};
+	float3 gradient = 0.;
+	[unroll] for (uint i = 0u; i < 4u; ++i)
+	{
+		const float3 offset = corners[i] * radius;
+		const float layer = (BodySampleIndex(z + offset.z) + .5) / BodyLevels;
+		const float3 site = float3(uv + offset.xy * frequency, layer);
+		gradient += corners[i] * TexCumulusMaterial.SampleLevel(TransmittanceSampler, site, 0.).z;
+	}
+	gradient = CloudEddyPosition(gradient) / (4. * radius);
+	// Dampen the inverse gradient where two updrafts meet or the
+	// material is nearly flat. The axis vanishes in a uniform core.
+	return gradient * (maturity / (.34 + .78 * dot(gradient, gradient)));
+}
+
+// Project partway towards the supporting surface. Bound the shift
+// smoothly so a distant root cannot pull a bud across another branch.
+float3 CumulusBranchPosition(float3 eddy, float3 axis, float margin, float weight, float limit)
+{
+	return eddy - axis * (weight * margin * rsqrt(1. + margin * margin / (limit * limit)));
+}
+
+struct CumulusFront
+{
+	float3 eddy;
+	float3 source;
+	float3 axis;
+	float3 shear;
+	float4 noise;
+	float travel;
+	float reach;
+	float dilution;
+	float height;
+};
+
+CumulusFront SampleCumulusFront(float3 eddy, float z, float water, float mip)
+{
+	CumulusFront front;
+	front.eddy = eddy;
+	front.source = eddy;
+	front.axis = 0.;
+	front.height = z;
+	front.shear = 210. * sin(eddy.yzx * .00168 - eddy.zxy * .00072);
+	const float3 parentUV = (eddy + front.shear) / 3410. + float3(.19, .61, .27);
+	front.noise = TexCloudShapeNoise.SampleLevel(TileableSampler, parentUV, max(2., mip - 2.));
 	const float feed = smoothstep(.025, .36, water);
-	reach = lerp(95., CumulusCrownReach, feed);
-	const float recession = lerp(94., 48., feed) * smoothstep(80., 530., z);
-	return lerp(-recession, .71 * reach, smoothstep(.26, .72, parent.r));
+	front.reach = lerp(88., CumulusCrownReach, feed);
+	// Parcels can sustain the broad front before they can feed a full crown.
+	front.dilution = saturate((.72 - water) * 4.);
+	const float recession = lerp(112., 68., feed) * smoothstep(80., 530., z);
+	front.travel = lerp(-recession, .66 * front.reach, smoothstep(.26, .72, front.noise.r));
+	return front;
+}
+
+CumulusFront SampleCumulusCrown(float3 eddy, float2 uv, float2 frequency, float z, float4 material, float mip)
+{
+	const float3 axis = CumulusBranchAxis(uv, frequency, z, material.w);
+	const float3 crown = CumulusBranchPosition(eddy, axis, material.z + 60., .95, 203.);
+	CumulusFront front = SampleCumulusFront(crown, z, material.y, mip);
+	front.source = eddy;
+	front.axis = axis;
+	return front;
 }
 
 // Blend the different cell sizes in G and B across the wet front (R).
@@ -319,35 +453,188 @@ float CumulusParentTravel(float3 eddy, float z, float water, float mip, out floa
 float2 CumulusLobeDistances(float4 parent, float front)
 {
 	const float growth = lerp(parent.g, parent.b, saturate(2.8 * parent.r - .88));
-	const float head = .68 * front + 715. * (sqrt(growth) - .463);
+	const float head = .61 * front + 705. * (sqrt(growth) - .457);
 	const float detail = (parent.a - .235) * lerp(130., 335., saturate(2.5 * growth));
 	return float2(head, .78 * head + detail - 9.);
 }
 
-// Overlap each scale with its parent. The density and shadow probes must
-// displace the same front, even when they filter the droplets differently.
-float CumulusLobeTravel(float4 parent, float surface, float travel, float reach, float footprint)
+// The cap field and the finer PW field rise by one and two periods
+// respectively in eight phase units, at the same speed in eddy space.
+float CumulusTowerTravel(CumulusFront front, float surface, float phase, float footprint, float fallback, float maturity)
 {
-	const float front = surface + travel;
-	const float2 d = CumulusLobeDistances(parent, front);
-	const float lobes = lerp(CumulusRoundUnion(d.x, d.y, 18.), d.x, smoothstep(24., 92., footprint));
-	return min(CumulusRoundUnion(front - 64., lobes, 52.) - surface, reach);
+	const float period = 3420.;
+	const float3 rise = float3(0., 0., .125 * max(phase, 0.));
+	const float3 warp = 180. * (front.noise.gba - .2);
+	const float3 parent = front.eddy + .72 * front.shear + .30 * warp;
+	const float3 uv = mul(float3x3(.8, -.6, 0., .48, .64, -.6, .36, .48, .8), parent) / period;
+	const float cell = TexWeatherCurl.SampleLevel(TileableSampler, uv + float3(.32, .28, .43) - rise, 0.).a;
+	// Legacy curl assets have constant alpha one. Use the native PW front.
+	if (cell > .95)
+		return fallback;
+
+	// Give the connected thermal more weight in diluted air. Keep the
+	// slope linear in surface distance so tips have no common cut plane.
+	// Fit the whole cap into the skip bound before joining the shoulders.
+	const float reach = CumulusCrownReach * CumulusTowerExpansion;
+	const float bias = .149;
+	const float maxCap = (.95 - .5) / .72 + bias;
+	const float wet = .58 * front.travel;
+	const float lift = wet + 130. * (front.noise.g + .45 * front.noise.b - .28);
+	const float scale = min(346., (reach - lift) / maxCap);
+	const float cap = lift + scale * ((cell - .5) / .72 + bias);
+	const float primary = (1. + .20 * front.dilution) * surface + CumulusRoundUnion(wet - 127., cap, 245.);
+	float head = primary;
+	// A second family of caps rises from the wet parcel. Its centres
+	// share the supply but inherit only part of the leading cap's relief.
+	[branch] if (maturity > 0.)
+	{
+		const float parcel = lerp(surface + wet, primary, .24);
+		const float3 rootSite = CumulusBranchPosition(front.source, front.axis, parcel, .91, 173.);
+		const float3 site = rootSite + .41 * front.shear.yzx;
+		// A whole tile in eddy Y and Z follows the ascent over one cycle.
+		const float peak = TexWeatherCurl.SampleLevel(TileableSampler, site.yzx / 2240. + float3(.24, .54, .11) - rise.zzx, 0.).a;
+		const float daughter = parcel + 396. * (peak - CumulusRollMean) + 12.;
+		// Preserve the stem in the saddles and taper unsupported tips.
+		const float supported = min(daughter, .36 * daughter + .64 * min(primary + 32., surface + 123.));
+		const float exposed = smoothstep(-71., 97., -surface);
+		head = lerp(primary, CumulusRoundUnion(primary - 82., supported, 131.), maturity * exposed);
+	}
+
+	// PW (R) and the broader B billows shape the shoulder. Let G and
+	// the shoulder gate the finer A billows from the same sample.
+	float rim = head;
+	if (footprint < 95.) {
+		const float3 stem = CumulusBranchPosition(front.source, front.axis, head, .84, 156.);
+		const float3 child = stem + .84 * front.shear.zxy + lerp(.66, .37, maturity) * warp.yzx;
+		const float3 fineUV = mul(float3x3(.8, 0., -.6, -.36, .8, -.48, .48, .6, .64), child) * (2. / period);
+		const float4 patch = TexCloudShapeNoise.SampleLevel(TileableSampler, fineUV + float3(.43, .32, .67) - 2. * rise, 1.);
+		const float shoulder = 335. * (patch.r - .507) + 124. * (patch.b - .18) + 117. * (front.noise.a - .21);
+		const float cluster = saturate(3.4 * patch.g + .004 * shoulder);
+		float detail = shoulder + lerp(170., 603., cluster) * (sqrt(patch.a) - .46);
+		// On a mature shoulder the same PW field feeds groups of rounded
+		// lobes. Evaluate them in the warped parcel frame, before the union,
+		// so the valleys and the tips can both move the visible front.
+		[branch] if (maturity > 0.)
+		{
+			const float lobe = TexWeatherCurl.SampleLevel(TileableSampler, child.zxy / 1160. + float3(.31, .62, .85), 0.).a;
+			// Give exposed buds more lateral relief than sheltered roots.
+			const float gain = lerp(198., 395., smoothstep(-10., 125., -surface));
+			detail = lerp(detail, .82 * shoulder + gain * (lobe - CumulusRollMean), .91 * maturity);
+		}
+		// The support penalty steepens the outer face of a mature bud
+		// from .68 to 3.08 per metre of head travel. Rescale it to 1.3 to keep the
+		// supported edge firm without changing where the tip ends.
+		const float fed = .68 * head + min(detail, .47 * detail + 40.);
+		const float developing = fed - (1.4 + maturity) * max(0., -head - 16.);
+		const float tip = (fed + 2.4 * (head + 16.)) * (1.3 / (.68 + 2.4));
+		const float bud = lerp(developing, min(fed, tip), maturity);
+		const float fresh = .32 + .68 * saturate(.56 + 3.8 * (front.noise.b - .18) + .0024 * front.travel);
+		// Let the root follow the same supply as the bud. A fixed root
+		// fills the saddles even where neither adjacent lobe is fed.
+		const float root = head - 50. + maturity * (30. + 32. * clamp(detail / 84., -1., 1.));
+		// Preserve a continuous bridge to the parent on exposed tips.
+		const float exposed = smoothstep(36., 185., -surface);
+		const float growth = lerp(fresh, 1. - .42 * exposed, .85 * maturity);
+		rim = lerp(head, CumulusRoundUnion(root, bud, 21.), growth * (1. - smoothstep(29., 95., footprint)));
+	}
+	// Projection keeps the noise coherent along the stem, but it can
+	// also flatten the head gradient. Retain a signed contribution from
+	// the parcel to resist dry gaps between the root and the tip.
+	rim += (surface + 67.) * (.27 * maturity);
+	// Keep the upper bound used by CumulusMaterialCanCondense before NVDF.
+	return min(rim + lerp(.56, .2, maturity) * clamp(rim, -60., 60.) - surface, reach);
 }
 
-static const float2 CumulusMixingPeriods = float2(600., 190.);
-
-float CumulusMixingTravel(float3 eddy, float2 lod, out float2 wet)
+// The wider sky and bank probes resolve the first generation only.
+float CumulusLobeTravel(CumulusFront parent, float surface, float compact, float phase, float footprint, bool broad = false)
 {
-	const float2 roll = NoiseVoxel.SampleLevel(TileableSampler, eddy.yzx / CumulusMixingPeriods.x + float3(.41, .28, .68), max(0., lod.x)).gb;
-	const float2 fringe = NoiseVoxel.SampleLevel(TileableSampler, eddy.zxy / CumulusMixingPeriods.y + float3(.23, .47, .81), max(0., lod.y)).ga;
-	const float travel = dot(CumulusRollMean - roll, CumulusRollTravel) + dot(CumulusFringeMean - fringe, CumulusFringeTravel);
-	wet = saturate((.55 - float2(roll.y, fringe.y)) * 4.);
+	const float front = surface + parent.travel;
+	const float2 d = CumulusLobeDistances(parent.noise, front);
+	const float lobes = lerp(CumulusRoundUnion(d.x, d.y, 18.), d.x, smoothstep(24., 92., footprint));
+	// Limit the longest excursions on developing shoulders. The separate
+	// convection volume calls this with zero compactness and keeps its reach.
+	const float shallowReach = parent.reach * (1. - .14 * min(parent.dilution, saturate(8. * compact)));
+	const float shallow = min(CumulusRoundUnion(front - (broad ? 64. : 68.), lobes, 52.) - surface, shallowReach);
+	const float tower = smoothstep(.19, CumulusTowerFull, compact);
+	float travel = shallow;
+	[branch] if (tower > 0.)
+		travel = lerp(shallow, CumulusTowerTravel(parent, surface, phase, footprint, shallow, CumulusHeadMaturity(compact, parent.height)), tower);
 	return travel;
+}
+
+static const float2 CumulusMixingPeriods = float2(440., 230.);
+
+float2 CumulusMixingLod(float detailMip)
+{
+	return detailMip + log2(WeatherDetailPeriod / CumulusMixingPeriods);
+}
+
+float CumulusMixingTravel(float3 eddy, float2 lod, float4 material, float z, out float roll)
+{
+	// The maximum of overlapping quadratic caps leaves rounded tips and
+	// narrow seams. Reserve the tracer for the smaller, irregular fringe.
+	const float cell = TexWeatherCurl.SampleLevel(TileableSampler, eddy.yzx / CumulusMixingPeriods.x + float3(.41, .28, .68), max(0., lod.x)).a;
+	const float2 fringe = NoiseVoxel.SampleLevel(TileableSampler, eddy.zxy / CumulusMixingPeriods.y + float3(.23, .47, .81), max(0., lod.y)).ga;
+	// Legacy curl textures have constant alpha one. Keep their roll neutral.
+	roll = cell > CumulusRollPeak ? 0. : cell - CumulusRollMean;
+	// A supported bud can extend well beyond the original parcel.
+	// Its tip and root need the same fine relief at full development.
+	const float support = CumulusHeadMaturity(material.w, z);
+	float travel = roll * CumulusRollTravel;
+	[branch] if (support > 0.)
+	{
+		const float period = 150.;
+		// Resolve narrow seams near the eye. Restore the full footprint
+		// continuously as the parent billows themselves become unresolved.
+		const float bias = .68 * (1. - smoothstep(1.35, 2.45, lod.x));
+		const float mip = lod.x - bias + log2(CumulusMixingPeriods.x / period);
+		const float peak = TexWeatherCurl.SampleLevel(TileableSampler, eddy.yzx / period + float3(.41, .28, .68), max(0., mip)).a;
+		const float child = peak > CumulusRollPeak ? 0. : peak - CumulusRollMean;
+		// Spend only the parent's remaining outward reach. Even at the
+		// largest child, 123 * (.95 - .389) < 70, so the dry bound holds.
+		const float gain = min(47., 123. * (CumulusRollPeak - CumulusRollMean - roll));
+		// Recess the seams without spending any more outward reach.
+		travel += (child * gain + 13. * min(0., roll)) * support;
+	}
+	return travel + dot(CumulusFringeMean - fringe, CumulusFringeTravel);
+}
+
+// Relative extinction on the wet side of a mature front. The displaced
+// margin is a proxy for depth, not a distance bound. Always resolve the
+// interface separately, even where the interior has constant extinction.
+float CumulusHeadExtinction(float4 material, float z, float surface, out float weight)
+{
+	weight = CumulusHeadMaturity(material.w, z) * smoothstep(.14, .58, material.y);
+	// Use the resolved boundary for entry. With increasing depth,
+	// blend towards the smoother parent margin, aligned to the mean
+	// advance of the fed crown. Neither margin is a distance bound.
+	const float entry = lerp(.95, 1., smoothstep(0., 16., surface));
+	const float parent = .36 * saturate((surface + 34.) / 196.);
+	const float coarse = lerp(surface, material.z + 86., parent);
+	const float interior = saturate((coarse - 40.) / 154.);
+	return .55 * entry * (1. - .5 * interior);
+}
+
+// The resolved interface controls where water starts. Within it, a short
+// chord through a fed lobe samples fresher condensate than a long chord
+// through the mixed core. Use the displaced front in metres, before the
+// margin saturates. Leave dry margins and the shallow inlet unchanged.
+float CumulusParcelWater(float4 material, float z, float surface, float crest, float waterDetail, out float fedHead)
+{
+	const float supply = smoothstep(.08, .55, material.y);
+	fedHead = crest * supply;
+	float liquid = lerp(material.y, 1., .45 * fedHead);
+	liquid += 1.6 * waterDetail * liquid * (1. - liquid);
+	// Keep grazing samples on their original dilute ramp.
+	const float head = saturate(2. * material.w - 1.) * saturate((z - CumulusInletHeight) / 620.) *
+	                   supply * smoothstep(10., 53., surface);
+	const float interior = smoothstep(33., 220., surface);
+	return lerp(saturate(liquid), lerp(1., .51, interior), .70 * head);
 }
 
 bool CumulusMaterialCanCondense(float4 material, float relief)
 {
-	const float reach = CumulusCrownReach + CumulusMixingReach;
+	const float reach = CumulusCrownReach * (material.w > .19 ? CumulusTowerExpansion : 1.) + CumulusMixingReach;
 	const float upper = material.z + reach * relief;
 	const float nativeUpper = material.x + 1.1 + relief * (reach / CumulusPWDepth);
 	const float margin = lerp(clamp(nativeUpper + CumulusCrestContrast * max(0., nativeUpper), -2., 1.5),
@@ -367,7 +654,9 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	const bool hasBody = (env.flags & WeatherHasBody) != 0u;
 	float4 material = float4(-5., 0., -1450., 0.);
 	if (hasBody)
-		material = SampleCumulusMaterial(uv, z);
+		material = SampleCumulusMaterial(uv, z, CumulusPreciseView, CumulusPreciseView);
+	// An empty parcel can only be filled by the shallow inlet below.
+	[branch] if (material.y <= 0. && ((hasBody && z >= CumulusInletHeight) || column.x <= 0. || z <= 0.)) return float2(0., -1.);
 
 	// The inlet map can resolve a narrower feeder than one weather-volume
 	// cell. Reconstruct its dilute parcel from the original moments until
@@ -377,11 +666,11 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	const float lift = FeederLift(column);
 	const float inletDepth = hasBody ? min(depth, min(CumulusInletHeight, lift)) : depth;
 	const float inletBlend = hasBody ? 1. - smoothstep(.01, .06, material.y / max(.001, column.x)) : 1.;
-	[branch] if (inletBlend > 0. && column.x > 0. && z > (hasBody ? -CumulusBaseAllowance : 0.) && z < inletDepth)
+	[branch] if (inletBlend > 0. && column.x > 0. && inletDepth > 0. && z > (hasBody ? -CumulusBaseAllowance : 0.) && z < inletDepth)
 	{
 		if (occupancyOnly)
 			return float2(1., 1.);
-		const float water = column.x * saturate(1. - z / inletDepth);
+		const float water = column.x * saturate(1. - z / max(1e-5, inletDepth));
 		const float4 inlet = CumulusMaterial(position, column, float4(-2400., water, lift, 0.), float2(lift, column.x), false, skipNoise);
 		material = lerp(material, inlet, inletBlend);
 	}
@@ -407,25 +696,24 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	const float development = smoothstep(.006, .12, compact);
 	float crest = 0.;
 	float displacement = 0.;
-	float2 waterDetail = 0.;
+	float waterDetail = 0.;
 	[branch] if (relief > 0.)
 	{
 		// Turrets ride the connected face. A thin or drying shoulder has
 		// less room to roll out, and the incoming parcel stays intact at the LCL.
-		float4 parent;
-		float reach;
-		float travel = CumulusParentTravel(eddy, z, material.y, detailMip, parent, reach);
+		const CumulusFront parent = SampleCumulusCrown(eddy, uv, env.frequency, z, material, detailMip);
+		float travel = parent.travel;
 		float mixingTravel = 0.;
 		[branch] if (development > 0.)
 		{
 			const float footprint = exp2(detailMip) * (WeatherDetailPeriod / 128.);
 			const float resolved = 1. - smoothstep(60., 185., footprint);
 			[branch] if (resolved > 0.)
-				travel = lerp(travel, CumulusLobeTravel(parent, surface, travel, reach, footprint), development * resolved);
-			const float2 lod = detailMip + log2(WeatherDetailPeriod / CumulusMixingPeriods);
-			float2 wet;
-			mixingTravel = CumulusMixingTravel(eddy, lod, wet);
-			waterDetail = relief * development * (wet - CumulusWetMean) * (1. - smoothstep(2., 4., lod));
+				travel = lerp(travel, CumulusLobeTravel(parent, surface, compact, env.phase, footprint), development * resolved);
+			const float2 lod = CumulusMixingLod(detailMip);
+			float roll;
+			mixingTravel = CumulusMixingTravel(eddy, lod, material, z, roll);
+			waterDetail = relief * development * roll;
 		}
 		displacement = relief * (travel + development * mixingTravel);
 		surface += displacement;
@@ -458,20 +746,53 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	[branch] if (!needDryEdge && !WeatherInterfaceCanCondense(margin, shaping.x, 1.))
 #endif
 		return float2(0., margin);
-	margin = ResolveWeatherInterface(margin, position, detailMip, shaping.x, active, 1., true, needDryEdge, crownFilter);
+
+	// Fade out below the head and before the local base samples stop.
+	// A shallow inlet has zero compactness and keeps the original profile.
+	const float baseEnd = min(min(650., CumulusInletHeight), shaping.z + .24 * shaping.y + CumulusBaseAllowance);
+	const float basal = smoothstep(.012, 0.155, compact) * (1. - smoothstep(.62 * baseEnd, baseEnd, z)) * saturate(shaping.x);
+	float3 site = position;
+	[branch] if (basal > 0.)
+	{
+		// Displace the condensation height and all three Wispy bands with
+		// one flow field. The finer bands follow only part of the lift.
+		const float above = lerp(z - 45., base * max(12., shaping.z), 0.7);
+		const float3 flow = TexWeatherCurl.SampleLevel(TileableSampler,
+											  float3(position.xy, 2.5 * above) / 4100., max(0., detailMip - .9))
+		                        .rgb -
+		                    .5;
+		const float folded = above + (1350. + 1550. * smoothstep(50., 320., above)) * flow.z;
+		site = lerp(position, float3(position.xy + 2050. * flow.xy, 3.0 * (above + 870. * flow.z)), basal);
+		// Removing moisture preserves the earlier dry and occupancy tests.
+		margin -= basal * max(0., margin - (folded - 62.) / 330.);
+	}
+	const float developedFilter = CumulusPreciseView ? smoothstep(.04, 0.36, compact) * smoothstep(70., 300., z) : 0.;
+	margin = ResolveWeatherInterface(margin, site, detailMip, shaping.x, active, 1., true, needDryEdge, crownFilter, basal, developedFilter);
 	[branch] if (margin <= 0.) return float2(0., margin);
 
 	const float profile = saturate(margin);
+	float headWeight;
+	const float headExtinction = CumulusHeadExtinction(material, z, surface, headWeight) * profile;
+	// Fully supplied heads no longer need droplet noise or the inlet LUTs.
+	[branch] if (headWeight >= 1.) return float2(headExtinction, margin);
+
+	// The folded profile already carries the local condensate fraction.
+	// Where it fully replaces the droplets, skip the inlet and cap reads.
+	float fedHead;
+	const float liquid = CumulusParcelWater(material, z, surface, crest, waterDetail, fedHead);
+	const float baseWater = (.76 - .32 * liquid) * liquid * profile;
+	[branch] if (basal >= 1.) return float2(baseWater, margin);
+
 	// Let the noise footprint vary continuously across the water profile.
 	float4 inlet = 0., cap = 0.;
 	if (compact < 1.) {
 		const float fade = saturate((h - .02) * 33.3333);
 		const float2 warp = TexCloudAdjustmentLUT.SampleLevel(TileableSampler, position.xy * .004, 0).gb * 2. - 1.;
 		const float3 inletUV = float3(position.xy * .0043545123 + warp * .125 * (1. - fade), (z - 20. + 10. * fade) * .0034834063);
-		inlet = TexCloudShapeNoise.SampleLevel(TileableSampler, inletUV, max(profile * 3. - .5, detailMip - .8));
+		inlet = TexCloudShapeNoise.SampleLevel(TileableSampler, inletUV, max(profile * 3. - .5, detailMip - (CumulusPreciseView ? 0.68 : .8)));
 	}
 	if (compact > 0.)
-		cap = TexCloudShapeNoise.SampleLevel(TileableSampler, eddy / 275., max(profile * 2.5 - .5, detailMip));
+		cap = TexCloudShapeNoise.SampleLevel(TileableSampler, eddy / 275., max(profile * 2.5 - .5, detailMip + (CumulusPreciseView ? 0.12 : 0.)));
 	const float4 noise = saturate(lerp(inlet, cap, compact));
 	const float height = lerp(h, saturate(z / 710.), compact);
 	const float type = .16 + .18 * saturate(column.z / max(.001, column.x));
@@ -480,22 +801,23 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	const float water = lerp(mixed, lobe, active * compact);
 	float lightDensity;
 	const float shallow = ShapeCloudBaseDensity(water, h, 6.8, 6., 0., 0., lightDensity);
-	const float dense = lerp(shallow, pow(saturate(water), .64), compact);
+	float dense = lerp(shallow, pow(saturate(water), .64), compact);
+	if (CumulusPreciseView) {
+		// Bound the slope of the fractional powers at the first droplets.
+		// Match the original value and derivative at the wet end.
+		const float onset = saturate(water / 0.026);
+		dense *= onset * (2. - onset);
+	}
 	const float thin = profile * lerp(.45, 1., noise.r) * lerp(.20, .85, smoothstep(0., .55, h));
-	const float wet = lerp(thin, dense, max(compact, smoothstep(.45, .90, max(column.x, material.y))));
-	const float fedHead = crest * smoothstep(.08, .55, material.y);
-	// A patch of diluted air at a developed face still carries water
-	// from the core. Limit redistribution so a single dry eddy cannot
-	// punch a hole through the full depth of that parcel.
-	float liquid = lerp(material.y, 1., .45 * fedHead);
-	waterDetail *= .42;
-	// Redistribute each parent's liquid among its children. The two limits
-	// keep a dry parcel dry and a saturated parcel saturated at either scale.
-	liquid += waterDetail.x * min(liquid / CumulusWetMean.x, (1. - liquid) / (1. - CumulusWetMean.x));
-	liquid += waterDetail.y * min(liquid / CumulusWetMean.y, (1. - liquid) / (1. - CumulusWetMean.y));
+	// The coverage integral already describes the developed front.
+	// Fade out the second, steep droplet remap as the parcel fills.
+	const float bulk = 0.82 * developedFilter * smoothstep(.26, .68, compact);
+	const float wet = lerp(thin, lerp(dense, .72 * profile, bulk),
+		max(compact, smoothstep(.45, .90, max(column.x, material.y))));
 	const float headWater = max(wet, profile * (.55 + .27 * noise.r));
-	// Redistribution can round just below zero when an eddy removes all its water.
-	return float2(.72 * saturate(liquid) * lerp(wet, headWater, .62 * fedHead), margin);
+	const float droplets = .72 * liquid * lerp(wet, headWater, .62 * fedHead);
+	const float extinction = lerp(droplets, baseWater, basal);
+	return float2(lerp(extinction, headExtinction, headWeight), margin);
 }
 
 #undef WEATHER_FILTERED_INTERFACE
@@ -682,11 +1004,9 @@ float3 SampleConvectiveVolume(float3 position, float height, float4 shaping, flo
 		// Convert the mixing ramp into a local surface distance. Roll the
 		// billows out from the same displaced wet front as t74.
 		const float3 eddy = CloudEddyPosition(position);
-		float4 parent;
-		float reach;
-		const float travel = CumulusParentTravel(eddy, position.z, material.x, detailMip, parent, reach);
+		const CumulusFront parent = SampleCumulusFront(eddy, position.z, material.x, detailMip);
 		const float front = 1480.0 * core;
-		float relief = CumulusLobeTravel(parent, front, travel, reach, exp2(detailMip) * 5.0);
+		float relief = CumulusLobeTravel(parent, front, 0., env.phase, exp2(detailMip) * 5.0);
 		[branch] if (shaping.x > 0.0)
 		{
 			const float2 fringe = NoiseVoxel.SampleLevel(TileableSampler, eddy.zxy / 635.0, detailMip - 0.5).ba;

@@ -179,8 +179,8 @@ struct NdfTextureSet
 struct CloudWeatherManager
 {
 	static constexpr uint32_t kMapSize = 512;
-	winrt::com_ptr<ID3D11ComputeShader> generatorProgram, noiseProgram, stormParentProgram, regionalParentProgram, columnProgram, bodyProgram, feederProgram, frontProgram, advanceProgram, crownProgram;
-	winrt::com_ptr<ID3D11ComputeShader> packCrownProgram, connectCrownProgram;
+	winrt::com_ptr<ID3D11ComputeShader> generatorProgram, noiseProgram, stormParentProgram, regionalParentProgram, columnProgram;
+	winrt::com_ptr<ID3D11ComputeShader> bodyProgram, feederProgram, flowProgram, frontProgram, crownProgram, outerProgram;
 
 	void SetupResources();
 	void CompileShaders(Util::AsyncShaderSet& shaders);
@@ -189,22 +189,24 @@ struct CloudWeatherManager
 	{
 		ID3D11ShaderResourceView *transport, *billowy, *shape, *parent, *profile, *adjustment;
 	};
-	/// Advance a private solve using the unwrapped weather clock. Return true on publication.
+	/// Publish a complete current-time material volume if its inputs changed.
 	bool UpdateBody(CumulusTextures textures, double phase, float detail, bool skipShapeNoise);
+	void InvalidateTime() { generatedValid = bodyValid = false; }
+	void InvalidateBody() { bodyValid = false; }
 	/// Reconstruct rising cells and detrained ice after the low-cloud material is available.
 	bool UpdateConvection(float baseDeltaMeters, bool bodyChanged);
 	ID3D11ShaderResourceView* Convection() const { return convectionValid ? convection->srv.get() : nullptr; }
 	ID3D11ShaderResourceView* ConvectionMask() const { return convectionValid ? convectionMask->srv.get() : nullptr; }
 	static void DrawNoise(CloudWeatherSettings& settings, TextureManager& textures);
 	static void DrawLayout(CloudWeatherSettings& settings, TextureManager& textures);
-	bool Ready() const { return generatorProgram && noiseProgram && stormParentProgram && regionalParentProgram && columnProgram && bodyProgram && feederProgram && frontProgram && advanceProgram && crownProgram && packCrownProgram && connectCrownProgram && maps[0] && maps[1] && stormParents; }
+	bool Ready() const { return generatorProgram && noiseProgram && stormParentProgram && regionalParentProgram && columnProgram && bodyProgram && feederProgram && flowProgram && frontProgram && crownProgram && outerProgram && maps[0] && maps[1] && stormParents; }
 	ID3D11ShaderResourceView* Weather() const { return generatedValid ? maps[outputIndex]->srv.get() : nullptr; }
 	ID3D11ShaderResourceView* Columns() const { return generatedValid && hasColumns ? columnMaps[columnIndex]->srv.get() : nullptr; }
 	/// Low-cloud source with a procedural updraft contribution, excluding wholly painted columns.
 	ID3D11ShaderResourceView* OutflowColumns() const { return hasProceduralColumns ? Columns() : nullptr; }
 	/// Build the view interpolation cache using the bound column map (t86) and clamp sampler (s3).
 	ID3D11ShaderResourceView* PrepareColumnViewFilter();
-	ID3D11ShaderResourceView* Body() const { return generatedValid && bodyValid ? bodyAtlas->srv.get() : nullptr; }
+	ID3D11ShaderResourceView* Body() const { return generatedValid && bodyValid ? bodyBounds->srv.get() : nullptr; }
 	ID3D11ShaderResourceView* BodyMaterial() const { return Body() ? bodyMaterial->srv.get() : nullptr; }
 	// Sub-LCL mixing depth in kilometres, mirrored by CumulusBaseAllowance in HLSL.
 	float CumulusBaseAllowanceKm() const { return Body() ? .192f : 0.f; }
@@ -322,12 +324,12 @@ private:
 	};
 	bool UpdateNoise(NoiseField& field, const WeatherNoiseParameters& parameters);
 	void UpdateSharedNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures);
-	static RollingColumnWindow ComputeRollingColumnWindow(float2 configuredSpan, float2 airPosition, float traceRangeKm);
+	static RollingColumnWindow ComputeRollingColumnWindow(float2 airPosition, float traceRangeKm);
 	void UpdateLayoutNoiseInputs(const CloudWeatherSettings& settings, TextureManager& textures,
 		const std::vector<std::pair<CloudWeatherLayout, float>>& layouts, float2 span, float4 weather,
 		std::vector<std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>>& outSources);
 	void DispatchWeatherEndpoint(const CloudWeatherLayout& layout, float weight, float4 weather, float2 span,
-		uint32_t columnWidth, bool rebuildProfiles, bool prepared, float2 flow, float shearSpeed, float2 lowWind, float continuousPhase, float fieldPhase, TextureManager& textures,
+		uint32_t columnWidth, bool rebuildProfiles, float2 flow, float shearSpeed, float2 lowWind, float continuousPhase, float fieldPhase, TextureManager& textures,
 		const std::array<ID3D11ShaderResourceView*, kWeatherNoiseFields>& noiseSources,
 		ID3D11ShaderResourceView*& previous, ID3D11ShaderResourceView*& previousColumns, uint32_t& target);
 
@@ -335,53 +337,21 @@ private:
 	std::array<eastl::unique_ptr<Texture2D>, 2> columnMaps;
 	static constexpr double kFieldRate = 1.5;
 	static constexpr double kFieldTicks = 256.0;
-	static constexpr float kBodyPhaseStep = 0.004f;
-	static constexpr uint32_t kBodyLevels = 63;  // The last atlas tile holds height bounds.
-	static constexpr uint32_t kAscentEnd = 1 + kBodyLevels;
-	static constexpr uint32_t kBodyComplete = kAscentEnd + 17;
-	uint32_t PlanBodyUpdate(double phase, bool transport, bool reset);
-	bool PrepareNextColumns();
-	void AllocateEddyField(uint32_t airWidth);
-	eastl::unique_ptr<Texture2D> bodyAtlas, bodyParent, bodyShoulders, bodyFeeders, bodyFront, crownMasks;
-	// A single procedural endpoint can use the second blend target for the
-	// next field tick. Never expose it to readers before that tick.
-	GenerationParameters columnRecipe{};
-	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2 + kWeatherNoiseFields> columnRecipeInputs;
-	bool predictColumns = false;
-	bool columnStagingFailed = false;
-	float preparedField = -1.f;
-	float predictedColumnPhase = -1.f;
-	double lastBodyClock = -1.0;
-	double lastBodyInterval = 0.0;
-	uint32_t steadyIntervals = 0;
-	uint32_t bodyStep = 0;
-	float pendingBodyPhase = -1.f;
-	bool pendingColumns = false;
+	// One fixed 324 m lattice. Only the outer apron changes with view range.
+	static constexpr UINT kBodyWidth = 256;
+	static constexpr UINT kOuterWidth = 448;
+	static constexpr UINT kBodyLevels = 16;
+	bool extendedColumns = false;
 	bool columnsChanged = false;
-	double bodyDeadline = 0.0;
-	bool readyBody = false;
-	bool readyColumns = false;
-	float readyPhase = -1.f;
-	bool publishReady = false;
-	bool finishAhead = false;
-	bool stagingFailed = false;
-	eastl::unique_ptr<Texture2D> readyAtlas;
-	eastl::unique_ptr<Texture3D> readyMaterial;
-	// The lower half of the updraft accounts for most of the wet parcels.
-	static constexpr UINT kEddyLevels = 32;
-	UINT eddyLayersReady = 0;
-	winrt::com_ptr<ID3D11ComputeShader> eddyProgram, cachedBodyProgram;
-	eastl::unique_ptr<Texture3D> eddyField;
-	winrt::com_ptr<ID3D11ShaderResourceView> eddyNoise;
-	float2 eddySpan{}, eddyOrigin{};
-	bool eddyAllocationFailed = false;
+	eastl::unique_ptr<Texture2D> bodyBounds, bodyFeeders;
 	eastl::unique_ptr<Texture3D> bodyMaterial;
+	std::array<eastl::unique_ptr<Texture2D>, 2> bodyFront;
 	std::array<eastl::unique_ptr<Texture2D>, 2> risingAir;
 	eastl::unique_ptr<Texture2D> stormParents;
 	eastl::unique_ptr<ConstantBuffer> generatorCb, noiseCb, bodyCb;
 	winrt::com_ptr<ID3D11SamplerState> sampler, bodyBorderSampler;
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 6> bodyInputs;
-	float bodyPhase = -1.f;
+	double bodyTick = -1.0;
 	float bodyDetail = 0.f;
 	bool bodySkipShapeNoise = false;
 	bool bodyValid = false;
@@ -626,7 +596,7 @@ struct MidCloudMapManager
 	/// Regenerate changed weather, phase, or rolling windows; returns true when any map changed.
 	bool Update(const MidCloudSettings& settings, TextureManager& textures, double phase, float2 airPositionMeters,
 		const RegionalWeatherSettings& region, float2 layerWindDelta, const CloudWeatherManager& lowWeather,
-		float2 lowBasesMeters, std::string_view worldspace);
+		float2 lowBasesMeters, std::string_view worldspace, bool immediate);
 	/// Draw middle-layer and scene weather controls.
 	static void DrawSettings(MidCloudSettings& settings, TextureManager& textures);
 	/// Return the published geometry, material and virga depth SRVs for both windows.
@@ -738,7 +708,7 @@ private:
 	double outflowPhase = 0.0;
 	std::string outflowWorldspace;
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 6> outputResources;
-	std::string weatherKey;
+	std::string weatherKey, middleRecipe;
 	float2 nearOrigin{}, farOrigin{};
 	float2 nearSpan{ kNearSpanMeters, kNearSpanMeters };
 	float2 farSpan{ kFarSpanMeters, kFarSpanMeters };

@@ -61,6 +61,27 @@ float WeatherSunColumnBoundary(float3 position, VolumetricCloudData info, CloudL
 	return 0.0;
 }
 
+// Pack a 64 x 63 x 64 grid into the unused 64 x 32 x 128 region below
+// the solar disc strip. Snapping in coarse-grid coordinates keeps the
+// 64 m samples fixed in the wind frame when the disc scrolls by 32 m.
+static const float TowerColumnSpacing = 64.0;
+static const float2 TowerColumnExtent = float2(63.0, 62.0);
+// The 32 m grid has unit weight out to 752 m. Even including a 64 m
+// filter neighbour and 32 m of snap error, the middle 20 x 21 columns
+// fit inside it. Reuse those texels to extend the sides by nine cells
+// each, with a duplicate edge column for hardware interpolation.
+static const float2 TowerReuseRadius = float2(9.5, 10.0);
+static const float TowerWrap = 0.5 * (TowerColumnExtent.x - 1.0);
+static const uint TowerDepthShift = 8u;
+
+float2 TowerColumnOrigin(float2 coarseOrigin, float2 fineOrigin)
+{
+	const float2 discCentre = fineOrigin + 0.5 * (SunColumnFineDimensions - 1.0) * SunColumnFineSpacing;
+	// The centre is on a 32 m lattice. Resolve half cells consistently.
+	const float2 centre = floor((discCentre - coarseOrigin) / TowerColumnSpacing + 0.25);
+	return centre - 0.5 * TowerColumnExtent;
+}
+
 // Each lane integrates one contiguous interval of the column. The
 // exclusive prefix gives its incident optical depth from the sunward end.
 groupshared float ColumnSums[2][128];
@@ -69,10 +90,26 @@ groupshared float ColumnSums[2][128];
 	// The near-disc columns occupy a separate strip in the same texture.
 	const bool fine = pixel.x >= uint(SunColumnDimensions.x);
 	const uint2 localPixel = pixel - uint2(fine ? uint(SunColumnDimensions.x) : 0u, 0u);
-	if (any(localPixel >= (fine ? uint2(SunColumnFineDimensions) : uint2(SunColumnDimensions.xy))))
-		return;
-	const float2 across = fine ? SunColumnFineOrigin + SunColumnFineSpacing * localPixel :
-	                             float2(SunColumnCross.w, SunColumnUp.w) + SunColumnSpacing * pixel;
+	const bool tower = fine && localPixel.y >= 64u;
+	const float2 coarseOrigin = float2(SunColumnCross.w, SunColumnUp.w);
+	float2 across = fine ? SunColumnFineOrigin + SunColumnFineSpacing * localPixel :
+	                       coarseOrigin + SunColumnSpacing * pixel;
+	// Each half of this group stores 64 slices of a separate
+	// column. Mirror the second half so the common row is built on the
+	// same frame and trilinear filtering never reaches into the other half.
+	const uint rayLane = tower ? (lane & 63u) : lane;
+	const bool upperHalf = tower && lane >= 64u;
+	if (tower) {
+		const uint flags = WeatherColumnsOnly | WeatherHasBody;
+		if ((FiniteCloudWeather & flags) != flags || SunColumnDirection.z <= 0.22)
+			return;
+		const uint row = localPixel.y - 64u;
+		float2 cell = float2(localPixel.x, upperHalf ? 62u - row : row);
+		const float2 offset = cell - 0.5 * TowerColumnExtent;
+		if (all(abs(offset) <= TowerReuseRadius))
+			cell.x += offset.x < 0.0 ? -TowerWrap : TowerWrap;
+		across = coarseOrigin + TowerColumnSpacing * (TowerColumnOrigin(coarseOrigin, SunColumnFineOrigin) + cell);
+	}
 
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	const CloudLayer cloud = GetCloudLayer(info);
@@ -84,8 +121,6 @@ groupshared float ColumnSums[2][128];
 	                     ray * (SunColumnDirection.w + spacing * (SunColumnDimensions.z - 1.0));
 	const float reduced = 1.0 - info.msAlbedo * (1.0 - info.lowCloudPhase.w);
 	const float maxColumn = 16.0 / max(reduced * info.sunExtinction, 1e-5);
-	const uint samples = fine ? 2u : 1u;
-	const float stepMetres = spacing / samples;
 	// Start overlapping grazing columns on a shared plane in the advected
 	// lattice. Scrolling the texture can then drop or add local cells without
 	// moving the handoff between cached and resolved extinction.
@@ -98,10 +133,19 @@ groupshared float ColumnSums[2][128];
 		extraSlices = (0u - asuint(lastCell)) & (handoffPeriod - 1u);
 	}
 	const float boundary = min(maxColumn, WeatherSunColumnBoundary(start + (float(extraSlices) * spacing) * ray, info, cloud));
-	// Grazing light adds at most 31 samples on the sunward side. The
-	// first lanes handle two slices so the full ray fits in one group.
-	const int upper = 127 + int(extraSlices) - int(lane + min(lane, extraSlices));
-	const uint count = lane < extraSlices ? 2u : 1u;
+	// Keep the original sunward boundary. For the tower grid store
+	// [56,119] instead of [64,127]. The first eight lanes cover two
+	// upstream slices each, sharing the same two samples per lane.
+	// Grazing rays only use the other grids and keep their extra slices.
+	const uint shift = tower ? TowerDepthShift : 0u;
+	const uint doubleSlices = shift + extraSlices;
+	const int upper = 127 + int(extraSlices) - int(rayLane + min(rayLane, doubleSlices));
+	// The tower rays never have grazing extensions. Widen their first
+	// intervals instead of giving part of the wave another iteration.
+	const bool split = rayLane < shift;
+	const uint count = rayLane < extraSlices ? 2u : 1u;
+	const uint samples = fine ? 2u : 1u;
+	const float stepMetres = split ? spacing : spacing / samples;
 	float local[2] = { 0.0, 0.0 };
 	float total = 0.0;
 	[loop] for (uint k = 0u; k < count; ++k)
@@ -109,24 +153,29 @@ groupshared float ColumnSums[2][128];
 		local[k] = total;
 		const float3 sunward = start + ((upper - int(k) + 1.0 - SunColumnDimensions.z) * spacing) * ray;
 		[loop] for (uint i = 0u; i < samples; ++i)
+		{
 			total += stepMetres * WeatherSunColumnExtinction(sunward - ((i + 0.5) * stepMetres) * ray, info, cloud, parameters);
+			if (split && i == 0u)
+				local[1] = total;
+		}
 	}
 	ColumnSums[0][lane] = total;
 	uint bank = 0u;
 	[unroll] for (uint stride = 1u; stride < 128u; stride *= 2u)
 	{
 		GroupMemoryBarrierWithGroupSync();
-		if (lane >= stride)
+		if (rayLane >= stride)
 			total += ColumnSums[bank][lane - stride];
 		bank ^= 1u;
 		ColumnSums[bank][lane] = total;
 	}
 	GroupMemoryBarrierWithGroupSync();
-	const float incident = boundary + (lane > 0u ? ColumnSums[bank][lane - 1u] : 0.0);
+	const float incident = boundary + (rayLane > 0u ? ColumnSums[bank][lane - 1u] : 0.0);
+	const int outputSlice = upper + int(shift) - (tower && !upperHalf ? 64 : 0);
 	[unroll] for (uint j = 0u; j < 2u; ++j)
 	{
-		if (j < count && upper - int(j) < 128)
-			RWWeatherSunColumns[uint3(pixel, upper - int(j))] = pow(clamp(incident + local[j], 0.0, maxColumn), 1.0 / 3.0);
+		if ((j < count || split) && upper - int(j) < 128 - int(shift))
+			RWWeatherSunColumns[uint3(pixel, outputSlice - int(j))] = pow(clamp(incident + local[j], 0.0, maxColumn), 1.0 / 3.0);
 	}
 }
 
@@ -157,7 +206,39 @@ float WeatherSunFineLookup(float3 pos, float diskWeight, float3 uvw, out float3 
 	return blend;
 }
 
-float WeatherPreviousSunColumn(float3 handoff, float diskWeight, float column)
+float WeatherTowerColumnLookup(float3 grid, float2 origin, float2 fineOrigin, float elevation, float weight, out float3 uvw)
+{
+	// Fade at the outer boundary of the union, not at the wrap. X = 0
+	// and 63 share samples with X = 31 and 32 on the extended rows.
+	float2 cell = grid.xy * (SunColumnSpacing / TowerColumnSpacing) - TowerColumnOrigin(origin, fineOrigin);
+	const float2 offset = abs(cell - 0.5 * TowerColumnExtent);
+	const float2 edge = 0.5 * TowerColumnExtent - offset;
+	const float2 extended = TowerReuseRadius + float2(TowerWrap, 0.0) - offset;
+	const float border = max(edge.x, min(extended.x, extended.y));
+	if (edge.x < 0.0)
+		cell.x += cell.x < 0.0 ? TowerWrap : -TowerWrap;
+	// Both halves contain row 31. Fold Y there and select the matching
+	// half of Z only after computing the distance to the depth limits.
+	const float depth = grid.z + float(TowerDepthShift) - 64.0;
+	const float inside = min(min(border, edge.y), min(depth, 63.0 - depth));
+	uvw = (float3(128.0 + cell.x, 64.0 + edge.y, depth + (cell.y > 31.0 ? 64.0 : 0.0)) + 0.5) / SunColumnTextureDimensions;
+	return weight * smoothstep(0.22, 0.34, elevation) * saturate(inside / 5.0);
+}
+
+// Use a single fetch in the interior, even for a wave spanning several
+// grids. Only the overlap bands need to read a neighbouring grid.
+float WeatherReadSunColumns(Texture3D<float> atlas, float3 coarseUVW, float3 towerUVW, float3 fineUVW, float tower, float fine)
+{
+	const float3 uvw = fine >= 1.0 ? fineUVW : (tower >= 1.0 ? towerUVW : coarseUVW);
+	float column = WeatherDecodeSunColumn(atlas.SampleLevel(TransmittanceSampler, uvw, 0));
+	[branch] if (fine < 1.0 && tower > 0.0 && tower < 1.0)
+		column = lerp(column, WeatherDecodeSunColumn(atlas.SampleLevel(TransmittanceSampler, towerUVW, 0)), tower);
+	[branch] if (fine > 0.0 && fine < 1.0)
+		column = lerp(column, WeatherDecodeSunColumn(atlas.SampleLevel(TransmittanceSampler, fineUVW, 0)), fine);
+	return column;
+}
+
+float WeatherPreviousSunColumn(float3 handoff, float diskWeight, float column, float towerWeight = 0.0)
 {
 	[branch] if (PreviousSunColumnFineAndWeight.z <= 0.0) return column;
 
@@ -179,29 +260,17 @@ float WeatherPreviousSunColumn(float3 handoff, float diskWeight, float column)
 			const float2 fineEdge = min(fineCell, SunColumnFineDimensions - 1.0 - fineCell);
 			fineBlend = diskWeight * saturate(min(fineEdge.x, fineEdge.y) / 8.0);
 		}
-		float oldColumn = 0.0;
-		[branch] if (fineBlend < 1.0)
-			oldColumn = WeatherDecodeSunColumn(TexPreviousWeatherSunColumns.SampleLevel(TransmittanceSampler, uvw, 0));
-		[branch] if (fineBlend > 0.0)
-		{
-			const float2 fineUV = (fineCell + float2(SunColumnDimensions.x + 0.5, 0.5)) / SunColumnTextureDimensions.xy;
-			const float fine = WeatherDecodeSunColumn(TexPreviousWeatherSunColumns.SampleLevel(TransmittanceSampler, float3(fineUV, uvw.z), 0));
-			oldColumn = lerp(oldColumn, fine, fineBlend);
-		}
+		float3 towerUVW;
+		const float towerBlend = WeatherTowerColumnLookup(cell, origin.xy, PreviousSunColumnFineAndWeight.xy,
+			PreviousSunColumnDirection.z, towerWeight, towerUVW);
+		const float2 fineUV = (fineCell + float2(SunColumnDimensions.x + 0.5, 0.5)) / SunColumnTextureDimensions.xy;
+		const float oldColumn = WeatherReadSunColumns(TexPreviousWeatherSunColumns, uvw, towerUVW, float3(fineUV, uvw.z), towerBlend, fineBlend);
 		return lerp(column, oldColumn, weight);
 	}
 	return column;
 }
 
 #ifdef WEATHER_CUMULUS_MARCH
-#	ifdef WEATHER_CUMULUS_REFINED
-#		ifdef WEATHER_CUMULUS_FAST
-static const float CumulusLocalFadeEnd = 660.0;
-#		else
-static const float CumulusLocalFadeEnd = 820.0;
-#		endif
-#	endif
-
 bool UseCumulusViewMarch(VolumetricCloudData info)
 {
 #	if defined(WEATHER_CUMULUS_QUALITY) || defined(WEATHER_CUMULUS_FAST)
@@ -219,10 +288,19 @@ float WeatherCumulusFarWeight(float t)
 }
 
 #		ifdef WEATHER_CUMULUS_REFINED
+struct CumulusSunProbe
+{
+	float extinction;
+	float wetExtinction;
+	float compact;
+	float marginMetres;
+	float crest;
+};
+
 // A sun sample represents tens of metres of water. Follow the same displaced
 // front as the view, but integrate the wet fraction across the interface
 // instead of extending one point's droplet noise over the whole segment.
-float CumulusFilteredSunExtinction(float3 pos, WeatherDensityParameters parameters)
+CumulusSunProbe SampleCumulusSunProbe(float3 pos, WeatherDensityParameters parameters)
 {
 	const float z = (WeatherCloudAltitude(pos, parameters.curvatureRadius) - parameters.baseAltitude) *
 	                    GAME_UNIT_TO_M -
@@ -231,29 +309,44 @@ float CumulusFilteredSunExtinction(float3 pos, WeatherDensityParameters paramete
 	const float2 uv = WeatherColumnTileUV(position.xy);
 	const bool inside = z > -CumulusBaseAllowance && z < BodyHeight && all(uv > 0.0) && all(uv < 1.0);
 
-	const float4 material = SampleCumulusMaterial(uv, z);
+	const float4 material = SampleCumulusMaterial(uv, z, CumulusPreciseView);
 	const float3 eddy = CloudEddyPosition(position);
 	const float development = smoothstep(0.006, 0.12, material.w);
-	float4 parent;
-	float reach;
-	float travel = CumulusParentTravel(eddy, z, material.y, 1.0, parent, reach);
-	travel = lerp(travel, CumulusLobeTravel(parent, material.z, travel, reach, 0.0), development);
-	float2 wet;
-	const float mixing = CumulusMixingTravel(eddy, float2(1.0, 2.6), wet);
 	const float strength = parameters.skipNoise ? 0.0 : saturate(parameters.shaping.x);
 	const float shell = CumulusCrownShell(material, z) * strength;
-	const float displacement = shell * (travel + mixing * development);
-	const float crest = shell * smoothstep(-60.0, 145.0, travel);
+	// Outside the displaced shell both terms vanish. The native moisture
+	// below still contributes, particularly in shallow clouds.
+	float displacement = 0.0, crest = 0.0;
+	[branch] if (shell > 0.0)
+	{
+		const CumulusFront parent = SampleCumulusCrown(eddy, uv, ColumnFrequency, z, material, 1.0);
+		const float travel = lerp(parent.travel, CumulusLobeTravel(parent, material.z, material.w, TransportPhase, 0.0), development);
+		float roll;
+		const float mixing = CumulusMixingTravel(eddy, CumulusMixingLod(1.0), material, z, roll);
+		displacement = shell * (travel + mixing * development);
+		crest = shell * smoothstep(-60.0, 145.0, travel);
+	}
 
 	const float pw = TexCloudShapeNoise.SampleLevel(TileableSampler, eddy.yzx / 940.0 + float3(0.17, 0.63, 0.42), 0.6).r;
 	const float native = material.x + displacement / CumulusPWDepth + strength * (2.2 - 1.48 * development) * (pw - 0.5);
 	const float surface = (material.z + displacement) / lerp(54.0, 15.0, crest);
 	const float margin = lerp(clamp(native * (1.0 + CumulusCrestContrast * crest), -2.0, 1.5),
 		clamp(surface, -2.0, 1.5), material.w);
-	const float water = lerp(material.y, 1.0, 0.45 * crest * smoothstep(0.08, 0.55, material.y));
-	const float halfWidth = 1.1;
-	const float profile = smoothstep(0.25 - halfWidth, 0.25 + halfWidth, margin);
-	return float(inside) * profile * water * parameters.peakExtinction.y * 0.55 * saturate((z + 60.0) / 110.0);
+	float fedHead;
+	const float water = CumulusParcelWater(material, z, material.z + displacement, crest, 0.0, fedHead);
+	float headWeight;
+	const float headExtinction = CumulusHeadExtinction(material, z, material.z + displacement, headWeight);
+	const float wet = lerp(0.55 * water, headExtinction, headWeight);
+	const float profile = smoothstep(0.25 - 1.1, 0.25 + 1.1, margin);
+	CumulusSunProbe probe;
+	probe.wetExtinction = float(inside) * wet * parameters.peakExtinction.y * saturate((z + 60.0) / 110.0);
+	probe.extinction = profile * probe.wetExtinction;
+	probe.compact = material.w;
+	// Bring both moisture fields into metres before clipping either one.
+	// A saturated point alone cannot tell how far the wet interval extends.
+	probe.marginMetres = lerp(native * CumulusPWDepth, material.z + displacement, material.w);
+	probe.crest = crest;
+	return probe;
 }
 #		endif
 
@@ -264,12 +357,7 @@ float WeatherCumulusSunDepth(float3 pos, float t, float sunCosine, float density
 {
 	// Join the resolved interval and the cached tail at the same world
 	// position, including at the edge of the fine strip and the far grid.
-#		if defined(WEATHER_CUMULUS_FAST) || defined(WEATHER_CUMULUS_QUALITY)
-	// Resolve more of the path before handing off to the coarser far
-	// field. The performance path fades in the second Radau node from zero.
-	const float farWeight = WeatherCumulusFarWeight(t);
-	const float extent = lerp(SunColumnSpacing, SunColumnSpacing + SunColumnFineSpacing, farWeight);
-	const float receiver = 0.25 * extent;
+#		ifdef WEATHER_CUMULUS_REFINED
 	const float z = (WeatherCloudAltitude(pos, parameters.curvatureRadius) - parameters.baseAltitude) *
 	                    GAME_UNIT_TO_M -
 	                parameters.baseOffsetsMeters.x;
@@ -277,26 +365,29 @@ float WeatherCumulusSunDepth(float3 pos, float t, float sunCosine, float density
 	// column. The filtered crown probes overestimate water in the gap.
 	// Bring the handoff closer as their integration weights shrink.
 	const float aboveBase = smoothstep(250.0, 520.0, z);
-#			ifdef WEATHER_CUMULUS_FAST
-	const float remaining = 0.75 * extent * farWeight;
+#			ifdef WEATHER_CUMULUS_QUALITY
+	// Resolve the first 448 m on developed flanks and at high sun.
+	// At the inlet retain the short, grazing-sun handoff.
+	const float reach = max(aboveBase, max(smoothstep(0.12, 0.32, info.dirlightDir.z), smoothstep(1600.0, 3500.0, t * GAME_UNIT_TO_M)));
+	const float handoffDistance = lerp(SunColumnFineSpacing, 448.0, reach);
+	const float receiver = lerp(SunColumnFineSpacing, 5.0, reach);
 #			else
-	const float baseProbe = max(aboveBase, smoothstep(0.12, 0.32, info.dirlightDir.z));
-	const float remaining = 0.75 * extent * max(baseProbe, smoothstep(1600.0, 3500.0, t * GAME_UNIT_TO_M));
-#			endif
+	const float farWeight = WeatherCumulusFarWeight(t);
+	const float extent = lerp(SunColumnSpacing, SunColumnSpacing + SunColumnFineSpacing, farWeight);
+	const float receiver = 0.25 * extent;
+	const float remaining = 0.75 * extent * farWeight;
 	// Even at low sun a nearby backlit wisp can be much thinner than
 	// the receiver segment. Shorten it together with the view spacing.
-	const float crownSun = (1.0 - smoothstep(0.74, 0.847, sunCosine)) * (1.0 - smoothstep(3400.0, 6100.0, t * GAME_UNIT_TO_M)) *
-	                       smoothstep(345.0, 620.0, z) * smoothstep(0.13, 0.32, info.dirlightDir.z) * float(!parameters.skipNoise);
-#			ifdef WEATHER_CUMULUS_FAST
+	const float sunHeight = smoothstep(0.13, 0.32, info.dirlightDir.z) * float(!parameters.skipNoise);
+	const float sideSun = (1.0 - smoothstep(0.74, 0.847, sunCosine)) * (1.0 - smoothstep(3400.0, 6100.0, t * GAME_UNIT_TO_M)) *
+	                      smoothstep(345.0, 620.0, z) * sunHeight;
 	const float forwardWeight = smoothstep(0.52, 0.77, sunCosine);
-#			else
-	const float forwardWeight = smoothstep(0.25, 0.72, sunCosine);
-#			endif
-	const float localSun = aboveBase * forwardWeight * (1.0 - smoothstep(460.0, CumulusLocalFadeEnd, t * GAME_UNIT_TO_M));
-	const float nearSun = lerp(crownSun, 1.0, localSun);
+	const float localSun = aboveBase * forwardWeight * (1.0 - smoothstep(460.0, 660.0, t * GAME_UNIT_TO_M));
+	const float nearSun = lerp(sideSun, 1.0, localSun);
 	const float nearReceiver = lerp(10.0, 8.0, localSun);
 	const float nearExtent = lerp(152.0, 120.0, localSun);
 	const float handoffDistance = lerp(receiver + remaining, nearExtent, nearSun);
+#			endif
 #		else
 	const float extent = 3.0 * SunColumnFineSpacing;
 	const float handoffDistance = extent;
@@ -309,43 +400,77 @@ float WeatherCumulusSunDepth(float3 pos, float t, float sunCosine, float density
 	[branch] if (coverage > 0.0)
 	{
 		const float fine = WeatherSunFineLookup(handoff, 1.0, uvw, fineUVW);
-		if (fine < 1.0)
-			tail = WeatherDecodeSunColumn(TexWeatherSunColumns.SampleLevel(TransmittanceSampler, uvw, 0));
-		if (fine > 0.0)
-			tail = lerp(tail, WeatherDecodeSunColumn(TexWeatherSunColumns.SampleLevel(TransmittanceSampler, fineUVW, 0)), fine);
-		tail = WeatherPreviousSunColumn(handoff, 1.0, tail);
+#		ifdef WEATHER_CUMULUS_QUALITY
+		// A low flank can project outside the disc just like the crown.
+		// Select resolution by light-space coverage at the handoff.
+		const float towerWeight = float(!parameters.skipNoise);
+#		else
+		const float towerWeight = 0.0;
+#		endif
+		float3 towerUVW;
+		const float tower = WeatherTowerColumnLookup(uvw * SunColumnTextureDimensions - 0.5,
+			float2(SunColumnCross.w, SunColumnUp.w), SunColumnFineOrigin, SunColumnDirection.z, towerWeight, towerUVW);
+		tail = WeatherReadSunColumns(TexWeatherSunColumns, uvw, towerUVW, fineUVW, tower, fine);
+		tail = WeatherPreviousSunColumn(handoff, 1.0, tail, towerWeight);
 	}
 #		if defined(WEATHER_CUMULUS_QUALITY) || defined(WEATHER_CUMULUS_FAST)
 	[branch] if (coverage < 1.0)
 		tail = lerp(WeatherSunColumnBoundary(handoff, info, layer), tail, coverage);
 	coverage = 1.0;
-	// Split the rest of the near path 1:3 and sample both midpoints. Blend
-	// lengths with the handoff so no segment is counted twice in transition.
+#			ifdef WEATHER_CUMULUS_QUALITY
+	// Resolve the steepest changes next to the receiver. Quadratic
+	// boundaries cover the whole gap to the cached tail without overlap.
+	float depth = info.sunExtinction * (tail + receiver * density);
+	const float span = handoffDistance - receiver;
+	// Increase resolution continuously up the flank. Clip the last bin
+	// to the handoff so crossing an integer adds zero optical depth.
+#				ifdef WEATHER_CUMULUS_RECEIVER
+	static const uint maxSegments = 7u;
+	const float segments = lerp(2.7, float(maxSegments), smoothstep(100.0, 530.0, z));
+	static const float nearSlope = 0.36;
+	static const float spreadScale = 0.61;
+	static const float erosionBias = 7.0;
+	static const float mixingWidth = 44.0;
+#				else
+	static const uint maxSegments = 10u;
+	const float segments = lerp(4.0, float(maxSegments), smoothstep(100.0, 340.0, z));
+	static const float nearSlope = 0.44;
+	static const float spreadScale = 0.65;
+	static const float erosionBias = 9.0;
+	static const float mixingWidth = 46.0;
+#				endif
+	float previous = 0.0;
+	[loop] for (uint i = 1u; i <= maxSegments && depth < cutoff && previous < span; ++i)
+	{
+		const float x = min(1.0, float(i) / segments);
+		const float next = span * x * lerp(nearSlope, 1.0, x);
+		const float width = next - previous;
+		const float3 site = pos + (receiver + previous + 0.5 * width) * ray;
+		const CumulusSunProbe probe = SampleCumulusSunProbe(site, parameters);
+		// Estimate wet coverage before clamping the front. The residual
+		// mixing width and erosion bias are in moisture-margin metres.
+		const float spread = width * spreadScale * (1.0 + CumulusCrestContrast * probe.crest);
+		const float wet = smoothstep(-0.75, 0.75, (probe.marginMetres - erosionBias) * rsqrt(spread * spread + mixingWidth * mixingWidth));
+		const float extinction = lerp(probe.extinction, probe.wetExtinction * wet, smoothstep(0.22, 0.48, probe.compact));
+		depth += info.sunExtinction * width * extinction;
+		previous = next;
+	}
+#			else
 	float depth = info.sunExtinction * (tail + lerp(receiver, nearReceiver, nearSun) * density);
+	const float span = (nearExtent - nearReceiver) * 0.25;
 	[branch] if (nearSun > 0.0 && depth < cutoff)
 	{
-		const float span = (nearExtent - nearReceiver) * 0.25;
 		const float3 first = pos + (nearReceiver + 0.5 * span) * ray;
+		const float firstDensity = nearSun * SampleCumulusSunProbe(first, parameters).extinction;
 		const float3 second = pos + (nearReceiver + 2.5 * span) * ray;
-#			ifdef WEATHER_CUMULUS_QUALITY
-		// Resolve the first short segment in the same eroded field as the
-		// receiver, bypassing the coarse tile test just as the view does.
-		// The longer second segment still needs a spatial average.
-		float firstDensity = 0.0;
-		[branch] if (localSun > 0.0)
-			firstDensity = localSun * WeatherSunColumnExtinction(first, info, layer, parameters, 0.8, false);
-		[branch] if (crownSun > 0.0 && localSun < 1.0)
-			firstDensity += (1.0 - localSun) * crownSun * CumulusFilteredSunExtinction(first, parameters);
-#			else
-		const float firstDensity = nearSun * CumulusFilteredSunExtinction(first, parameters);
-#			endif
-		depth += info.sunExtinction * span * (firstDensity + 3.0 * nearSun * CumulusFilteredSunExtinction(second, parameters));
+		depth += info.sunExtinction * span * (firstDensity + 3.0 * nearSun * SampleCumulusSunProbe(second, parameters).extinction);
 	}
 	[branch] if (nearSun < 1.0 && remaining > 0.0 && depth < cutoff)
 	{
 		const float3 probe = pos + ((2.0 / 3.0) * extent) * ray;
-		depth += info.sunExtinction * (1.0 - nearSun) * remaining * CumulusFilteredSunExtinction(probe, parameters);
+		depth += info.sunExtinction * (1.0 - nearSun) * remaining * SampleCumulusSunProbe(probe, parameters).extinction;
 	}
+#			endif
 #		else
 	if (coverage <= 0.0)
 		return 0.0;

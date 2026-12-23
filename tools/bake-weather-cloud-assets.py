@@ -56,7 +56,45 @@ def worley(rng):
     return noise.reshape((SIZE,) * 3)
 
 
-def curl(rng):
+def cumulus_lobes(seed):
+    """Pack a periodic union of rounded caps into the curl texture's alpha."""
+    # Sample radius before rejection so wide lobes exclude more neighbours.
+    # Allow some overlap at the roots and leave room for small lobes in gaps.
+    period = 7.0
+    rng = np.random.default_rng(seed)
+    candidates = rng.uniform(0, period, (1550, 3))
+    radii = rng.uniform(0.238, 0.575, len(candidates))
+    centres = np.empty_like(candidates)
+    sizes = np.empty_like(radii)
+    count = 0
+    for p, r in zip(candidates, radii):
+        delta = centres[:count] - p
+        delta -= period * np.rint(delta / period)
+        separation = 0.79 * (sizes[:count] + r)
+        if np.any(np.sum(delta * delta, axis=1) < separation * separation):
+            continue
+        centres[count], sizes[count] = p, r
+        count += 1
+
+    # The quadratic (r² - d²) / r has the same slope at every sphere's
+    # surface. Rasterize only its support above the dry floor, wrapping
+    # indices after computing distances so seam-crossing caps stay round.
+    floor = -0.65
+    step = period / SIZE
+    field = np.full((SIZE,) * 3, floor, dtype="f4")
+    for p, r in zip(centres[:count], sizes[:count]):
+        span = int(np.ceil(np.sqrt(r * (r - floor)) / step))
+        cells = np.floor(p[:, None] / step).astype(int) + np.arange(-span, span + 1)
+        dz, dy, dx = ((cells + 0.5) * step - p[:, None]) ** 2
+        distance_sq = dz[:, None, None] + dy[None, :, None] + dx[None, None, :]
+        region = np.ix_(*(cells % SIZE))
+        field[region] = np.maximum(field[region], r - distance_sq / r)
+    # CumulusTowerTravel decodes this range. Alpha one is reserved for
+    # previously baked curl textures without a lobe field.
+    return 0.5 + 0.72 * field
+
+
+def curl(rng, seed=77237):
     # Differentiate a periodic random vector potential in Fourier space.
     # The curl is divergence-free before quantization.
     k = np.fft.fftfreq(SIZE) * SIZE
@@ -68,8 +106,9 @@ def curl(rng):
     ax, ay, az = np.moveaxis(potential, -1, 0)
     components = (ky * az - kz * ay, kz * ax - kx * az, kx * ay - ky * ax)
     velocity = np.stack([np.fft.ifftn(1j * spectrum * c, axes=axes).real for c in components], axis=-1)
-    result = np.ones((SIZE, SIZE, SIZE, 4), dtype="f4")
+    result = np.empty((SIZE, SIZE, SIZE, 4), dtype="f4")
     result[..., :3] = 0.5 + velocity * (0.041 / velocity.std())
+    result[..., 3] = cumulus_lobes(seed)
     return result
 
 
@@ -343,7 +382,7 @@ def main():
         return
     rng = np.random.default_rng(args.seed)
     dds(args.output / "CloudWorley.dds", mip_chain(worley(rng)), 61, True)
-    dds(args.output / "CloudCurl.dds", mip_chain(curl(rng)), 28, True)
+    dds(args.output / "CloudCurl.dds", mip_chain(curl(rng, args.seed)), 28, True)
     dds(args.output / "CloudTransport.dds", [convective_transport()], 28, True)
 
 

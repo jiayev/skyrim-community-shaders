@@ -104,7 +104,7 @@ groupshared uint2 CloudWeatherEmptySlices[CloudWeatherSlices];  // columns, prof
 		const uint2 size = ((tile + 1u) * width + CloudWeatherTiles - 1u) / CloudWeatherTiles - first + 2u;
 		for (uint k = lane; k < size.x * size.y; k += 64u) {
 			const int2 p = int2(first + uint2(k % size.x, k / size.x)) - 1;
-			const int2 texel = int2(BodyTile(BodyLevels, width)) + clamp(p, 0, int(width) - 1);
+			const int2 texel = clamp(p, 0, int(width) - 1);
 			lo.z = min(lo.z, -TexCloudBody.Load(int3(texel, 0)).r);
 		}
 	}
