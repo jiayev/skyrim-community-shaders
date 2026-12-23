@@ -2539,7 +2539,7 @@
     "feature.physical_sky.storm_core_asset": "Core NDF folder (relative to instance, optional)",
     "feature.physical_sky.storm_core_height": "Core height within NDF span",
     "feature.physical_sky.storm_density": "Storm density",
-    "feature.physical_sky.storm_description": "World-placed storm instances combine a supercell back template, mesocyclone NDF and rotating noise bands. Each instance has its own placement and replacement reference.",
+    "feature.physical_sky.storm_description": "Supercells have a rotating updraft and a wind-sheared anvil. Volcanic plumes rise from a fixed vent and spread downwind. Each instance belongs to one worldspace.",
     "feature.physical_sky.storm_emission": "Storm emission",
     "feature.physical_sky.storm_emission_height": "Emitting height fraction",
     "feature.physical_sky.storm_enabled": "Enable storm",

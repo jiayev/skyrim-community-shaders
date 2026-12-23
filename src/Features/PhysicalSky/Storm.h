@@ -53,17 +53,15 @@ struct CloudStormData
 {
 	float4 centerRadiusStrength = {};  // world XY / vortex radius (m), strength
 	float4 altitudeMotion = {};        // height zero / span (m), rotation speed, updraft (m/s)
-	float4 driftDensity = {};          // top offset XY (m), extinction (m^-1), single scattering albedo
+	float4 driftDensity = {};          // plume offset or cell shear XY (m), peak extinction (m^-1), albedo
 	float4 emission = {};              // linear source RGB, vertical falloff fraction
 	float4 animation = {};             // current / previous time (s), NDF half-size / back half-size (m)
 	float4 generation = {};            // back angle (rad), mirror, core height, resource flags
-	float4 ambientPhase = {};          // reduced extinction, reduced albedo, phase moments
-	std::array<float4, 49> msCalibration = {};
 	std::array<CloudStormParcel, 8> parcels = {};
 	float4 plumeLower = {}, plumeUpper = {};
-	float4 lifecycle = {};  // Scene activation in x. The cached NDF uses authored strength.
+	float4 lifecycle = {};  // Scene activation in x, independent of cached shape.
 };
-static_assert(sizeof(CloudStormData) == 1840);
+static_assert(sizeof(CloudStormData) == 1040);
 
 /// World-placed storm instances and supercell NDF generation.
 struct CloudStormManager
@@ -77,13 +75,12 @@ struct CloudStormManager
 	void UpdateMotion(double time, double previousTime, float2 lowWind, float2 highWind, float lowWindAltitude, float highWindAltitude);
 	void CommitMotion();
 	/// Rebuilds instance scattering calibration only when albedo or phase changes.
-	void UpdateLighting(float dropletDiameter);
 	void DrawSettings();
 	/// Edits the Supercell selection for the scene armed in Scene Manager.
 	void DrawSceneSettings(SceneBlend& selection);
 	bool Replaces(const RE::BSGeometry* geometry) const;
 	/// Conservative low-resolution pixel rectangle, including local light probes.
-	std::array<uint32_t, 4> ScreenRect(float bottomZ, uint32_t width, uint32_t height, float2 weatherAltitude, float curvatureRadius) const;
+	std::array<uint32_t, 4> ScreenRect(float bottomZ, uint32_t width, uint32_t height) const;
 	bool VolcanicOnly() const
 	{
 		return !active.empty() && std::ranges::all_of(active, [](const auto& storm) { return (static_cast<uint32_t>(storm.generation.w) & 4u) != 0u; });
@@ -113,8 +110,6 @@ private:
 	std::map<std::string, float> activation;
 	std::vector<std::string> activeIds;
 	uint64_t revision = 0;
-	uint64_t lightingRevision = ~uint64_t(0);
-	float lightingDiameter = -1.f;
 	std::vector<CloudStormData> active;
 	struct WindState
 	{
@@ -124,6 +119,7 @@ private:
 		std::array<CloudStormParcel, 8> history = {};
 	};
 	std::vector<WindState> wind;
+	void UpdateSupercell(CloudStormData& instance, WindState& motion, float2 lowWind, float2 highWind, double time);
 	void UpdatePlume(CloudStormData& instance, WindState& motion, float2 lowWind, float2 highWind, float lowAltitude, float highAltitude, double time);
 	std::vector<RE::TESObjectREFR*> references;
 	std::vector<RE::BSFixedString> replacementNodes;

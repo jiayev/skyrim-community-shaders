@@ -82,7 +82,8 @@ RWTexture3D<uint> RWWeatherViewGuide : register(u7);
 	if (any(id.xy >= WeatherGuideSize()))
 		return;
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const uint2 native = min(id.xy * (CloudTraceStride * WeatherGuideTile) + (CloudTraceStride * WeatherGuideTile / 2u),
+	const uint tileWidth = CloudTraceStride() * WeatherGuideTile;
+	const uint2 native = min(id.xy * tileWidth + tileWidth / 2u,
 		uint2(info.activeFrameDim) - 1u);
 	const float3 ray = CloudScreenRay(native);
 	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);

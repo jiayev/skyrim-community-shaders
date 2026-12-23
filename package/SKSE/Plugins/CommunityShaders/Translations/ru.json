@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Папка ядра NDF (относительно экземпляра, необязательно)",
     "feature.physical_sky.storm_core_height": "Высота ядра в диапазоне NDF",
     "feature.physical_sky.storm_density": "Плотность бури",
-    "feature.physical_sky.storm_description": "Размещённые в мире экземпляры бури объединяют шаблон тыла суперячейки, NDF мезоциклона и вращающиеся полосы шума. У каждого экземпляра своё размещение и ссылка на замену.",
+    "feature.physical_sky.storm_description": "У суперъячейки вращающийся восходящий поток и наковальня, вытянутая сдвигом ветра. Вулканический шлейф поднимается из неподвижного жерла и распространяется по ветру. Каждый экземпляр относится к одному мировому пространству.",
     "feature.physical_sky.storm_emission": "Излучение бури",
     "feature.physical_sky.storm_emission_height": "Доля высоты излучения",
     "feature.physical_sky.storm_enabled": "Включить бурю",

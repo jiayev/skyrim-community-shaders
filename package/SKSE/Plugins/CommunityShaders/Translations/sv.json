@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Mapp för kärn-NDF (i förhållande till instansen, valfri)",
     "feature.physical_sky.storm_core_height": "Kärnhöjd inom NDF-spannet",
     "feature.physical_sky.storm_density": "Stormens densitet",
-    "feature.physical_sky.storm_description": "Världsplacerade stormInstanser kombinerar en superceller-mall för baksidan, en mesocyklon-NDF och roterande brusband. Varje instans har sin egen placering och ersättningsreferens.",
+    "feature.physical_sky.storm_description": "Superceller har en roterande uppvind och ett städ som sträcks ut av vindskjuvning. Vulkanplymer stiger från en fast öppning och sprids med vinden. Varje instans tillhör en enda värld.",
     "feature.physical_sky.storm_emission": "Stormemission",
     "feature.physical_sky.storm_emission_height": "Andel av emitterande höjd",
     "feature.physical_sky.storm_enabled": "Aktivera storm",

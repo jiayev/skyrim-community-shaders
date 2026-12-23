@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "NDF-Kernordner (relativ zur Instanz, optional)",
     "feature.physical_sky.storm_core_height": "Kernhöhe innerhalb der NDF-Spanne",
     "feature.physical_sky.storm_density": "Sturmdichte",
-    "feature.physical_sky.storm_description": "Welt-platzierte Sturminstanzen kombinieren eine Vorlage für eine Superzelle, einen NDF-Mesozyklon und rotierende Rauschbänder. Jede Instanz hat ihre eigene Platzierung und Ersatzreferenz.",
+    "feature.physical_sky.storm_description": "Superzellen haben einen rotierenden Aufwind und einen durch Windscherung geformten Amboss. Vulkanwolken steigen aus einem festen Schlot auf und breiten sich in Windrichtung aus. Jede Instanz gehört zu einem Weltraum.",
     "feature.physical_sky.storm_emission": "Emission des Sturms",
     "feature.physical_sky.storm_emission_height": "Anteil der Emissionshöhe",
     "feature.physical_sky.storm_enabled": "Sturm aktivieren",

@@ -299,20 +299,17 @@ static const bool CumulusPreciseView = true;
 static const bool CumulusPreciseView = false;
 #endif
 
-float4 SampleCumulusMaterial(float2 uv, float z, bool preciseXY = false, bool preciseZ = false)
+float4 SampleCumulusMaterial(float2 uv, float z, bool preciseFilter = false)
 {
 	const float layer = clamp(BodySampleIndex(z), 0., float(BodyLevels - 1u));
 	const float h = (layer + .5) / BodyLevels;
 	float4 material;
-	if (!preciseXY)
-		material = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(uv, h), 0.);
-
 	uint width, height, levels;
 	TexCumulusMaterial.GetDimensions(width, height, levels);
 	const float3 f = frac(float3(uv * float2(width, height) - .5, layer));
-	if (preciseXY && preciseZ) {
-		// Compute all three weights in FP32 on the view ray. The parent
-		// probe and its children must see the same moving interface.
+	if (preciseFilter) {
+		// Quantized sampler weights move the steep moisture front in visible
+		// steps. Match the FP32 weights on view rays and their sun probes.
 		const int3 cell = int3(floor(float3(uv * float2(width, height) - .5, layer)));
 		const int3 last = int3(width, height, levels) - 1;
 		const int3 lo = clamp(cell, 0, last);
@@ -328,17 +325,8 @@ float4 SampleCumulusMaterial(float2 uv, float z, bool preciseXY = false, bool pr
 		const float4 lower = lerp(lerp(c000, c100, f.x), lerp(c010, c110, f.x), f.y);
 		const float4 upper = lerp(lerp(c001, c101, f.x), lerp(c011, c111, f.x), f.y);
 		material = lerp(lower, upper, f.z);
-	} else if (preciseXY) {
-		// A 1/256 texel XY increment can move a front by over a metre.
-		// Interpolate between column centres in FP32, keeping hardware Z.
-		const float2 size = float2(width, height);
-		const float2 lo = (floor(uv * size - .5) + .5) / size;
-		const float2 hi = lo + 1. / size;
-		const float4 a = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(lo, h), 0.);
-		const float4 b = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(hi.x, lo.y, h), 0.);
-		const float4 c = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(lo.x, hi.y, h), 0.);
-		const float4 d = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(hi, h), 0.);
-		material = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+	} else {
+		material = TexCumulusMaterial.SampleLevel(TransmittanceSampler, float3(uv, h), 0.);
 	}
 	// For (r^2 - |p-c|^2) / (2R), the difference from a chord over
 	// each axis is h^2 f(1-f) / (2R), independent of the sphere centre.
@@ -366,6 +354,19 @@ static const float CumulusPWDepth = 150.;  // metres per unit of PW moisture mar
 static const float CumulusCrestContrast = 2.8;
 static const float CumulusTowerFull = .74;
 
+// The wet front starts rolling before it has enough lift to sustain a
+// full tower. Keep the inlet flat and hand the crown back to the tower
+// as the same parcel deepens.
+float CumulusDevelopingHead(float compact, float z)
+{
+	return smoothstep(.008, .094, compact) * (1. - smoothstep(.38, .64, compact)) * smoothstep(140., 575., z);
+}
+
+float CumulusLobeWeight(float compact)
+{
+	return smoothstep(.003, .076, compact);
+}
+
 float CumulusHeadMaturity(float compact, float z)
 {
 	return smoothstep(CumulusTowerFull, 1., compact) * saturate((z - CumulusInletHeight) / 620.);
@@ -376,7 +377,7 @@ float CumulusHeadMaturity(float compact, float z)
 // Sample the smooth parcel here, before the per-cell chord correction.
 float3 CumulusBranchAxis(float2 uv, float2 frequency, float z, float compact)
 {
-	const float maturity = CumulusHeadMaturity(compact, z);
+	const float maturity = max(CumulusHeadMaturity(compact, z), .34 * CumulusDevelopingHead(compact, z));
 	[branch] if (maturity <= 0.) return 0.;
 
 	const float radius = 135.;
@@ -545,6 +546,27 @@ float CumulusTowerTravel(CumulusFront front, float surface, float phase, float f
 	return min(rim + lerp(.56, .2, maturity) * clamp(rim, -60., 60.) - surface, reach);
 }
 
+// Carry the smaller caps on the same rising parcel. A tile in both
+// eddy Y and Z is mostly vertical and closes at the eight-phase wrap.
+float CumulusDevelopingTravel(CumulusFront parent, float surface, float phase, float shallow, float footprint)
+{
+	const float3 site = parent.eddy + .55 * parent.shear + 110. * (parent.noise.gba - .2);
+	const float3 rise = float3(0., 1., 1.) * (.125 * max(0., phase));
+	const float cap = TexWeatherCurl.SampleLevel(TileableSampler, site / 2600. + float3(.23, .67, .41) - rise, 0.).a;
+	if (cap > CumulusRollPeak)
+		return shallow;  // Legacy curl assets have constant alpha one.
+
+	const float shoulder = TexWeatherCurl.SampleLevel(TileableSampler, site.zxy / 1150. + float3(.72, .32, .84) - rise.zxy, 0.).a;
+	const float bud = TexWeatherCurl.SampleLevel(TileableSampler, site.yzx / 550. + float3(.54, .41, .39) - rise.yzx, 0.).a;
+	const float pulse = .28 * shallow + 770. * (cap - .42) - 19. +
+	                    418. * (shoulder - .43) + 233. * (bud - .41) * (1. - smoothstep(42., 95., footprint));
+	// Keep a connected stem in the hollows. Taper exposed tips inside
+	// the shallow displacement bound used by CumulusMaterialCanCondense.
+	const float joined = CumulusRoundUnion(.30 * shallow - 110., pulse, 94.);
+	const float limit = lerp(CumulusCrownReach, 132., smoothstep(15., 220., -surface));
+	return min(joined, limit);
+}
+
 // The wider sky and bank probes resolve the first generation only.
 float CumulusLobeTravel(CumulusFront parent, float surface, float compact, float phase, float footprint, bool broad = false)
 {
@@ -555,10 +577,13 @@ float CumulusLobeTravel(CumulusFront parent, float surface, float compact, float
 	// convection volume calls this with zero compactness and keeps its reach.
 	const float shallowReach = parent.reach * (1. - .14 * min(parent.dilution, saturate(8. * compact)));
 	const float shallow = min(CumulusRoundUnion(front - (broad ? 64. : 68.), lobes, 52.) - surface, shallowReach);
-	const float tower = smoothstep(.19, CumulusTowerFull, compact);
+	const float tower = smoothstep(.35, CumulusTowerFull, compact);
 	float travel = shallow;
 	[branch] if (tower > 0.)
 		travel = lerp(shallow, CumulusTowerTravel(parent, surface, phase, footprint, shallow, CumulusHeadMaturity(compact, parent.height)), tower);
+	const float growing = CumulusDevelopingHead(compact, parent.height);
+	[branch] if (growing > 0.)
+		travel = lerp(travel, CumulusDevelopingTravel(parent, surface, phase, shallow, footprint), growing);
 	return travel;
 }
 
@@ -642,9 +667,17 @@ bool CumulusMaterialCanCondense(float4 material, float relief)
 	return material.y > 0. && margin > (relief > 0. ? -1.5 : -1.);
 }
 
+// Nearby wisps can have a sharp lateral edge even on a nearly horizontal
+// ray. Fade the extra resolution before the developed crown takes over.
+float CumulusWispWeight(float z, float compact, float metres)
+{
+	return (1. - smoothstep(.012, .13, compact)) * (1. - smoothstep(260., 560., z)) *
+	       (1. - smoothstep(1000., 3200., metres));
+}
+
 float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, float4 shaping,
 	float mip, float detailMip, bool skipNoise, ConvectiveEnvironment env, bool needDryEdge = true, float guideEdge = -2.,
-	bool occupancyOnly = false, float crownFilter = 0.)
+	bool occupancyOnly = false, float crownFilter = 0., float2 wispFootprint = 0.)
 {
 	const float z = position.z;
 	const float2 uv = position.xy * env.frequency - env.originUV + .5;
@@ -654,7 +687,7 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 	const bool hasBody = (env.flags & WeatherHasBody) != 0u;
 	float4 material = float4(-5., 0., -1450., 0.);
 	if (hasBody)
-		material = SampleCumulusMaterial(uv, z, CumulusPreciseView, CumulusPreciseView);
+		material = SampleCumulusMaterial(uv, z, CumulusPreciseView);
 	// An empty parcel can only be filled by the shallow inlet below.
 	[branch] if (material.y <= 0. && ((hasBody && z >= CumulusInletHeight) || column.x <= 0. || z <= 0.)) return float2(0., -1.);
 
@@ -675,6 +708,10 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 		material = lerp(material, inlet, inletBlend);
 	}
 	const float compact = material.w;
+	// Use the local parcel rather than the parent midpoint for the filter.
+	// Crossing a march boundary must not change the droplet spectrum.
+	if (CumulusPreciseView && wispFootprint.x > 0.)
+		detailMip = lerp(detailMip, min(detailMip, wispFootprint.y), CumulusWispWeight(z, compact, wispFootprint.x));
 	float surface = material.z;
 	// The coarse probe and the ray sample must admit the same outer envelope.
 	const float shell = skipNoise ? 0. : CumulusCrownShell(material, z);
@@ -693,7 +730,7 @@ float2 SampleWeatherColumnLayer(float4 column, float depth, float3 position, flo
 		return float2(1., 1.);
 
 	const float h = saturate(z / max(120., depth));
-	const float development = smoothstep(.006, .12, compact);
+	const float development = CumulusLobeWeight(compact);
 	float crest = 0.;
 	float displacement = 0.;
 	float waterDetail = 0.;

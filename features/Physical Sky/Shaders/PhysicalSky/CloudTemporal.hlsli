@@ -1,41 +1,6 @@
 #ifndef PHYSICAL_SKY_CLOUD_TEMPORAL_HLSLI
 #define PHYSICAL_SKY_CLOUD_TEMPORAL_HLSLI
 
-uint2 CloudPhaseOffset(uint frameIndex)
-{
-	static const uint order[16] = { 0u, 10u, 2u, 8u, 5u, 15u, 7u, 13u, 1u, 11u, 3u, 9u, 4u, 14u, 6u, 12u };
-	const uint phase = order[frameIndex & 15u];
-	return uint2(phase & 3u, phase >> 2u);
-}
-
-uint2 CloudPhaseOffset()
-{
-	return CloudPhaseOffset(VolumetricCloudBuffer[0].cloudFrameIndex);
-}
-
-static const uint CloudTraceScale = 1u;
-static const uint CloudTraceStride = 4u * CloudTraceScale;
-
-uint2 CloudTracePixel(uint2 tid)
-{
-	return min(tid * CloudTraceStride + CloudPhaseOffset(), uint2(VolumetricCloudBuffer[0].activeFrameDim) - 1u);
-}
-
-float2 CloudScreenUv(uint2 pixel)
-{
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	return FrameBuffer::GetDynamicResolutionUnadjustedScreenPosition((pixel + 0.5) * info.rcpFrameDim);
-}
-
-float3 CloudScreenRay(uint2 pixel)
-{
-	const float2 uv = CloudScreenUv(pixel);
-	const float4 position = mul(FrameBuffer::CameraViewProjInverse, float4(uv * float2(2, -2) + float2(-1, 1), 1, 1));
-	return normalize(position.xyz / position.w);
-}
-
-#include "PhysicalSky/CloudDispatch.hlsli"
-
 float CloudSceneDeviceDepth(uint2 pixel, uint footprint)
 {
 	const uint2 origin = (pixel / footprint) * footprint;
@@ -324,146 +289,17 @@ void ResolveCloudHistoryVisibility(inout CloudTemporalSample history, CloudTempo
 	history.lightning = lerp(current.lightning, history.lightning, historyWeight);
 }
 
-#ifdef CLOUD_MAIN_DISPATCH
-cbuffer CloudDispatch : register(b3) { uint4 StormScreenRect; };
-#endif
-
-#if defined(CLOUD_MAIN_DISPATCH) && defined(SINGLE_CLOUD_STORM)
-#	define CLOUD_MAIN_THREADS 16, 8, 1
-#elif defined(CLOUD_MAIN_DISPATCH) && defined(VOLCANIC_STORMS_ONLY)
-#	define CLOUD_MAIN_THREADS 16, 4, 1
-#else
-#	define CLOUD_MAIN_THREADS 8, 8, 1
-#endif
-#if defined(WEATHER_CUMULUS_QUALITY)
-[numthreads(8, 4, 1)]
-#elif defined(WEATHER_VIEW_GUIDED)
-[numthreads(16, 8, 1)]
-#else
-[numthreads(CLOUD_MAIN_THREADS)]
-#endif
-	void main(uint2 tid : SV_DispatchThreadID) {
-#ifdef CLOUD_MAIN_DISPATCH
-#	if defined(NO_CLOUD_STORMS) && !defined(CLOUD_VOXELS)
-		[branch] if (all(tid >= StormScreenRect.xy) && all(tid < StormScreenRect.zw))
-		{
-			if (TexStormTiles[tid / 8u] != 0u)
-				return;
-		}
-#	else
-		tid += StormScreenRect.xy;
-		if (any(tid >= StormScreenRect.zw) || TexStormTiles[tid / 8u] == 0u)
-			return;
-#	endif
-#endif
-		const VolumetricCloudData info = VolumetricCloudBuffer[0];
-		if (any(tid >= uint2(info.lowFrameDim)))
-			return;
-		const uint2 pixel = CloudTracePixel(tid);
-		const float3 ray = CloudScreenRay(pixel);
-		// This ray belongs to the checkerboard phase pixel, not the farthest
-		// surface in its 4x4 tile. A sky neighbour must not expose clouds behind terrain.
-		const float deviceDepth = TexDepth[pixel];
-		const float linearDepth = SharedData::GetScreenDepth(deviceDepth);
-		const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 :
-		                                                        linearDepth / max(abs(mul(FrameBuffer::CameraView, float4(ray, 0)).z), 1e-6);
-		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-		const VolumetricCloudResult result = RenderVolumetricCloudRay(ray, eye, sceneDistance, 0.0, 0.0, float2(0.0, 1.0), tid);
-		RWTexTr[tid] = result.transmittance.x;
-		// The upper composition pass restores opacity after consuming the cirrus prefix.
-		const float opacity = 1.0 - result.transmittance.x;
-		RWTexLum[tid] = float4(min(result.lum, 65504.0), result.layerPrefix < 0.0 ? result.layerPrefix : opacity);
-		RWStormMotion[tid] = result.stormMotion;
-		RWTexAux[tid] = float4(EncodeCloudDepth(result.cloud_depth), EncodeCloudDepth(linearDepth), result.motionMetadata * (1.0 - result.transmittance.x));
-		RWLightningMask[tid] = min(result.lightning, 65504.0);
-	}
-
-void StoreUpperCloudPixel(VolumetricCloudResult upper, uint2 tid)
-{
-	float transmission = TexVolLowTr[tid];
-	float4 color = TexVolLowLum[tid], metadata = TexVolLowAux[tid], motion = TexVolLowStormMotion[tid];
-	float2 lightning = TexLightningTrace[tid];
-	CompositeUpperCloud(upper, transmission, color, metadata, motion, lightning);
-	// With no storms or local volumes the only independent motion is
-	// middle-cloud wind. Carry its visible opacity in the spare height
-	// channel so the clear reproject pass can keep t58 unbound.
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	if (info.middleLayer.z > 0.0 && info.stormCount == 0u && info.voxelCount == 0u)
-		metadata.w = motion.w;
-	RWTexTr[tid] = transmission;
-	RWTexLum[tid] = color;
-	RWTexAux[tid] = metadata;
-	RWStormMotion[tid] = motion;
-	RWLightningMask[tid] = lightning;
-}
-
-void RenderUpperViewPixel(uint2 tid)
-{
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	if (any(tid >= uint2(info.lowFrameDim)))
-		return;
-	const uint2 pixel = CloudTracePixel(tid);
-	const float3 direction = CloudScreenRay(pixel);
-	const float deviceDepth = TexDepth[pixel];
-	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 : SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
-	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-	// The checkerboard already moves the view ray. Keep the integration
-	// deterministic and derive the pixel footprint at display resolution.
-	const float2 pixelFootprint = 2.0 / max(abs(float2(FrameBuffer::CameraProj[0][0], FrameBuffer::CameraProj[1][1])) * info.activeFrameDim, 1.0);
-	const VolumetricCloudResult upper = RenderUpperCloudRay(direction, eye, sceneDistance, DecodeCloudDepth(TexVolLowAux[tid].x), max(pixelFootprint.x, pixelFootprint.y));
-	StoreUpperCloudPixel(upper, tid);
-}
-
-[numthreads(8, 8, 1)] void renderUpperView(uint2 tid : SV_DispatchThreadID) {
-	RenderUpperViewPixel(tid);
-}
-
-Texture2D<uint> TexUpperTiles : register(t87);
-RWTexture2D<uint> RWUpperTiles : register(u4);
-groupshared uint UpperTileActive;
-
-[numthreads(8, 8, 1)] void classifyUpperTiles(uint2 tid : SV_DispatchThreadID, uint2 group : SV_GroupID, uint lane : SV_GroupIndex) {
-	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	if (lane == 0u)
-		UpperTileActive = 0u;
-	GroupMemoryBarrierWithGroupSync();
-	const bool valid = all(tid < uint2(info.lowFrameDim));
-	if (valid) {
-		const uint2 pixel = CloudTracePixel(tid);
-		const float3 direction = CloudScreenRay(pixel);
-		const float deviceDepth = TexDepth[pixel];
-		const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? 0.0 : SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(direction, 0)).z), 1e-6);
-		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
-		const float first = UpperCloudFirstDistance(eye, direction, sceneDistance);
-		if (first < 1e30 && (TexVolLowTr[tid] > 0.0 || !UpperCloudOccluded(first, TexVolLowAux[tid].x)))
-			InterlockedOr(UpperTileActive, 1u);
-	}
-	GroupMemoryBarrierWithGroupSync();
-	if (lane == 0u)
-		RWUpperTiles[group] = UpperTileActive;
-	if (valid && UpperTileActive == 0u) {
-		VolumetricCloudResult empty = (VolumetricCloudResult)0;
-		empty.transmittance = 1.0;
-		empty.cloud_depth = info.rayMarchRange;
-		StoreUpperCloudPixel(empty, tid);
-	}
-}
-
-	[numthreads(8, 8, 1)] void renderUpperTiles(uint2 tid : SV_DispatchThreadID, uint2 group : SV_GroupID)
-{
-	// Uniform group branch keeps visibility bookkeeping out of the long march.
-	if (TexUpperTiles[group] != 0u)
-		RenderUpperViewPixel(tid);
-}
-
 [numthreads(8, 8, 1)] void reproject(uint2 pixel : SV_DispatchThreadID) {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (any(pixel >= uint2(info.activeFrameDim)))
 		return;
 	const float2 uv = CloudScreenUv(pixel);
-	const float sceneDepth = EncodeCloudDepth(SharedData::GetScreenDepth(CloudSceneDeviceDepth(pixel, 1u)));
-	const uint2 tracePixel = pixel >> (CloudTraceScale + 1u);
-	const float2 currentPosition = (float2(pixel) - CloudPhaseOffset() * CloudTraceScale) * (CloudTraceScale == 1u ? 0.25 : 0.125);
+	const float deviceDepth = CloudSceneDeviceDepth(pixel, 1u);
+	const float sceneDepth = EncodeCloudDepth(SharedData::GetScreenDepth(deviceDepth));
+	const uint stride = CloudTraceStride();
+	const float inverseStride = rcp(float(stride));
+	const uint2 tracePixel = uint2((float2(pixel) + 0.5) * inverseStride);
+	const float2 currentPosition = (float2(pixel) - CloudTraceOffset(stride)) * inverseStride;
 	const int2 traceMaximum = int2(info.lowFrameDim) - 1;
 	CloudTemporalSample current;
 	float2 currentDepthRange;
@@ -559,8 +395,11 @@ groupshared uint UpperTileActive;
 		result = ReconstructCloud(TexVolHistoryTr, TexVolHistoryLum, TexVolHistoryAux, TexLightningHistory,
 			previousUv * info.previousFrameDim - 0.5, int2(info.previousFrameDim) - 1, false);
 		const float3 historyPosition = RebaseCloudHistoryDepth(result, ray, previousPosition, cameraDelta);
-		const bool tracedPhase = all(((pixel >> (CloudTraceScale - 1u)) & 3u) == CloudPhaseOffset());
-		const bool traced = tracedPhase && (CloudTraceScale == 1u || abs(TexVolLowAux[tracePixel].y - sceneDepth) <= 0.064);
+		// Assign every display pixel to exactly one of the 16 phase bins,
+		// including when a trace cell spans an odd number of pixels.
+		const uint2 phase = uint2((float2(pixel - tracePixel * stride) * 4.0 + 2.0) * inverseStride);
+		const bool tracedPhase = all(phase == CloudPhaseOffset());
+		const bool traced = tracedPhase && (stride == 4u || abs(TexVolLowAux[tracePixel].y - sceneDepth) <= 0.064);
 		// The traced phase supplies its own current surface sample. The
 		// background-depth rejection only governs the other checkerboard phases.
 		useHistory = traced || abs(sceneDepth - result.metadata.y) <= 0.064;
@@ -645,8 +484,17 @@ groupshared uint UpperTileActive;
 #endif
 		}
 	}
+	// The disc can expose old transmission even on untraced phases.
+	// A nonzero subnormal is a valid beam, so bound it by the current
+	// footprint rather than treating partially transparent smoke as opaque.
+	[branch] if (useHistory && currentValid && result.transmittance > current.transmittance &&
+				 CloudSolarReconstructionRay(ray, info))
+	{
+		const float4 beam = TexVolLowTr.GatherRed(TransmittanceSampler, traceUv);
+		result.transmittance = min(result.transmittance, max(max(beam.x, beam.y), max(beam.z, beam.w)));
+	}
 	// A coarse ray can see around terrain that covers this output pixel.
-	if (CloudTraceScale > 1u && result.color.a > 0.0 && result.metadata.x * viewCosine > sceneDepth + 0.064) {
+	if (stride > 4u && deviceDepth < 1.0 - 1e-6 && result.color.a > 0.0 && result.metadata.x * viewCosine > sceneDepth + 0.064) {
 		result = (CloudTemporalSample)0;
 		result.transmittance = 1.0;
 		result.metadata.y = sceneDepth;
@@ -664,33 +512,6 @@ groupshared uint UpperTileActive;
 #ifndef CLOUD_REPROJECT_NO_TRANSIENTS
 	RWLightningMask[pixel] = Lightning::ResolveMasks(result.lightning, currentValid ? current.lightning : float2(0, 0));
 #endif
-}
-
-float3 CloudCubeDirection(float2 pixel, uint face, uint size)
-{
-	const float2 uv = (pixel + 0.5) / size * float2(2, -2) + float2(-1, 1);
-	float3 direction;
-	switch (face) {
-	case 0:
-		direction = float3(1, uv.y, -uv.x);
-		break;
-	case 1:
-		direction = float3(-1, uv.y, uv.x);
-		break;
-	case 2:
-		direction = float3(uv.x, 1, -uv.y);
-		break;
-	case 3:
-		direction = float3(uv.x, -1, uv.y);
-		break;
-	case 4:
-		direction = float3(uv.x, uv.y, 1);
-		break;
-	default:
-		direction = float3(-uv.x, uv.y, -1);
-		break;
-	}
-	return normalize(direction);
 }
 
 CloudTemporalSample ReconstructCloudCube(TextureCube<float> transmittance, TextureCube<float4> color, TextureCube<float4> depth, TextureCube<float2> mask,
@@ -767,8 +588,6 @@ float2 CloudCubePosition(float3 direction, uint face)
 	position *= (depth >= 0.0 ? 1.0 : -1.0) / max(abs(depth), 1e-6);
 	return position * float2(0.5, -0.5) + 0.5;
 }
-
-#include "PhysicalSky/CloudReflection.hlsli"
 
 [numthreads(8, 8, 1)] void reprojectCubemap(uint3 tid : SV_DispatchThreadID) {
 	uint3 dims;

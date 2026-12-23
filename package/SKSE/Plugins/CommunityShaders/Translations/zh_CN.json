@@ -2363,7 +2363,7 @@
     "feature.physical_sky.storm_core_asset": "核心 NDF 目录（相对于实例，可选）",
     "feature.physical_sky.storm_core_height": "核心在 NDF 跨度中的高度",
     "feature.physical_sky.storm_density": "风暴密度",
-    "feature.physical_sky.storm_description": "世界空间中的独立风暴实例，由超级单体背部模板、中气旋 NDF 和分环旋转噪声组成。每个实例单独配置放置位置和替换引用。",
+    "feature.physical_sky.storm_description": "超级单体有旋转的上升气流，云砧随风切变向下风侧伸展。火山烟柱从固定喷口升起，顺风扩散。每个实例归属一个世界空间。",
     "feature.physical_sky.storm_emission": "风暴自发光",
     "feature.physical_sky.storm_emission_height": "发光高度比例",
     "feature.physical_sky.storm_enabled": "启用风暴",

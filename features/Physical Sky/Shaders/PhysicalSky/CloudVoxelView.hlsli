@@ -125,8 +125,7 @@ void StoreVoxelCloudSample(uint2 tid, float3 voxelRadiance, float voxelTransmiss
 #	endif
 					source += opacity * Lightning::ActiveMask(Lightning::CloudMask(position + float3(0, 0, info.bottomZ), context.ndf.height_fraction, context.ndf.dimension_profile)) * Lightning::Color();
 					if (info.ambientStrength > 0.0) {
-						const float2 material = CloudMaterialAmbient(context.ndf);
-						source += opacity * material.y * info.ambientStrength * info.cloudLightingScale *
+						source += opacity * CloudAmbientPhase.y * info.ambientStrength * info.cloudLightingScale *
 						          CloudAmbientLight::SkySource(position);
 					}
 					const ViewAtmosphere::Medium perspective = SampleCloudAerialPerspective(air, distance + step * 0.5);

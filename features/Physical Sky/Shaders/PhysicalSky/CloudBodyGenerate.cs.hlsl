@@ -106,7 +106,10 @@ void SeedThermals(uint2 block)
 	const float power = (1. - .46 * exposed) * reserve * strength * (.36 + .53 * vigour);
 	// The last quarter of the strip holds effective lift and its weight.
 	// All three generations share this support, including between pulses.
-	NextAir[ThermalSupportOrigin + block] = float4(reserve * strength * strength, strength, 0., 0.);
+	// Store a horizontal growth direction with the support. It belongs to
+	// the world-space feeder and survives a scroll of the weather window.
+	const float angle = 6.2831853 * seed.x;
+	NextAir[ThermalSupportOrigin + block] = float4(reserve * strength * strength, strength, cos(angle), sin(angle));
 	// A train of pulses shares the wet root and a lateral drift. Stagger
 	// the launches slightly so neighbouring shoulders can catch up.
 	const float clock = .25 * ThermalPhase() + seed.w;
@@ -319,35 +322,72 @@ float4 ReadFront(int3 p)
 	return Previous.Load(int3(tile + clamp(p.xy, 0, int(Width) - 1), 0));
 }
 
-// Every spherical cap has the same second derivative. This lets
-// SampleCumulusMaterial undo the chord error of trilinear filtering.
+// Use the same quadratic coefficient for every cap so the chord
+// correction in SampleCumulusMaterial also applies to the smaller heads.
+float ThermalCap(float2 plane, float below, float radius)
+{
+	return radius * radius - dot(plane, plane) - below * below;
+}
+
+float ThermalPlume(float2 delta, float height, float4 head, float2 axis)
+{
+	const float r = head.w;
+	const float below = head.z - height - r;
+	const float2 plane = delta - head.xy;
+	const float cap = ThermalCap(plane, below, r);
+	const float split = smoothstep(380., 700., r) * smoothstep(970., 2090., head.z);
+
+	// A single wake carries the three heads. Flare the upper stem as
+	// the heads spread apart and taper it back towards the feeder.
+	const float2 trailing = delta - .34 * head.xy;
+	const float depth = below - lerp(.86, .68, split) * r;
+	const float stretch = depth * (depth > 0. ? .193 : .90);
+	const float width = r * (lerp(.74, .81, split) - .12 * saturate((820. - r) * .003));
+	const float wake = ThermalCap(trailing, stretch, width);
+	const float single = max(cap, wake);
+	if (split <= 0.)
+		return single;
+
+	// Keep the leading apex at head.z. The second head trails by .26 r
+	// and the third grows out of the shoulder on a perpendicular axis.
+	const float2 across = float2(-axis.y, axis.x);
+	const float span = min(770., r);
+	const float lead = ThermalCap(plane - span * .60 * axis, below - .33 * r, .67 * r);
+	const float second = ThermalCap(plane + span * (.60 * axis + .25 * across), below - .05 * r, .69 * r);
+	const float side = ThermalCap(plane + span * (.72 * across - .18 * axis), below + .36 * r, .75 * r);
+	const float crown = max(lead, max(second, side));
+
+	// The opposite shoulder joins the stem below the saddle. Its short
+	// upper half leaves the gap between the ascending tips open.
+	const float2 stem = trailing + axis * (.23 * clamp(below, 0., r));
+	const float2 shoulder = trailing + span * (.36 * axis - .66 * across);
+	const float drop = below - 1.39 * r;
+	const float flank = ThermalCap(shoulder, drop * (drop > 0. ? .62 : .79), .96 * r);
+	const float root = max(flank, ThermalCap(stem, stretch, width));
+	return lerp(single, max(crown, root), split);
+}
+
 float ThermalSurface(float3 p, uint2 xy)
 {
 	const float2 cell = SpanMeters / OutputWidth;
 	const int2 block = int2(xy / 4u);
 	const float2 local = ((xy % 4u) - 1.5) * cell;
 	float field = -1200.;
-	[unroll] for (int y = -1; y <= 1; ++y)
-		[unroll] for (int x = -1; x <= 1; ++x)
+	// Only unroll the three pulses sharing a feeder.
+	[loop] for (int y = -1; y <= 1; ++y)
+		[loop] for (int x = -1; x <= 1; ++x)
 	{
 		const int2 site = block + int2(x, y);
 		const float2 delta = local - float2(x, y) * 4. * cell;
+		const int2 source = clamp(site, 0, int(ThermalWidth - 1u));
+		float2 axis = Feeders.Load(int3(int2(ThermalSupportOrigin) + source, 0)).zw;
 		[unroll] for (uint i = 0; i < ThermalGenerations; ++i)
 		{
-			const float4 head = Feeders.Load(int3(int2(Width, i * ThermalWidth) + clamp(site, 0, int(ThermalWidth - 1u)), 0));
-			const float r = head.w * (all(uint2(site) < ThermalWidth) ? 1. : 0.);
-			const float below = head.z - p.z - r;
-			const float2 plane = delta - head.xy;
-			const float cap = r * r - dot(plane, plane) - below * below;
-			// A finite wake trails toward the inlet. Shorten the upper half
-			// so an inclined wake cannot protrude through its own cap.
-			const float2 trailing = delta - .34 * head.xy;
-			const float depth = below - .86 * r;
-			const float stretch = depth * (depth > 0. ? .193 : .90);
-			const float width = r * (.74 - .12 * saturate((820. - r) * .003));
-			const float wake = width * width - dot(trailing, trailing) - stretch * stretch;
-			const float plume = max(cap, wake) * (.5 / CumulusReferenceRadius);
-			field = max(field, lerp(-1050., plume, smoothstep(0., 495., r)));
+			const float4 head = Feeders.Load(int3(int2(Width, i * ThermalWidth) + source, 0));
+			const float plume = ThermalPlume(delta, p.z, head, axis) * (.5 / CumulusReferenceRadius);
+			const float weight = all(uint2(site) < ThermalWidth) ? smoothstep(0., 495., head.w) : 0.;
+			field = max(field, lerp(-1050., plume, weight));
+			axis = float2(-axis.y, axis.x);
 		}
 	}
 	return field;

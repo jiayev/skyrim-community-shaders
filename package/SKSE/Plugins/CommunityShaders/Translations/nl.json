@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Map kern-NDF (ten opzichte van instantie, optioneel)",
     "feature.physical_sky.storm_core_height": "Hoogte kern binnen NDF-bereik",
     "feature.physical_sky.storm_density": "Dichtheid storm",
-    "feature.physical_sky.storm_description": "Stormexemplaren in de wereld combineren een supercel-sjabloon voor de achterkant, een mesocycloon-NDF en roterende ruisbanden. Elk exemplaar heeft zijn eigen plaatsing en vervangingsverwijzing.",
+    "feature.physical_sky.storm_description": "Supercellen hebben een roterende stijgstroom en een aambeeld dat door windschering wordt uitgerekt. Vulkanische pluimen stijgen op uit een vaste krater en verspreiden zich met de wind mee. Elke instantie hoort bij één wereldruimte.",
     "feature.physical_sky.storm_emission": "Emissie storm",
     "feature.physical_sky.storm_emission_height": "Fractie van de stralingshoogte",
     "feature.physical_sky.storm_enabled": "Storm inschakelen",

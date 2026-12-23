@@ -118,7 +118,7 @@ void CloudStormManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceView* pattern, uint64_t noiseRevision,
 	const std::string& worldspace, bool enabled, const SceneBlend& selection, double time, float transitionSeconds)
 {
-	if (!enabled || !program || !generatorCb || !sampler || !pattern) {
+	if (!enabled || !program || !generatorCb || !sampler) {
 		active.clear();
 		activeIds.clear();
 		activation.clear();
@@ -208,12 +208,11 @@ void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceVie
 			if (!CloudWeatherManager::IsTexturePair(coreMaps))
 				continue;
 		}
-		// The reference core pattern is Perlin-Worley. Weather noise slots are editable and
-		// our default slot 2 is Perlin, so an authored storm must carry its own
-		// core pattern rather than inherit that slot's different morphology.
+		// An analytic cell can supply its own footprint noise. Map-driven
+		// cores and volcanic plumes do not require the weather noise field.
 		auto* corePattern = pattern;
 		const auto patternPath = std::filesystem::path(kStormsDirectory) / id / "Pattern.dds";
-		if (!coreMaps && std::filesystem::is_regular_file(patternPath)) {
+		if (instance.mode != "Volcanic" && !coreMaps && std::filesystem::is_regular_file(patternPath)) {
 			textures.EnsureLoaded(patternPath.string());
 			corePattern = textures.Query(patternPath.string());
 			if (!CloudWeatherManager::IsLinearTexture(corePattern, 1)) {
@@ -221,13 +220,19 @@ void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceVie
 				continue;
 			}
 		}
+		// Instance density is a multiplier. Keep extinction in inverse metres
+		// for the view, light, shadow and multiple scattering calibration paths.
+		const bool volcanic = instance.mode == "Volcanic";
+		if (!volcanic && !coreMaps && !corePattern)
+			continue;
+		const float peak = volcanic ? .12f : LowCloudSettings::defaultStormExtinction;
 		CloudStormData gpu;
 		gpu.centerRadiusStrength = { instance.center.x, instance.center.y, std::clamp(instance.radius, 1.f, 16000.f), std::clamp(instance.strength, 0.f, 1.f) };
 		gpu.altitudeMotion = { std::clamp(instance.altitude, -24000.f, 48000.f), std::clamp(instance.height, 1.f, 24000.f),
 			std::clamp(instance.rotation, -4.f, 4.f), std::clamp(instance.updraft, -80.f, 80.f) };
 		gpu.driftDensity = { instance.mode == "Volcanic" ? std::clamp(instance.topOffset.x, -16000.f, 16000.f) : 0.f,
 			instance.mode == "Volcanic" ? std::clamp(instance.topOffset.y, -16000.f, 16000.f) : 0.f,
-			std::clamp(instance.density, 0.f, 4.f), std::clamp(instance.albedo, 0.f, 0.9999f) };
+			peak * std::clamp(instance.density, 0.f, 4.f), std::clamp(instance.albedo, 0.f, 0.9999f) };
 		gpu.emission = { std::max(instance.emission.x, 0.f), std::max(instance.emission.y, 0.f), std::max(instance.emission.z, 0.f), std::clamp(instance.emissionHeight, 0.001f, 1.f) };
 		const float backSize = std::clamp(instance.backHalfSize, 1.f, 16000.f);
 		gpu.animation = { 0.f, 0.f, maps ? std::max(gpu.centerRadiusStrength.z, backSize) : gpu.centerRadiusStrength.z, backSize };
@@ -235,12 +240,16 @@ void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceVie
 		gpu.lifecycle.x = activation.at(id);
 		wind.push_back({ .baseOffset = { gpu.driftDensity.x, gpu.driftDensity.y },
 			.influence = instance.mode == "Volcanic" ? std::clamp(instance.windInfluence, 0.f, 2.f) : 0.f });
-		if (preserveMotion && instance.mode == "Volcanic") {
+		if (preserveMotion) {
 			const auto previous = std::ranges::lower_bound(previousIds, id);
 			if (previous != previousIds.end() && *previous == id) {
 				const auto index = static_cast<size_t>(previous - previousIds.begin());
 				wind.back() = previousWind[index];
 				gpu.parcels = previousStorms[index].parcels;
+				if (!volcanic) {
+					gpu.driftDensity.x = previousStorms[index].driftDensity.x;
+					gpu.driftDensity.y = previousStorms[index].driftDensity.y;
+				}
 				gpu.plumeLower = previousStorms[index].plumeLower;
 				gpu.plumeUpper = previousStorms[index].plumeUpper;
 			}
@@ -262,11 +271,12 @@ void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceVie
 			if (!texture.empty())
 				replacementTextures.push_back(texture);
 		altitude.x = std::min(altitude.x, gpu.altitudeMotion.x);
-		altitude.y = std::max(altitude.y, gpu.altitudeMotion.x + gpu.altitudeMotion.y);
+		// The bent umbrella and its billows can rise past the nominal span.
+		const float ceiling = volcanic ? std::max(gpu.altitudeMotion.y, .79f * gpu.altitudeMotion.y + .58f * gpu.centerRadiusStrength.z + 200.f) : gpu.altitudeMotion.y;
+		altitude.y = std::max(altitude.y, gpu.altitudeMotion.x + ceiling);
 	}
 	nextKey.textureRevision = textures.revision;
 	key = std::move(nextKey);
-	lightingRevision = ~uint64_t(0);
 	if (active.empty()) {
 		altitude = {};
 		return;
@@ -343,10 +353,39 @@ void CloudStormManager::Update(TextureManager& textures, ID3D11ShaderResourceVie
 	data->Update(active.data(), active.size() * sizeof(CloudStormData));
 }
 
+void CloudStormManager::UpdateSupercell(CloudStormData& instance, WindState& motion, float2 lowWind, float2 highWind, double time)
+{
+	// In a frame moving with the inflow, integrate the relative upper wind
+	// over the ascent. Bound the tilt so the tower still feeds the anvil.
+	const bool initialize = motion.time < 0.0 || time < motion.time;
+	const float dt = initialize ? 0.f : static_cast<float>(time - motion.time);
+	const float radius = instance.centerRadiusStrength.z;
+	const float rise = std::max(std::abs(instance.altitudeMotion.w), 2.f);
+	const float2 shear = highWind - lowWind;
+	const float2 drift = shear * (.5f * instance.altitudeMotion.y / rise);
+	const float2 target = drift * (.55f * radius / (.55f * radius + drift.Length()));
+	const float2 previous{ instance.driftDensity.x, instance.driftDensity.y };
+	const float2 tilt = previous + (target - previous) * (initialize ? 1.f : -std::expm1(-dt / 20.f));
+	instance.driftDensity.x = tilt.x;
+	instance.driftDensity.y = tilt.y;
+
+	// Two rigid material frames. A rotating, rising tower sheds ice into
+	// the upper wind. Integrate offsets so changes in wind never reset phase.
+	auto& tower = instance.parcels[0];
+	auto& anvil = instance.parcels[1];
+	tower.sphere = { instance.centerRadiusStrength.x, instance.centerRadiusStrength.y, instance.altitudeMotion.x, radius };
+	anvil.sphere = tower.sphere;
+	const float halfAngle = -.5f * instance.altitudeMotion.z * std::min(.018f, 12.f / radius) * static_cast<float>(time);
+	tower.rotation = { 0.f, 0.f, std::sin(halfAngle), std::cos(halfAngle) };
+	tower.noiseOffset.z += instance.altitudeMotion.w * dt;
+	anvil.noiseOffset.x += highWind.x * dt;
+	anvil.noiseOffset.y += highWind.y * dt;
+	if (initialize)
+		motion.history = instance.parcels;
+}
+
 void CloudStormManager::UpdatePlume(CloudStormData& instance, WindState& motion, float2 lowWind, float2 highWind, float lowAltitude, float highAltitude, double time)
 {
-	if ((static_cast<uint32_t>(instance.generation.w) & 4u) == 0u)
-		return;
 	const bool initialize = motion.time < 0.0 || time < motion.time;
 	const float dt = initialize ? 0.f : static_cast<float>(time - motion.time);
 	const float span = instance.altitudeMotion.y, radius = instance.centerRadiusStrength.z;
@@ -356,8 +395,10 @@ void CloudStormManager::UpdatePlume(CloudStormData& instance, WindState& motion,
 		const float blend = std::clamp((z - lowAltitude) / std::max(highAltitude - lowAltitude, 1.f), 0.f, 1.f);
 		return (lowWind + (highWind - lowWind) * blend) * motion.influence;
 	};
-	constexpr float heights[] = { .05f, .22f, .41f, .63f, .79f, .79f, .76f, .72f };
-	constexpr float sizes[] = { .11f, .17f, .24f, .32f, .36f, .40f, .45f, .50f };
+	// Jet, entraining buoyant column, then lateral spreading and fallout
+	// about the neutral buoyancy level. The first section sits at the vent.
+	constexpr float heights[] = { 0.f, .18f, .39f, .61f, .79f, .79f, .765f, .72f };
+	constexpr float sizes[] = { .085f, .125f, .19f, .27f, .36f, .46f, .53f, .58f };
 	float2 target{}, horizontal{};
 	float age = 0.f;
 	instance.plumeLower = { FLT_MAX, FLT_MAX, FLT_MAX, 0.f };
@@ -384,7 +425,7 @@ void CloudStormManager::UpdatePlume(CloudStormData& instance, WindState& motion,
 			age += segmentTime;
 			vertical = (heights[i] - heights[i - 1]) * span / segmentTime;
 		}
-		const float manualBlend = heights[i] * heights[i];
+		const float manualBlend = i >= 4 ? 1.f : heights[i] * heights[i] / (.79f * .79f);
 		float2 centre = float2{ instance.centerRadiusStrength.x, instance.centerRadiusStrength.y } + target + motion.baseOffset * manualBlend;
 		if (i == 0)
 			centre = { instance.centerRadiusStrength.x, instance.centerRadiusStrength.y };
@@ -392,20 +433,22 @@ void CloudStormManager::UpdatePlume(CloudStormData& instance, WindState& motion,
 		const float blend = initialize ? 1.f : -std::expm1(-dt / responseTime);
 		if (!initialize)
 			centre = float2{ parcel.sphere.x, parcel.sphere.y } + (centre - float2{ parcel.sphere.x, parcel.sphere.y }) * blend;
-		// Bound each connected segment, not the whole plume. Long downwind
-		// transport remains possible without opening holes between the parcels.
+		// The GPU sweeps continuous segments. Limit horizontal travel only,
+		// so a tall, slender column can still bend in a crosswind.
 		if (i > 0) {
 			const auto& previous = instance.parcels[i - 1].sphere;
 			float2 delta = centre - float2{ previous.x, previous.y };
-			const float separation = .98f * (previous.w + r);
-			const float dz = z - previous.z;
-			const float limit = std::sqrt(std::max(separation * separation - dz * dz, 0.f));
+			const float limit = i < 5 ? std::max(z - previous.z, previous.w + r) : 1.5f * (previous.w + r);
 			const float length = delta.Length();
 			if (length > limit && length > 0.f)
 				centre = float2{ previous.x, previous.y } + delta * (limit / length);
 		}
 		parcel.sphere = { centre.x, centre.y, z, r };
-		const float dilution = i < 5 ? 1.f : std::pow(sizes[4] / sizes[i], 3.f) * std::exp(-1.5f * static_cast<float>(i - 4));
+		// Approximate conserved particle flux through the expanding section.
+		// At the umbrella, radial spread and fallout replace vertical transport.
+		const float areaRatio = sizes[0] * sizes[0] / (sizes[i] * sizes[i]);
+		const float dilution = i < 5 ? areaRatio * 1.6f * rise / vertical :
+		                               areaRatio * (1.6f / .81f) * std::exp(-.55f * static_cast<float>(i - 4));
 		parcel.flow = { horizontal.x, horizontal.y, vertical, dilution };
 		// Independently orient each local roll around the trajectory. Use rigid
 		// transforms only: neither bending nor downwind spread scales the noise.
@@ -459,7 +502,10 @@ void CloudStormManager::UpdateMotion(double time, double previousTime, float2 lo
 		auto& instance = active[index];
 		auto& motion = wind[index];
 		if (motion.time != time) {
-			UpdatePlume(instance, motion, lowWind, highWind, lowWindAltitude, highWindAltitude, time);
+			if ((static_cast<uint32_t>(instance.generation.w) & 4u) != 0u)
+				UpdatePlume(instance, motion, lowWind, highWind, lowWindAltitude, highWindAltitude, time);
+			else
+				UpdateSupercell(instance, motion, lowWind, highWind, time);
 			motion.time = time;
 		}
 		instance.animation.x = static_cast<float>(time);
@@ -511,7 +557,7 @@ bool CloudStormManager::Replaces(const RE::BSGeometry* geometry) const
 	return false;
 }
 
-std::array<uint32_t, 4> CloudStormManager::ScreenRect(float bottomZ, uint32_t width, uint32_t viewHeight, float2 weatherAltitude, float curvatureRadius) const
+std::array<uint32_t, 4> CloudStormManager::ScreenRect(float bottomZ, uint32_t width, uint32_t viewHeight) const
 {
 	if (REL::Module::IsVR())
 		return active.empty() ? std::array<uint32_t, 4>{} : std::array<uint32_t, 4>{ 0, 0, width, viewHeight };
@@ -519,24 +565,16 @@ std::array<uint32_t, 4> CloudStormManager::ScreenRect(float bottomZ, uint32_t wi
 	const auto matrix = globals::game::frameBufferCached.GetCameraViewProjUnjittered().Transpose();
 	float2 screenMin{ 1.f, 1.f }, screenMax{};
 	for (const auto& storm : active) {
-		// Include the longest local light probe, so an off-screen storm can still
-		// shadow a visible cloud. Distant lighting and reflections use the full path.
-		const float extent = storm.animation.z + 270.f;
+		// Only receivers inside the storm sample its local light. Shadow maps
+		// and reflections use their own bounds, independent of the view tiles.
+		const float extent = storm.animation.z;
 		float3 lower{ storm.centerRadiusStrength.x + std::min(storm.driftDensity.x, 0.f) - extent,
-			storm.centerRadiusStrength.y + std::min(storm.driftDensity.y, 0.f) - extent, storm.altitudeMotion.x - 270.f };
+			storm.centerRadiusStrength.y + std::min(storm.driftDensity.y, 0.f) - extent, storm.altitudeMotion.x };
 		float3 upper{ storm.centerRadiusStrength.x + std::max(storm.driftDensity.x, 0.f) + extent,
-			storm.centerRadiusStrength.y + std::max(storm.driftDensity.y, 0.f) + extent, storm.altitudeMotion.x + storm.altitudeMotion.y + 270.f };
+			storm.centerRadiusStrength.y + std::max(storm.driftDensity.y, 0.f) + extent, storm.altitudeMotion.x + storm.altitudeMotion.y };
 		if ((static_cast<uint32_t>(storm.generation.w) & 4u) != 0u) {
-			lower = { storm.plumeLower.x - 270.f, storm.plumeLower.y - 270.f, storm.plumeLower.z - 270.f };
-			upper = { storm.plumeUpper.x + 270.f, storm.plumeUpper.y + 270.f, storm.plumeUpper.z + 270.f };
-		} else {
-			// Match SupercellInfluenceBounds: NDF replacement includes the old
-			// weather layer, not just the new storm's visible height range.
-			const float farX = std::abs(storm.centerRadiusStrength.x - camera.x * 0.01428f) + extent;
-			const float farY = std::abs(storm.centerRadiusStrength.y - camera.y * 0.01428f) + extent;
-			const float curvature = (farX * farX + farY * farY) / (curvatureRadius * 0.01428f);
-			lower.z = std::min(lower.z, weatherAltitude.x * 0.01428f - curvature - 270.f);
-			upper.z = std::max(upper.z, weatherAltitude.y * 0.01428f + 270.f);
+			lower = { storm.plumeLower.x, storm.plumeLower.y, storm.plumeLower.z };
+			upper = { storm.plumeUpper.x, storm.plumeUpper.y, storm.plumeUpper.z };
 		}
 		uint32_t outside = 31u;
 		bool crossesEye = false;
@@ -670,7 +708,7 @@ void CloudStormManager::DrawSceneSettings(SceneBlend& selection)
 
 void CloudStormManager::DrawSettings()
 {
-	ImGui::TextWrapped("%s", T(TKEY("storm_description"), "World-placed storm instances combine a supercell back template, mesocyclone NDF and rotating noise bands. Each instance has its own placement and replacement reference."));
+	ImGui::TextWrapped("%s", T(TKEY("storm_description"), "Supercells have a rotating updraft and a wind-sheared anvil. Volcanic plumes rise from a fixed vent and spread downwind. Each instance belongs to one worldspace."));
 	ImGui::TextUnformatted(kStormsDirectory);
 	if (Util::Button(T(TKEY("storm_reload"), "Reload instances")))
 		LoadInstances();

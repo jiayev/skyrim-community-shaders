@@ -530,10 +530,14 @@ float WeatherFilteredSunDepth(float3 uvw, float3 center)
 	return WeatherDecodeSunColumn(tail);
 }
 
+float2 CloudSolarResponse(float depth, float albedo, float broad)
+{
+	return exp(-depth * float2(1.0, 1.0 - albedo * (1.0 - broad)));
+}
+
 float2 WeatherSolarResponse(float depth, VolumetricCloudData info)
 {
-	const float reduced = 1.0 - info.msAlbedo * (1.0 - info.lowCloudPhase.w);
-	return exp(-depth * float2(1.0, reduced));
+	return CloudSolarResponse(depth, info.msAlbedo, info.lowCloudPhase.w);
 }
 
 float2 WeatherFarDiskTransmission(float3 center, float3 handoff, float offset, float tailScale,

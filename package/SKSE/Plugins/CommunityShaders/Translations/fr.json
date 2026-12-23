@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Dossier NDF du noyau (relatif à l'instance, facultatif)",
     "feature.physical_sky.storm_core_height": "Hauteur du noyau dans la plage NDF",
     "feature.physical_sky.storm_density": "Densité de la tempête",
-    "feature.physical_sky.storm_description": "Les instances de tempête placées dans le monde combinent un gabarit d'arrière de supercellule, un NDF de mésocyclone et des bandes de bruit en rotation. Chaque instance a son propre placement et sa propre référence de remplacement.",
+    "feature.physical_sky.storm_description": "Les supercellules présentent un courant ascendant rotatif et une enclume étirée par le cisaillement du vent. Les panaches volcaniques montent depuis un évent fixe et s’étalent sous le vent. Chaque instance appartient à un seul espace de jeu.",
     "feature.physical_sky.storm_emission": "Émission de la tempête",
     "feature.physical_sky.storm_emission_height": "Fraction de hauteur d'émission",
     "feature.physical_sky.storm_enabled": "Activer la tempête",

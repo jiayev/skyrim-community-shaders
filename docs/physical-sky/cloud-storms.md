@@ -8,171 +8,258 @@ use **Save instance**. **New instance** creates a disabled instance;
 Physical Sky and do not occupy the preset browser. Each instance belongs to a
 worldspace. Several instances can be active in the same worldspace.
 
-## Supercell generation and sampling
+## Trying the two examples
 
-`StormNdf.cs.hlsl` follows the reference `ApplySupercell` and
-`SampleMesocycloneNdf` sequence. A rotated/mirrored back template first blends
-height, coverage and top/bottom type. The mesocyclone then supplies its own
-height, coverage, types and storm mask, with the original separate influence
-weights. The generated Height/Modeling pair caches the weather-independent
-terms of these operations. At sampling time the live weather NDF supplies the
-remaining terms; height clipping, vertical profile and erosion run once on the
-combined NDF. Height, top and bottom use the original 7/3/10 influence ramps.
-Coverage retains the back-template max/lerp expression, rather than taking a
-maximum of two evaluated densities. The back-template alpha and final storm
-mask remain separate signals. Height auxiliary survives replacement.
-Instance height limits are applied after composition, retaining the original
-weather range while it still contributes. No additional map or generation pass
-is needed.
+- **RedMountain** is enabled in `DLC2SolstheimWorld`. Check the vent against
+  the mountain, then change the low wind and watch the canopy turn gradually.
+- **Supercell** is disabled by default. Set its centre in Tamriel, enable it
+  in **Storm Instances**, and save. The example starts at the world origin.
+  You can also add it to **Supercell Storms** in a scene. Scene transitions
+  fade the cell's extinction and influence together. Volcanic instances
+  follow their own enable switch so that geometry replacement stays stable.
 
-The density path retains the five radial noise bands, their bend/speed/frequency
-ratios, radius jitter, outer weather transition, and the rising anvil's separate
-noise and exponent. The final storm mask controls the mirrored profile, crown
-coverage/type transition, reconstruction and base/top density response.
+Positions and sizes are in metres. Multiply Skyrim world X/Y by 0.01428 to
+get `center`. Subtract the atmosphere base from world Z before converting
+to `altitude`. The vertical scale is `height`. The two modes interpret
+`radius` differently.
 
-Adaptations to this renderer are world-anchored placement, metre-based height
-zero/span, volcanic wind bending, pause-aware time and motion, independent
-density/emission, and three-dimensional volcanic weather replacement.
-View, shadow, ambient-density and cubemap queries use the same density function.
-Generated NDFs are cached until instance parameters, resources or noise inputs
-change; ordinary wind motion does not regenerate them.
+## Supercell
 
-`mode` selects `Supercell` (the default, five radial bands and an anvil) or
-`Volcanic` (a rising, rotating eruption). Volcanic mode uses the same NDF/profile
-and erosion foundation, with isotropic, metre-space cellular billows throughout
-the plume. A dense Modeling interior keeps the eruption connected while erosion
-breaks up its surface. Its trajectory sections use locally advected and rotating
-rigid fields at a fixed noise scale. Samples blend across the transition;
-coordinates are never sheared or scaled by the extending NDF envelope.
-A continuous swept envelope connects the vent, column and downwind canopy.
-Local rigid motion preserves rounded billows independently of the envelope
-expansion and flattening. The existing shape texture's G channel comes from
-`AlligatorNoise.hlsli` through `CloudNoiseGenerate.cs.hlsl`. Volcanic sampling
-uses it at an isotropic 0.001 inverse-metre texture scale to displace the carrier
-in both directions, then applies the finer erosion. The carrier's 200 m halo
-only rejects empty space; it does not clip the resulting convex lobes. The
-nominal supercell ceiling fade is disabled for Volcanic, whose deformed envelope
-already supplies its ceiling. This reuses the same two texture reads and adds
-no per-ray Alligator neighbour search.
-Reprojection integrates storm displacement only where the
-storm actually contributes extinction; an average ray depth inside the storm
-bounds does not assign foreground or background weather clouds to the storm.
+The footprint radius sets the scale of the whole cell. The rotating tower
+occupies part of it. `coreHeight` sets the nominal cloud base as a fraction of
+the span, capped at 0.78 to leave room for the top. A local lowering forms
+the wall cloud. The rising tower feeds a spreading ice anvil and can overshoot
+it near the strongest lift. This follows the [NWS description of supercell
+structure](https://www.weather.gov/ama/supercell) and [overshooting
+tops](https://forecast.weather.gov/glossary.php?word=overshooting).
 
-Storms have an independent single-scattering `albedo` (0–0.9999), controlling
-sunlight, multiple scattering calibration and local ambient transport. Density
-scales extinction; view and sun extinction multipliers also apply. The Red
-Mountain and Supercell examples both use a density scale of 0.75.
+Set the high and low cloud velocities equal to see a nearly symmetric anvil.
+Increasing their difference tilts the tower and favours downwind spreading.
+The root stays at the instance centre. Increasing `updraft` speeds the
+rising material and reduces the time available for wind deflection.
+`rotation` sets the sign and speed of the rotating updraft. The upper wind
+carries the ice independently. This is a prescribed mature cell. It does
+not simulate a cold pool, generate precipitation or spawn tornadoes.
 
-Main-view rays skip gaps between weather and storm intervals. When all active
-instances are volcanic, main-view, reflection, shadow and ambient density passes
-use a specialized shader without the mesocyclone branches. The main view dispatches
-this shader only inside the projected storm bounds, including local lighting
-probe reach. Other pixels use a shader with storm sampling compiled out. When
-the bounds miss the view, only that ordinary-cloud dispatch runs. Reflections and shadows still include
-the storm. Opaque storm light probes stop only after both lighting transmission
-terms fall below exp(-12). This is not a claim of zero GPU cost: verify the
-in-game timings for absent, off-screen and visible storms separately.
+## Volcanic
 
-## Resource channels
+The radius sets the scale of the spreading plume. The vent radius is 8.5%
+of this value. `height` sets the scale of the rise. The neutral buoyancy
+level is prescribed at 79% of the span, and individual billows can rise past
+the nominal ceiling. `updraft` controls the rise speed in metres per second,
+with a minimum of 1. Use `rotation` to adjust the rolling of the billows.
 
-Each instance is a self-contained folder containing `Instance.json` and its DDS
-assets. `asset` and `coreAsset` resolve relative to that folder: `.` selects
-`Height.dds` and `Modeling.dds` beside the JSON; subfolders such as `Back` and
-`Core` keep distinct pairs together. Empty values retain their existing optional
-meaning. DDS validation remains unchanged.
+The jet entrains horizontal momentum from the wind as it expands.
+`windInfluence` scales this coupling and `topOffset` adds an XY offset in
+metres, reaching its full value at the umbrella. Red Mountain uses a wind
+influence of 1. Higher sections respond more slowly to wind changes.
+Mean particle concentration decreases with increasing flow area and varies
+inversely with rise speed. Dense rolling heads hold more ash than the
+cross-section average. The umbrella spreads laterally, thins and loses
+ash downwind. These approximations draw on the distinction between the
+buoyant column and umbrella in [volcanic plume modelling](https://www.usgs.gov/publications/inter-comparison-three-dimensional-models-volcanic-plumes).
+The separation of column, top and trail also follows the Laythe pyrocumulus
+example in EVE's StockVolumetricClouds. The model does not solve eruption
+thermodynamics or predict ash deposition.
 
-An optional linear, single-channel `Pattern.dds` beside `Instance.json` supplies
-the analytic mesocyclone's 2D turbulence input. The Supercell reference includes
-the reference Perlin-Worley pattern. Without this file, instances retain the
-shared weather noise slot 2 fallback; that editable slot is not guaranteed to be
-that Perlin-Worley input (the current default is Perlin). Authored `coreAsset`
-maps bypass the analytic mesocyclone and do not use this pattern.
+## Appearance and composition
 
-| Instance field         | Height RG                                            | Modeling RGB                           | Modeling A         |
-| ---------------------- | ---------------------------------------------------- | -------------------------------------- | ------------------ |
-| `asset` (back)         | Template heights, decoded as `RG - 0.5 + coreHeight` | Coverage / top type / bottom type      | Template influence |
-| `coreAsset` (optional) | Normalized core bottom / top                         | Core coverage / top type / bottom type | Core storm mask    |
+`density` multiplies reference extinction in inverse metres, 0.060 for a
+supercell and 0.12 at a volcanic vent. Both examples use 0.75. Tune this
+control first when migrating a custom instance. `albedo` controls the
+fraction of extinction that scatters light. `emission` supplies linear
+RGB radiance with an exponential falloff set by `emissionHeight` as a
+fraction of the height. View and sun extinction settings still apply.
 
-An empty `asset` omits the back. An empty `coreAsset` uses the analytic
-mesocyclone. A core asset provides the final NDF channels in its valid height
-footprint, replacing the analytic core and any back beneath it. In Supercell mode, authored core profiles taper at their finite height bounds.
-Volcanic maps instead use a broad height support, with the Modeling coverage and
-profile types defining the cloud surface before erosion, as in the back maps. Missing or invalid
-configured resources disable that instance.
+`strength` fades the instance and the amount of background it replaces.
+Overlaps are resolved in folder name order, with earlier names taking
+priority. Only material present at the sample can replace weather. Clouds
+below an anvil remain visible. Motion follows each material's contribution
+to extinction, and pausing freezes both advection and wind response.
 
-`center`, `radius`, `backHalfSize`, `altitude`, `height`, and `topOffset` use
-metres. `altitude` is relative to the worldspace atmosphere base; the core's
-actual foot follows its generated height, rather than necessarily starting at
-height zero. `coreHeight` is the normalized height used by the analytic core
-and the back template. `backRotation` is in degrees. `rotation` multiplies the
-original noise-band speeds; `updraft` is the anvil lift speed (Supercell), or the
-vent speed that scales the rise and crown outflow (Volcanic), in metres/second.
+The main view evaluates the ordinary weather image over the whole screen.
+Tiles and the screen rectangle only cull local work. Inside them the local
+march stops at the back of the instance bounds. It tracks local transmission
+`Ts` and the local opacity `As` visible through intervening weather separately.
+Given the weather transmission `Tw`, the remaining weather opacity is
+`clamp(1 - Tw Ts - As, 0, 1 - Tw)`. A ray without local opacity copies
+the original weather sample exactly.
 
-`topOffset` and `windInfluence` apply only to Volcanic instances. Supercell
-samples its Height and Modeling at the same undeformed instance coordinates;
-the weather-driven height shear and upstream shape blending do not apply.
-Its rotating noise bands, anvil updraft and horizontal noise advection remain active.
+When a local volume is visible, the full weather pass records a split
+distance 30% into the nearest padded interval for rays with weather
+on both sides. It stores the float bits in the R32_UINT scratch texture
+later reused for upper-cloud tiles. A second dispatch of the same shader
+rejects rays without a positive split and integrates the rest up to that
+distance. This keeps FXC from inlining the entire weather march twice.
+Without a visible local volume, weather uses one dispatch and skips the
+scratch texture. The foreground colour and opacity go in the unused
+motion target. The local pass multiplies the weather image by `Ts` and
+uses the foreground colour per unit opacity for the remaining visible water.
+If the two marches disagree substantially on foreground opacity, the
+estimate blends back to the whole column. A single split cannot resolve
+several interleaved storms. The local pass restores the motion target
+before reprojection.
+The pass reuses the voxel and upper-cloud composition targets before
+temporal reconstruction.
 
-### Replacement of ordinary tropo clouds
+The CPU and shaders must agree on the weather pass in b3 and the scratch
+texture in u4. Deploy them together. The five reconstruction variants use
+`CLOUD_REPROJECT`. Their code lives in `CloudTemporal.hlsli` so editing
+history reconstruction leaves the main-view shader cache entries valid.
 
-Supercell modifies the weather NDF before vertical clipping and erosion. Full
-replacement removes the old weather profile even above or below the new cloud;
-partial influence blends its height, coverage and profile types. Supercell
-instances are applied in reverse name order so earlier names have priority.
-The CPU screen rectangle, GPU tile classification and ray interval include both
-the storm and curved weather height ranges, so excluded ordinary clouds cannot
-reappear through the storm-free dispatch.
+## Lighting and path-tracing calibration
 
-Volcanic instances instead replace weather within their swept three-dimensional
-carrier. This follows the bent column and outflow rather than clearing the whole
-vertical footprint underneath the canopy. Erosion and dilution do not restore
-weather inside the carrier. Protruding lobes extend replacement outside it;
-the replacement mask does not clip or flatten those lobes.
+The local view and cubemap integrate the mixed material with `EvaluateCloudSolarInterval`. The native beam and the reduced
+forward-scattered beam have separate optical depths. The narrow-lobe LUT
+uses the weather albedo. Accumulating scattering optical depth along the
+view and rescaling the LUT distance preserves the expected collision count
+when the ray enters absorbing ash. Sky light uses the weather transport
+field and native view opacity. The authored voxel pass retains its own
+finite-slab calibration.
 
-Volcanic instances blend extinction and shadow density in name order over the
-combined Supercell/weather field. Full volcanic replacement skips that field.
-Albedo, ambient transport and temporal ownership follow extinction contributions;
-the dominant storm supplies scattering calibration and emission. Volcanic-only
-shaders compile out Supercell NDF composition.
+Weather, local volumes and the upper layers share one 4 × 4 screen grid.
+Both presets visit all 16 pixels in a cell over a cycle. At 3840 × 2160
+the main view traces 960 × 540 rays per frame. Each ray updates its own
+phase pixel directly. The remaining phases reproject history, with
+visibility clipping on the standard reconstruction path.
+The output and history remain at render resolution.
 
-### Wind bending and downwind outflow (Volcanic)
+The volcanic view takes 8 m steps at the visible front. Only the first
+interval varies with screen position, between 47% and 97% of a step.
+Below 36% transmission the step grows continuously to 40 m. Local
+shading stops at 0.1% transmission. Rays covering the solar disc and
+its reconstruction footprint continue integrating extinction until
+the beam rounds to zero in R16_FLOAT or leaves the volume. Outside
+the disc, the extinction cutoff also accounts for HDR weather behind
+the ash. A bright forward-scattering halo needs more attenuation than
+a dark background at the same transmission. The local
+and weather transmissions multiply directly. Near the disc, reprojection
+caps history at the largest transmission in the current 2 × 2 footprint.
+A dry probe can skip up to 48 m.
+If the next probe encounters the ash margin or
+nonzero extinction, the march returns to the start of the gap before
+integrating light. Small isolated features between dry probes can still
+be missed.
 
-`windInfluence` defaults to zero for existing instances; Red Mountain uses 1.
-`topOffset` remains an additional manual offset. Eight centre/radius nodes
-define a continuous swept envelope: five along the rising column and three along the downwind
-outflow. The shape joins adjacent nodes rather than taking a union of balls. The vent stays anchored. Every subsequent section responds to wind,
-including the lower column; there is no 45%-height dead zone or whole-plume
-one-radius displacement limit.
+The local view resolves lit receivers out to 540 m with six probes
+in volcanic-only scenes and nine in mixed scenes.
+It adds the difference between the weather columns at the two endpoints
+to the local optical depth. This keeps the probe loop independent of the
+cost of sampling the weather field. Cubemap rays retain distance-dependent
+probe counts and sample the mixed medium. For normalized index `u`,
+ash receivers in the main view use the distance fraction
+`u² (1.1 − 0.1 u)`. Other local receivers use `u² (0.45 + 0.55 u)`.
 
-The CPU integrates horizontal momentum entrainment along each rising section,
-with response time proportional to section radius / updraft. Wind interpolates
-between low-cloud and cirrus altitudes. Rise speed decreases along the column;
-the upper outflow travels with the wind and slowly descends. Weather changes
-relax each section toward its new position. Adjacent-section separation is
-bounded to preserve connected support even in a strong wind. These are analytic
-artistic approximations motivated by
-[wind-bent plume models](https://agupubs.onlinelibrary.wiley.com/doi/10.1029/2012JB009592),
-not a thermodynamic eruption simulation or a fit to measured eruption data.
+A plume front can cross a whole solar interval between probes. Averaging
+the two clipped densities would assign half of that interval to the ash
+regardless of the crossing position. The probes use the receiver's noise
+level and keep the signed ramp coordinate `x`, where 0 and 1 bound the
+transition. For `t = saturate(x)`, the primitive of the cubic coverage
+is `F(x) = t³ (1 − t/2) + max(x − 1, 0)`. A linear change in `x` gives mean
+coverage `(F(b) − F(a)) / (b − a)`. Estimate the fully occupied extinction
+at the midpoint of the covered fraction. Use trapezoidal integration for
+nearly equal coordinates, unmatched endpoints, overlapping instances
+and supercells.
 
-Local noise moves along the trajectory and rolls around independently oriented
-axes. The CPU integrates unit quaternions and translation offsets. A sample
-blends at most two adjacent rigid noise fields, always at an isotropic metre
-scale. It never bends or stretches the noise coordinates with the column.
-Previous main-view transforms recover each field's motion for reprojection.
-Pausing stops both trajectory response and noise transport.
+The same optical depth supplies both beam transmissions and the local
+estimate of broad incoming light.
+The latter replaces the weather field in proportion to local extinction.
+A fully local sample skips the broad solar transport lookup. No per-instance light
+volume or calibration texture is required.
 
-The downwind sections widen horizontally and flatten vertically. Their
-concentration falls with radius cubed and age, and their profile becomes
-progressively more eroded. Dilution changes plume density without restoring ordinary clouds inside it. The dense
-rising column retains its density. Authored Modeling travels with the local
-section, so the old fixed Height footprint cannot slice off displaced billows.
-The continuous swept support supplies the eruption's height boundaries;
-Supercell retains its original Height/Modeling evaluation.
+For the local estimate let `w` be single-scattering albedo, `m` the
+view/light cosine, `t` the measured solar depth and `h` the local
+extinction times the MS boundary width, saturated to [0, 1]. The extra
+incident radiance per unit of incident solar irradiance is
 
-CPU screen bounds and ambient support enclose the current trajectory. View rays
-intersect finite segment bounds and skip gaps when no ordinary weather
-occupies them. This adds neither noise fetches nor light-march steps; a larger
-visible footprint still needs GPU time and must be measured in-game.
+```text
+a = saturate((1 - w - 0.001) / 0.179)
+w h (A + B max(0, m + 0.3)^2) exp(-(0.07 + 1 - w - 0.05 a) t) / (4 pi)
+```
+
+The fit interpolates (A, B) from (0.961, 1.942) for water to
+(0.241, 1.180) for ash using the absorption fraction `a` above. The local sky weight is `w / (1 + 15 (1 - w) h)`.
+These corrections depend on material properties. Both shapes retain
+the same droplet phase model. The fit estimates missing light locally
+and cannot exchange radiance between distant lobes.
+
+### Reference and error
+
+Export 8 m extinction cells from the two example shapes, each in calm
+air and with 5 and 10 m/s lower and upper winds. Use a 20 µm phase fit,
+albedos 0.82 and 0.999, a black lower hemisphere and a unit directional
+source. Trace orthographic rays along +Y. Sample the first collision
+by inverting the 4 m view integral, then use delta tracking in the
+trilinear density field with next-event estimation and HG/Draine
+sampling. Record solar single and multiple scattering independently.
+Sky escape uses a unit upper hemisphere. Omit atmosphere and emission.
+
+Fit the two broad coefficients by least squares on the residual after
+the native and short forward terms, with 4 × 4 ray blocks weighted
+inversely by total reference solar radiance per image. The four fit
+directions have (Y, Z) pairs (−0.55, 0.55), (0.10, 0.68), (0.72, 0.39)
+and (−0.15, 0.96). Two additional exploratory pairs were (0.42, 0.28)
+and (−0.80, 0.32). The independent check used (−0.35, 0.78),
+(0.58, 0.46), (−0.66, 0.24) and (0.22, 0.85). In each set X alternates
+negative and positive with unit-length directions.
+
+For validation each 128 × 64 image uses 32 m ray spacing and 192 batches
+of 1,024 paths per occupied ray. The D3D11 probe uses 8 m view steps,
+the production local light probes without reuse, and a starting distance
+of 1,100 m. Sum unsigned errors of the **block sums** and divide by
+total reference radiance. The two wind cases and four held-out directions
+are pooled for each material. Rare forward events introduce visible
+Monte Carlo noise, especially in dark ash.
+
+The comparison uses the earlier four-step shadow reuse and fitted
+lighting as its baseline. Both columns use the same density samples.
+
+| Solar component | Plume with reuse | Plume per receiver | Cell with reuse | Cell per receiver |
+| --------------- | ---------------: | -----------------: | --------------: | ----------------: |
+| Single          |            21.1% |               6.1% |           14.4% |              3.6% |
+| Multiple        |            22.1% |              22.1% |           30.2% |             27.1% |
+| Total           |            18.8% |              18.6% |           28.8% |             26.1% |
+
+The separate uniform-sky check gives 42.0% block error for ash and
+14.0% for water. Spatial sky occlusion in thick ash remains approximate.
+The reference covers isolated shapes at the default settings. Dense
+overlap, other particle sizes and the in-game sky field need separate
+evaluation.
+
+## Optional resources
+
+The two modes work without maps. `asset` and `coreAsset` resolve relative to
+the instance folder. Use `.` for files beside the JSON, or subdirectories to
+keep pairs separate. Each configured pair needs valid `Height.dds` and
+`Modeling.dds` files. A missing or invalid configured pair disables that
+instance.
+
+| Field       | Height RG                              | Modeling RGB                      | Modeling A         |
+| ----------- | -------------------------------------- | --------------------------------- | ------------------ |
+| `asset`     | Decode as RG minus 0.5 plus coreHeight | Coverage / top type / bottom type | Template influence |
+| `coreAsset` | Normalized bottom / top                | Coverage / top type / bottom type | Reserved           |
+
+`backHalfSize`, `backRotation` (degrees) and `mirrorBack` transform the back
+template. In a supercell the template adds material to the tower. A supplied
+core replaces the analytic tower and anvil, using the profile LUT within the
+authored height interval. Core texels with a valid interval take precedence
+over the back. An optional single-channel linear `Pattern.dds` beside the
+JSON perturbs the analytic footprint. Otherwise the cell uses weather noise
+slot 2. Use broad patterns to avoid vertical streaks.
+
+In a plume the maps modulate material supply around the moving centreline.
+The swept carrier defines the surface, keeping the plume connected when
+wind moves the cap outside the original map footprint.
+
+## Validation
+
+Check the main view, projected shadows and reflections with each instance
+alone and together. For timing comparisons, hold camera and weather fixed
+and measure absent, off-screen and visible cases. The main view restricts
+local sampling to tiles intersecting the receiver bounds. Only local
+receivers launch probes, which can reach past the tile boundaries.
+Reflections and shadows can still include an off-screen instance. Water in front of the first local volume uses 24 m steps. The local step
+is capped at 8 m in both modes.
 
 ## Geometry replacement and the Red Mountain instance
 
@@ -198,10 +285,4 @@ Dragonborn's persistent `VvardenfellPlume` reference. Its centre is derived from
 that reference's translation using `1 Skyrim unit = 0.01428 m`. The original
 NIF's local Z range (-10190.08 to 105101.46 units), placed at Z=43113.67,
 gives a 1646.36 m span; its base also subtracts Solstheim's 256-unit
-atmosphere zero. The instance uses that span instead of the former 4500 m.
-Its Modeling channels carry separate multiscale coverage and top/bottom types; the height map provides broad support from the vent to the canopy. Its NDF resources are locally authored; no original mesh is bundled. The generator is
-`tools/generate-red-mountain-ndf.py` (NumPy and Pillow required). Large Modeling
-top-type brushes are calibrated through `NubisVerticalProfile.dds`, rather than
-treating type as a linear height. Coverage and bottom-type fields have independent
-variation; the Height support extends outside their footprint to remain stable
-under bilinear filtering.
+atmosphere zero. Its maps are locally authored. No original mesh is bundled.

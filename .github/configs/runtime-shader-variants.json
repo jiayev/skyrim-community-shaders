@@ -173,9 +173,72 @@
             { "profile": "ps_5_0", "entry": "PS_Main", "defines": [] },
             { "profile": "ps_5_0", "entry": "PS_Clear", "defines": [] }
         ],
-        "PhysicalSky/CloudBoundary.hlsl": [
-            { "profile": "vs_5_0", "entry": "vertexMain", "defines": [] },
-            { "profile": "ps_5_0", "entry": "pixelMain", "defines": [] }
+        "PhysicalSky/Volumetrics.cs.hlsl": [
+            { "defines": ["CLOUD_MAIN_DISPATCH", "CLOUD_AP_SHADOW", "NO_CLOUD_STORMS"] },
+            { "defines": ["CLOUD_MAIN_DISPATCH", "CLOUD_AP_SHADOW"] },
+            { "defines": ["CLOUD_MAIN_DISPATCH", "CLOUD_AP_SHADOW", "VOLCANIC_STORMS_ONLY"] },
+            {
+                "defines": [
+                    "CLOUD_MAIN_DISPATCH",
+                    "CLOUD_AP_SHADOW",
+                    "VOLCANIC_STORMS_ONLY",
+                    "SINGLE_CLOUD_STORM"
+                ]
+            },
+            { "entry": "classifyStormTiles", "defines": [] },
+            { "entry": "reproject", "defines": ["CLOUD_REPROJECT"] },
+            { "entry": "reproject", "defines": ["CLOUD_REPROJECT", "CLOUD_FAST_RECONSTRUCTION"] },
+            {
+                "entry": "reproject",
+                "defines": ["CLOUD_REPROJECT", "CLOUD_REPROJECT_NO_TRANSIENTS"]
+            },
+            {
+                "entry": "reproject",
+                "defines": [
+                    "CLOUD_REPROJECT",
+                    "CLOUD_FAST_RECONSTRUCTION",
+                    "CLOUD_REPROJECT_NO_TRANSIENTS"
+                ]
+            },
+            { "entry": "reprojectCubemap", "defines": ["CLOUD_REPROJECT"] },
+            { "entry": "renderCubemap", "defines": ["CLOUD_REFLECTION"] },
+            { "entry": "renderCubemap", "defines": ["CLOUD_REFLECTION", "VOLCANIC_STORMS_ONLY"] },
+            {
+                "entry": "renderCubemap",
+                "defines": ["CLOUD_REFLECTION", "CLOUD_VOXELS", "CLOUD_VOXEL_COARSE"]
+            },
+            { "entry": "renderShadowVolume", "defines": [] },
+            {
+                "entry": "renderShadowVolume",
+                "defines": ["NO_CLOUD_STORMS", "WEATHER_EMPTY_BOUNDS"]
+            },
+            { "entry": "renderShadowVolume", "defines": ["VOLCANIC_STORMS_ONLY"] },
+            { "entry": "renderShadowVolume", "defines": ["CLOUD_VOXELS"] },
+            { "entry": "buildCloudShadowMean", "defines": [] },
+            {
+                "entry": "buildCloudShadowMean",
+                "defines": ["NO_CLOUD_STORMS", "WEATHER_EMPTY_BOUNDS"]
+            },
+            { "entry": "buildCloudShadowMean", "defines": ["VOLCANIC_STORMS_ONLY"] },
+            { "entry": "buildCloudShadowMean", "defines": ["CLOUD_VOXELS"] },
+            { "entry": "findLightningSource", "defines": ["CLOUD_VOXELS"] },
+            { "entry": "compositeLightning", "defines": ["CLOUD_VOXELS"] },
+            { "entry": "compositeLightningCube", "defines": ["CLOUD_VOXELS"] }
+        ],
+        "RealRain/Curtains.hlsl": [
+            { "profile": "vs_5_0", "defines": ["PHYSICAL_SKY"] },
+            { "profile": "ps_5_0", "defines": ["PHYSICAL_SKY", "CURTAINS_TRACE"] },
+            { "profile": "ps_5_0", "defines": ["PHYSICAL_SKY", "CURTAINS_COMPOSITE"] }
+        ],
+        "RealRain/DropSkyLight.hlsl": [
+            { "profile": "vs_5_0", "defines": ["PHYSICAL_SKY"] },
+            { "profile": "ps_5_0", "defines": ["PHYSICAL_SKY"] }
+        ],
+        "RealRain/Layers.hlsl": [
+            { "profile": "vs_5_0", "defines": ["PHYSICAL_SKY"] },
+            { "profile": "ps_5_0", "defines": ["PHYSICAL_SKY"] },
+            { "profile": "vs_5_0", "defines": ["PHYSICAL_SKY", "SHELL_FIELDS"] },
+            { "profile": "ps_5_0", "defines": ["PHYSICAL_SKY", "SHELL_FIELDS"] }
         ],
         "ViewAtmosphere/Composite.cs.hlsl": [
             { "defines": ["PHYSICAL_SKY"] },

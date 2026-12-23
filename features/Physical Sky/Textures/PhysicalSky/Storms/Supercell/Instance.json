@@ -1,0 +1,16 @@
+{
+    "name": "Supercell",
+    "mode": "Supercell",
+    "enabled": false,
+    "worldspace": "Tamriel",
+    "center": [0.0, 0.0],
+    "altitude": 256.0,
+    "height": 1792.0,
+    "radius": 1000.0,
+    "coreHeight": 0.3,
+    "rotation": 1.0,
+    "updraft": 7.0,
+    "strength": 1.0,
+    "density": 0.75,
+    "albedo": 0.999
+}

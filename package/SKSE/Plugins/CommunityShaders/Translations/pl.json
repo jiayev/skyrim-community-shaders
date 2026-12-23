@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Folder rdzenia NDF (względem instancji, opcjonalnie)",
     "feature.physical_sky.storm_core_height": "Wysokość rdzenia w zakresie NDF",
     "feature.physical_sky.storm_density": "Gęstość burzy",
-    "feature.physical_sky.storm_description": "Instancje burzy umieszczone w świecie łączą szablon tyłu superkomórki, NDF mezocyklonu i wirujące pasma szumu. Każda instancja ma własne umieszczenie i odniesienie do zastąpienia.",
+    "feature.physical_sky.storm_description": "Superkomórki mają wirujący prąd wstępujący i kowadło rozciągnięte przez uskok wiatru. Pióropusze wulkaniczne unoszą się z nieruchomego krateru i rozprzestrzeniają z wiatrem. Każda instancja należy do jednej przestrzeni świata.",
     "feature.physical_sky.storm_emission": "Emisja burzy",
     "feature.physical_sky.storm_emission_height": "Ułamek wysokości emisji",
     "feature.physical_sky.storm_enabled": "Włącz burzę",

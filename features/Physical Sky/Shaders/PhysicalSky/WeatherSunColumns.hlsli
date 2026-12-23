@@ -311,7 +311,7 @@ CumulusSunProbe SampleCumulusSunProbe(float3 pos, WeatherDensityParameters param
 
 	const float4 material = SampleCumulusMaterial(uv, z, CumulusPreciseView);
 	const float3 eddy = CloudEddyPosition(position);
-	const float development = smoothstep(0.006, 0.12, material.w);
+	const float development = CumulusLobeWeight(material.w);
 	const float strength = parameters.skipNoise ? 0.0 : saturate(parameters.shaping.x);
 	const float shell = CumulusCrownShell(material, z) * strength;
 	// Outside the displaced shell both terms vanish. The native moisture
@@ -366,10 +366,15 @@ float WeatherCumulusSunDepth(float3 pos, float t, float sunCosine, float density
 	// Bring the handoff closer as their integration weights shrink.
 	const float aboveBase = smoothstep(250.0, 520.0, z);
 #			ifdef WEATHER_CUMULUS_QUALITY
-	// Resolve the first 448 m on developed flanks and at high sun.
+#				ifdef WEATHER_CUMULUS_RECEIVER
+	static const float nearRange = 326.0;
+#				else
+	static const float nearRange = 448.0;
+#				endif
+	// Resolve the near field on developed flanks and at high sun.
 	// At the inlet retain the short, grazing-sun handoff.
 	const float reach = max(aboveBase, max(smoothstep(0.12, 0.32, info.dirlightDir.z), smoothstep(1600.0, 3500.0, t * GAME_UNIT_TO_M)));
-	const float handoffDistance = lerp(SunColumnFineSpacing, 448.0, reach);
+	const float handoffDistance = lerp(SunColumnFineSpacing, nearRange, reach);
 	const float receiver = lerp(SunColumnFineSpacing, 5.0, reach);
 #			else
 	const float farWeight = WeatherCumulusFarWeight(t);
@@ -426,9 +431,9 @@ float WeatherCumulusSunDepth(float3 pos, float t, float sunCosine, float density
 	// to the handoff so crossing an integer adds zero optical depth.
 #				ifdef WEATHER_CUMULUS_RECEIVER
 	static const uint maxSegments = 7u;
-	const float segments = lerp(2.7, float(maxSegments), smoothstep(100.0, 530.0, z));
-	static const float nearSlope = 0.36;
-	static const float spreadScale = 0.61;
+	const float segments = lerp(2.5, float(maxSegments), smoothstep(100.0, 530.0, z));
+	static const float nearSlope = 0.18;
+	static const float spreadScale = 0.44;
 	static const float erosionBias = 7.0;
 	static const float mixingWidth = 44.0;
 #				else

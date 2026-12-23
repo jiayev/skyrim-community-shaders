@@ -2263,7 +2263,7 @@
     "feature.physical_sky.storm_core_asset": "Carpeta del NDF del núcleo (relativa a la instancia, opcional)",
     "feature.physical_sky.storm_core_height": "Altura del núcleo dentro del rango NDF",
     "feature.physical_sky.storm_density": "Densidad de la tormenta",
-    "feature.physical_sky.storm_description": "Las instancias de tormenta colocadas en el mundo combinan una plantilla de respaldo de supercélula, un NDF de mesociclón y bandas de ruido en rotación. Cada instancia tiene su propia colocación y su propia referencia de reemplazo.",
+    "feature.physical_sky.storm_description": "Las supercélulas tienen una corriente ascendente rotatoria y un yunque que se extiende por la cizalladura del viento. Las columnas volcánicas ascienden desde una boca fija y se dispersan a favor del viento. Cada instancia pertenece a un único espacio del mundo.",
     "feature.physical_sky.storm_emission": "Emisión de la tormenta",
     "feature.physical_sky.storm_emission_height": "Fracción de altura emisora",
     "feature.physical_sky.storm_enabled": "Activar tormenta",

@@ -584,7 +584,8 @@ void PhysicalSky::SetupVolumetricResources()
 	texLightningTrace = CreateCloudTexture(lowW, lowH, DXGI_FORMAT_R16G16_FLOAT, "PhysicalSky::LightningTrace");
 	texVolStormMotion = CreateCloudTexture(lowW, lowH, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::CloudStormMotion");
 	texStormTiles = CreateCloudTexture((lowW + 7u) / 8u, (lowH + 7u) / 8u, DXGI_FORMAT_R32_UINT, "PhysicalSky::StormTiles");
-	texUpperTiles = CreateCloudTexture((lowW + 7u) / 8u, (lowH + 7u) / 8u, DXGI_FORMAT_R32_UINT, "PhysicalSky::UpperCloudTiles");
+	// The split distances are dead by the time upper-cloud classification writes its tile mask.
+	texViewScratch = CreateCloudTexture(lowW, lowH, DXGI_FORMAT_R32_UINT, "PhysicalSky::CloudViewScratch");
 	texUpperSunDepth = CreateCloudTexture(256, 256, DXGI_FORMAT_R16G16B16A16_FLOAT, "PhysicalSky::UpperSunDepth");
 	{
 		D3D11_TEXTURE2D_DESC desc{};
@@ -855,11 +856,11 @@ void PhysicalSky::CompileVolumetricShaders()
 		ShaderInfo{ &csVolFilter, "Volumetrics.cs.hlsl", {}, "filterCloud" },
 		ShaderInfo{ &csVolFilterWide, "Volumetrics.cs.hlsl", { { "CLOUD_BLUR_RADIUS", "2" } }, "filterCloud" },
 		ShaderInfo{ &csVolFilterWideFast, "Volumetrics.cs.hlsl", {}, "filterCloudWideFast" },
-		ShaderInfo{ &csVolReproject, "Volumetrics.cs.hlsl", {}, "reproject" },
-		ShaderInfo{ &csVolReprojectFast, "Volumetrics.cs.hlsl", { { "CLOUD_FAST_RECONSTRUCTION", "" } }, "reproject" },
-		ShaderInfo{ &csVolReprojectClear, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT_NO_TRANSIENTS", "" } }, "reproject" },
-		ShaderInfo{ &csVolReprojectFastClear, "Volumetrics.cs.hlsl", { { "CLOUD_FAST_RECONSTRUCTION", "" }, { "CLOUD_REPROJECT_NO_TRANSIENTS", "" } }, "reproject" },
-		ShaderInfo{ &csVolCubeReproject, "Volumetrics.cs.hlsl", {}, "reprojectCubemap" },
+		ShaderInfo{ &csVolReproject, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT", "" } }, "reproject" },
+		ShaderInfo{ &csVolReprojectFast, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT", "" }, { "CLOUD_FAST_RECONSTRUCTION", "" } }, "reproject" },
+		ShaderInfo{ &csVolReprojectClear, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT", "" }, { "CLOUD_REPROJECT_NO_TRANSIENTS", "" } }, "reproject" },
+		ShaderInfo{ &csVolReprojectFastClear, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT", "" }, { "CLOUD_FAST_RECONSTRUCTION", "" }, { "CLOUD_REPROJECT_NO_TRANSIENTS", "" } }, "reproject" },
+		ShaderInfo{ &csVolCubeReproject, "Volumetrics.cs.hlsl", { { "CLOUD_REPROJECT", "" } }, "reprojectCubemap" },
 		ShaderInfo{ &csVolShadowVolume, "Volumetrics.cs.hlsl", {}, "renderShadowVolume" },
 		ShaderInfo{ &csVolShadowWeather, "Volumetrics.cs.hlsl", boundedWeather, "renderShadowVolume" },
 		ShaderInfo{ &csWeatherLightSlices, "Volumetrics.cs.hlsl", boundedWeather, "buildWeatherDirectLight" },
@@ -1058,19 +1059,6 @@ void PhysicalSky::RenderCloudCrossSection()
 	cloudCrossSectionReady = true;
 }
 
-void CloudStormManager::UpdateLighting(float dropletDiameter)
-{
-	if (lightingRevision == revision && lightingDiameter == dropletDiameter)
-		return;
-	const CloudMiePhase phase(dropletDiameter);
-	for (auto& instance : active) {
-		instance.ambientPhase = phase.AmbientPhase(instance.driftDensity.w);
-		instance.msCalibration = CloudMsCoefficients(instance.driftDensity.w, phase);
-	}
-	lightingRevision = revision;
-	lightingDiameter = dropletDiameter;
-}
-
 void PhysicalSky::UpdateCloudWind()
 {
 	auto* ui = globals::game::ui;
@@ -1113,6 +1101,17 @@ void PhysicalSky::UpdateCloudWind()
 	volWind.highOffset[1] += highVelocity.y * elapsed;
 	volWind.middleOffset[0] += highVelocity.x * midAdvect * elapsed;
 	volWind.middleOffset[1] += highVelocity.y * midAdvect * elapsed;
+	// Loading a save can advance the calendar by years. At that distance
+	// the float wind passed to the shaders can stand still for dozens of
+	// frames, then jump several metres. Rebase only when the map and
+	// checkerboard history are already being invalidated. The procedural
+	// fields are not periodic, so never wrap a continuously moving sky.
+	if (cloudTimeCut) {
+		for (auto* offset : { &volWind.lowOffset, &volWind.middleOffset, &volWind.highOffset }) {
+			for (double& metres : *offset)
+				metres = std::remainder(metres, 131072.0);
+		}
+	}
 	volWind.phase += CloudUnitParameter(layer.wind.development) * 0.03 * elapsed;
 	// The 24-frame velocity cycle, 4096-unit weather cycle (rate 1.5)
 	// and middle layer all repeat after 8192 phase units.
@@ -1374,10 +1373,9 @@ PhysicalSky::VolumetricCloudCB PhysicalSky::BuildVolumetricCloudCB(const float3&
 		.profileOriginUV = weatherMap.ProfileOriginUV(),
 		.regionalViewRange = KilometersToGameUnits(weatherMap.RegionalViewKm()),
 	};
-	cloudStormManager.UpdateLighting(lighting.dropletDiameter);
 	cloudStormManager.UpdateMotion(volWind.stormTime, previousWind.stormTime,
 		CloudVelocity(settings.cloudLayer.wind.lowVelocity), CloudVelocity(settings.cloudLayer.wind.highVelocity),
-		(lowAltitudeRange.x + lowAltitudeRange.y) * 500.f, settings.cloudLayer.cirrus.GetAltitudeKm() * 1000.f);
+		low.GetLayerRangeKm(false).x * 1000.f, settings.cloudLayer.cirrus.GetAltitudeKm() * 1000.f);
 	cloudData.msTransportExtinction = 1.f - cloudData.msAlbedo * static_cast<float>(lowCloudPhase.MeanCosine());
 	cloudData.msBoundaryWidth = std::clamp(lighting.msBoundaryWidth, 1.f, 200.f);
 	cloudData.msCalibration = CloudMsCoefficients(cloudData.msAlbedo, lowCloudPhase);
@@ -1511,7 +1509,7 @@ void PhysicalSky::UpdateCloudAmbientVolumes(const std::array<ID3D11ShaderResourc
 	globals::state->BeginPerfEvent("Volumetric Clouds: Ambient SH");
 	ID3D11ShaderResourceView* nullAmbientSrv = nullptr;
 	context->CSSetShaderResources(Slots::kAmbientSH, 1, &nullAmbientSrv);
-	auto* groundReflection = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS].SRV;
+	auto* groundReflection = REX::W32::AsReal(renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS].SRV);
 	context->CSSetShaderResources(Slots::kGroundReflection, 1, &groundReflection);
 	auto* partialOutput = texCloudAmbientPartial->uav.get();
 	context->CSSetShaderResources(1, static_cast<UINT>(a_srvs.size()), a_srvs.data());
@@ -2033,10 +2031,11 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		context->CSSetUnorderedAccessViews(3, 1, &lightningOutput, nullptr);
 		auto* stormMotionOutput = texVolStormMotion->uav.get();
 		context->CSSetUnorderedAccessViews(6, 1, &stormMotionOutput, nullptr);
-		auto stormRect = cloudStormManager.ScreenRect(a_cloudData.bottomZ, a_lowW, a_lowH,
-			{ a_cloudData.lowCloudBaseAltitude, a_cloudData.lowCloudTopAltitude }, a_cloudData.cloudCurvatureRadius);
+		auto stormRect = cloudStormManager.ScreenRect(a_cloudData.bottomZ, a_lowW, a_lowH);
 		const bool stormVisible = a_stormActive && stormRect[2] > stormRect[0] && stormRect[3] > stormRect[1];
-		cloudDispatchCb->Update(stormRect);
+		// WeatherDispatch b3 selects plain, full with split, or foreground-only integration.
+		const std::array<uint32_t, 4> weatherPass{ stormVisible ? 1u : 0u };
+		cloudDispatchCb->Update(weatherPass);
 		auto* dispatchConstants = cloudDispatchCb->CB();
 		context->CSSetConstantBuffers(3, 1, &dispatchConstants);
 		const bool canSelectColumns = weatherShader == weather.bounds.get() || weatherShader == weather.columns.get();
@@ -2058,8 +2057,24 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 			auto* tilesInput = texStormTiles->srv.get();
 			context->CSSetShaderResources(Slots::kStormTiles, 1, &tilesInput);
 		}
-		// Ordinary pixels retain the small, storm-free shader even while a storm
-		// is visible. The two dispatches write disjoint pixels of the same outputs.
+		// FXC otherwise inlines two copies of the entire weather integrator per
+		// permutation. Replay only the selected direct/indirect dispatches, with
+		// identical inputs. The second pass rejects rays without a positive split.
+		const auto traceWeather = [&](auto&& dispatch) {
+			if (!stormVisible) {
+				dispatch();
+				return;
+			}
+			auto* split = texViewScratch->uav.get();
+			context->CSSetUnorderedAccessViews(4, 1, &split, nullptr);
+			dispatch();
+			cloudDispatchCb->Update(std::array<uint32_t, 4>{ 2u });
+			dispatch();
+			context->CSSetUnorderedAccessViews(4, 1, nullUavs, nullptr);
+			cloudDispatchCb->Update(stormRect);
+		};
+		// Trace weather everywhere. The conservative storm mask only culls
+		// local work and never selects a different background integrator.
 		if (chooseColumnShader) {
 			constexpr UINT columnArgs = 3u * sizeof(UINT);
 			constexpr UINT columnGuideArgs = 6u * sizeof(UINT);
@@ -2072,7 +2087,7 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 			};
 			const bool guideAvailable = filteredColumns && weatherViewGuideRaw && weatherViewGuide;
 			const bool qualityCumulus = !performance && cumulusField && filteredColumns && weather.cumulusQuality;
-			const bool useGuide = performance && !cumulusField && !stormVisible && guideAvailable &&
+			const bool useGuide = performance && !cumulusField && guideAvailable &&
 			                      weather.buildGuide && weather.buildMixedGuide &&
 			                      weather.dilateGuide && weather.columnsGuided && weather.mixedGuided;
 			if (!qualityCumulus) {
@@ -2087,7 +2102,7 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 			if (qualityCumulus) {
 				// The body march uses world-space bounds and has no screen-tile inputs.
 				context->CSSetShader(weather.cumulusQuality.get(), nullptr, 0);
-				context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 3u) / 4u, 1);
+				traceWeather([&] { context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 3u) / 4u, 1); });
 			} else if (useGuide) {
 				auto* guideTarget = weatherViewGuideRaw->uav.get();
 				context->CSSetUnorderedAccessViews(7, 1, &guideTarget, nullptr);
@@ -2105,21 +2120,22 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 
 				guideSource = weatherViewGuide->srv.get();
 				context->CSSetShaderResources(Slots::kWeatherViewGuide, 1, &guideSource);
-				dispatch(weather.columnsGuided.get(), guidedColumnArgs);
-				dispatch(weather.mixedGuided.get(), guidedMixedArgs);
+				traceWeather([&] {
+					dispatch(weather.columnsGuided.get(), guidedColumnArgs);
+					dispatch(weather.mixedGuided.get(), guidedMixedArgs);
+				});
 				context->CSSetShaderResources(Slots::kWeatherViewGuide, 1, nullOutputs);
 			} else {
-				dispatch(weatherShader, 0);
-				if (filteredColumns)
-					dispatch(cachedColumnShader, columnArgs);
+				traceWeather([&] {
+					dispatch(weatherShader, 0);
+					dispatch(filteredColumns ? cachedColumnShader : weather.columnsSelected.get(), columnArgs);
+				});
 			}
 			if (filteredColumns)
 				context->CSSetShaderResources(Slots::kFilteredCloudColumns, 1, nullOutputs);
-			if (!filteredColumns)
-				dispatch(weather.columnsSelected.get(), columnArgs);
 		} else {
 			context->CSSetShader(weatherShader, nullptr, 0);
-			context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 7u) / 8u, 1);
+			traceWeather([&] { context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 7u) / 8u, 1); });
 		}
 		auto* previousSunColumnCB = savedSunColumnCB.get();
 		const std::array previousSunColumnSrvs{ savedSunColumnPreviousSrv.get(), savedSunColumnSrv.get() };
@@ -2127,6 +2143,9 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		context->CSSetShaderResources(Slots::kSunColumnsPrevious, static_cast<UINT>(previousSunColumnSrvs.size()), previousSunColumnSrvs.data());
 		if (useWeatherBounds)
 			context->CSSetShaderResources(Slots::kWeatherCloudBounds, 1, nullOutputs);
+		context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+		stormMotionOutput = nullptr;
+		context->CSSetUnorderedAccessViews(6, 1, &stormMotionOutput, nullptr);
 		if (stormVisible) {
 			const bool volcanic = cloudStormManager.VolcanicOnly() && csVolMainVolcanic;
 			auto* singleConstants = volcanic && csVolMainSingleVolcanic ? cloudStormManager.SingleData() : nullptr;
@@ -2135,11 +2154,12 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 				context->CSGetConstantBuffers(0, 1, previousConstants.put());
 				context->CSSetConstantBuffers(0, 1, &singleConstants);
 			}
-			context->CSSetShader(singleConstants ? csVolMainSingleVolcanic.get() : (volcanic ? csVolMainVolcanic.get() : csVolMainView.get()), nullptr, 0);
-			const uint32_t groupWidth = volcanic ? 16u : 8u;
-			const uint32_t groupHeight = volcanic && !singleConstants ? 4u : 8u;
-			context->Dispatch((stormRect[2] - stormRect[0] + groupWidth - 1u) / groupWidth,
-				(stormRect[3] - stormRect[1] + groupHeight - 1u) / groupHeight, 1);
+			runLowResComposition([&] {
+				context->CSSetShader(singleConstants ? csVolMainSingleVolcanic.get() : (volcanic ? csVolMainVolcanic.get() : csVolMainView.get()), nullptr, 0);
+				const uint32_t groupWidth = volcanic ? 16u : 8u;
+				const uint32_t groupHeight = volcanic ? 4u : 8u;
+				context->Dispatch((a_lowW + groupWidth - 1u) / groupWidth, (a_lowH + groupHeight - 1u) / groupHeight, 1);
+			});
 			if (singleConstants) {
 				auto* previous = previousConstants.get();
 				context->CSSetConstantBuffers(0, 1, &previous);
@@ -2147,11 +2167,8 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 		}
 		globals::profiler->EndPass();
 		context->CSSetShaderResources(Slots::kStormTiles, 1, nullOutputs);
-		stormMotionOutput = nullptr;
-		context->CSSetUnorderedAccessViews(6, 1, &stormMotionOutput, nullptr);
 		dispatchConstants = nullptr;
 		context->CSSetConstantBuffers(3, 1, &dispatchConstants);
-		context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
 
 		if (voxelVisible) {
 			cloudDispatchCb->Update(voxelRect);
@@ -2177,13 +2194,13 @@ void PhysicalSky::RenderMainCloudView(const VolumetricCloudCB& a_cloudData, cons
 				const bool classify = a_cloudData.middleLayer.z > 0.f &&
 				                      cameraPosition.z - a_cloudData.bottomZ < a_cloudData.middleLayer.x && csUpperTiles && csUpperViewTiles;
 				if (classify) {
-					auto* tileOutput = texUpperTiles->uav.get();
+					auto* tileOutput = texViewScratch->uav.get();
 					context->CSSetUnorderedAccessViews(4, 1, &tileOutput, nullptr);
 					context->CSSetShader(csUpperTiles.get(), nullptr, 0);
 					context->Dispatch((a_lowW + 7u) / 8u, (a_lowH + 7u) / 8u, 1);
 					tileOutput = nullptr;
 					context->CSSetUnorderedAccessViews(4, 1, &tileOutput, nullptr);
-					auto* tileInput = texUpperTiles->srv.get();
+					auto* tileInput = texViewScratch->srv.get();
 					context->CSSetShaderResources(Slots::kUpperTiles, 1, &tileInput);
 				}
 				context->CSSetShader(classify ? csUpperViewTiles.get() : csUpperView.get(), nullptr, 0);
@@ -2417,6 +2434,8 @@ void PhysicalSky::RenderVolumetricClouds(VolumetricCloudPass a_pass)
 	};
 	const uint32_t renderW = static_cast<uint32_t>(frameDim.x);
 	const uint32_t renderH = static_cast<uint32_t>(frameDim.y);
+	// The 16 checkerboard phases must visit each display pixel exactly once.
+	// Keep the same grid for weather, local volumes and the upper layers.
 	constexpr uint32_t traceStride = 4u;
 	const uint32_t lowW = (renderW + traceStride - 1u) / traceStride;
 	const uint32_t lowH = (renderH + traceStride - 1u) / traceStride;

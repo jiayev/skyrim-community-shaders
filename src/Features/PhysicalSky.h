@@ -693,7 +693,7 @@ struct PhysicalSky final : public Feature
 	std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, kMiddleBoundsLevels> middleBoundsUavs;
 	winrt::com_ptr<ID3D11ComputeShader> csMiddleBounds, csMiddleBoundsReduce;
 	winrt::com_ptr<ID3D11ComputeShader> csUpperTiles, csUpperViewTiles;
-	eastl::unique_ptr<Texture2D> texUpperTiles;
+	eastl::unique_ptr<Texture2D> texViewScratch;
 	bool middleBoundsDirty = true;
 	struct WeatherViewShaders
 	{

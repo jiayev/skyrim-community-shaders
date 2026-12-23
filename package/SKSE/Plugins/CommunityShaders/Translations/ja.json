@@ -2261,7 +2261,7 @@
     "feature.physical_sky.storm_core_asset": "コア NDF フォルダー (インスタンスからの相対パス、任意)",
     "feature.physical_sky.storm_core_height": "NDF の範囲内のコアの高さ",
     "feature.physical_sky.storm_density": "嵐の密度",
-    "feature.physical_sky.storm_description": "ワールドに配置された嵐のインスタンスは、スーパーセルの背面テンプレート、メソサイクロンの NDF、回転するノイズの帯を組み合わせます。各インスタンスは独自の配置と置き換えの参照を持ちます。",
+    "feature.physical_sky.storm_description": "スーパーセルでは上昇気流が回転し、風の鉛直シアでかなとこ雲が風下へ伸びます。火山の噴煙は固定された火口から上昇し、風下へ広がります。各インスタンスは 1 つのワールドスペースに属します。",
     "feature.physical_sky.storm_emission": "嵐の発光",
     "feature.physical_sky.storm_emission_height": "発光する高さの割合",
     "feature.physical_sky.storm_enabled": "嵐を有効化",

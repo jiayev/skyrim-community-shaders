@@ -18,8 +18,6 @@ struct CloudStormData
 	float4 emission;
 	float4 animation;
 	float4 generation;
-	float4 ambientPhase;
-	float4 msCalibration[49];
 	CloudStormParcel parcels[8];
 	float4 plumeLower;
 	float4 plumeUpper;

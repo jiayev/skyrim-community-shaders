@@ -131,7 +131,7 @@ void RealRain::BindRainResources(RainResourceSlots& a_saved)
 				 { 113, view(sky.texLightningChannels) },
 				 { 114, view(sky.texVolCubeTr) },
 				 { 115, view(sky.texVolCubeLum) },
-				 { 116, view(sky.texVolFilteredAux) } })  // Main-view cloud depth (ViewMedium's TexMediumCloudDepth)
+				 { 116, view(sky.texVolAux) } })  // Main-view cloud depth (ViewMedium's TexMediumCloudDepth)
 			bindings[count++] = binding;
 	}
 
