@@ -246,6 +246,12 @@ namespace Util
 	float GetSunVisibility(const RE::Sun* a_sun);
 
 	/**
+	 * @brief Resolves the worldspace supplying LAND data through parent inheritance.
+	 * @return The LAND owner, or nullptr for a null input.
+	 */
+	RE::TESWorldSpace* GetLandDataWorldspace(RE::TESWorldSpace* worldSpace);
+
+	/**
 	 * @brief Converts a 2D world position to cell coordinates.
 	 *
 	 * @param worldPos The world position as a 2D point.
@@ -286,4 +292,7 @@ namespace Util
 	{
 		return s[0] | s[1] << 8 | s[2] << 16 | s[3] << 24;
 	}
+
+	/** @brief Writes a transform's rotation and translation into row-major 3x4 form, without its uniform scale. */
+	void StoreTransform3x4NoScale(DirectX::XMFLOAT3X4& Dest, const RE::NiTransform& Source);
 }  // namespace Util

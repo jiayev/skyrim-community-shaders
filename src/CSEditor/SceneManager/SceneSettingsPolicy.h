@@ -15,6 +15,9 @@ namespace SceneSettingsPolicy
 		{ "TerrainVariation" },
 		{ "ImageBasedLighting", "DisableInWorldMap" },
 		{ "ImageBasedLighting", "DisableInLoadingScreen" },
+		// Scene presets tune one interior through the Interior* intensities, which multiply these
+		{ "InteriorSun", "GlobalDirectionalIntensity" },
+		{ "InteriorSun", "GlobalVolumetricIntensity" },
 		{ "LinearLighting", "enableACEScg" },
 		{ "PhysicalSky", "enableAllExteriorCells" },
 		{ "PhysicalSky", "forceEnableAllInteriorCells" },
@@ -42,6 +45,8 @@ namespace SceneSettingsPolicy
 		{ "PhysicalSky", "cloudWeather", "noise" },
 		// Parent identity is shared across weather scenes. Interpolating seeds relocates entire systems.
 		{ "PhysicalSky", "cloudWeather", "region", "seed" },
+		// Feature switch, never a look
+		{ "SkySync", "Enabled" },
 		// Debug visualisation, never a look
 		{ "LightLimitFix", "EnableLightsVisualisation" },
 		{ "LightLimitFix", "LightsVisualisationMode" },
@@ -72,14 +77,31 @@ namespace SceneSettingsPolicy
 
 	inline const std::vector<SettingPolicyPath> kLocationFeatureWhitelist = {
 		{ "ExponentialHeightFog" },
-		{ "HorizonFix" },
+		{ "ExtendedHorizon" },
 		{ "ImageBasedLighting" },
+		{ "InteriorSun", "DetectOpenings" },
+		{ "InteriorSun", "TraceOpeningRims" },
+		{ "InteriorSun", "MinimumOpeningWidth" },
+		{ "InteriorSun", "MaximumOpeningWidth" },
+		{ "InteriorSun", "MinimumDepthDrop" },
+		{ "InteriorSun", "MinimumRimCoverage" },
+		{ "InteriorSun", "InteriorDirectionalIntensity" },
+		{ "InteriorSun", "InteriorVolumetricIntensity" },
 		{ "LinearLighting" },
 		{ "PhysicalSky" },
 		{ "PostProcessing" },
 		{ "ScreenSpaceGI" },
 		{ "ScreenSpaceShadows" },
+		// Sky north everywhere; the rest of Sky Sync is in kInteriorFeatureWhitelist.
+		{ "SkySync", "OverrideSkyNorth" },
+		{ "SkySync", "SkyNorthAngle" },
 		{ "SubsurfaceScattering" },
+	};
+
+	/// Interior and location scenes may set these, but a location's value applies only while the player is indoors.
+	inline const std::vector<SettingPolicyPath> kInteriorFeatureWhitelist = {
+		// Indoors the sun path only steers Interior Sun; outdoors a per-location path would jump the sun.
+		{ "SkySync" },
 	};
 
 	inline const std::vector<SettingPolicyPath> kTimeOfDayFeatureWhitelist = {
@@ -91,6 +113,8 @@ namespace SceneSettingsPolicy
 		{ "PostProcessing" },
 		{ "ProceduralAurora" },
 		{ "ProceduralSun" },
+		// Rain visibility wants more by day than at night, and rain rate and gusts differ by weather
+		{ "RealRain" },
 		{ "ScreenSpaceGI" },
 		{ "ScreenSpaceShadows" },
 		{ "Skylighting" },

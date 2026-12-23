@@ -41,7 +41,7 @@ D3D11_BUFFER_DESC StructuredBufferDesc(uint64_t count, bool uav = true, bool dyn
 	if (uav)
 		desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 	desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-	desc.CPUAccessFlags = !dynamic ? 0 : D3D11_CPU_ACCESS_WRITE;
+	desc.CPUAccessFlags = desc.Usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
 	desc.StructureByteStride = sizeof(T);
 	desc.ByteWidth = (UINT)(sizeof(T) * count);
 	return desc;
@@ -61,7 +61,11 @@ inline D3D11_BUFFER_DESC ConstantBufferDesc(uint32_t size, bool dynamic = true)
 	desc.Usage = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 	desc.CPUAccessFlags = dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
-	desc.ByteWidth = GetCBufferSize(size);
+	// UpdateSubresource reads the entire default buffer. Require a source
+	// that already occupies a whole number of 16-byte registers.
+	if (!dynamic && (size == 0 || size % 16 != 0))
+		DX::ThrowIfFailed(E_INVALIDARG);
+	desc.ByteWidth = dynamic ? GetCBufferSize(size) : size;
 	return desc;
 }
 
@@ -95,6 +99,9 @@ public:
 	 */
 	void Update(void const* src_data, size_t data_size)
 	{
+		if (data_size > desc.ByteWidth || (desc.Usage == D3D11_USAGE_DEFAULT && data_size != desc.ByteWidth))
+			DX::ThrowIfFailed(E_INVALIDARG);
+
 		auto ctx = globals::d3d::context;
 		if (desc.Usage == D3D11_USAGE_DYNAMIC) {
 			D3D11_MAPPED_SUBRESOURCE mapped_buffer{};
@@ -128,7 +135,7 @@ D3D11_BUFFER_DESC StructuredBufferDesc(UINT a_count = 1, bool cpu_access = true)
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 	if (!cpu_access)
 		desc.BindFlags = desc.BindFlags | D3D11_BIND_UNORDERED_ACCESS;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	desc.CPUAccessFlags = desc.Usage == D3D11_USAGE_DYNAMIC ? D3D11_CPU_ACCESS_WRITE : 0;
 	desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 	desc.StructureByteStride = sizeof(T);
 	desc.ByteWidth = sizeof(T) * a_count;
@@ -199,6 +206,38 @@ public:
 		DX::ThrowIfFailed(ctx->Map(resource.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped_buffer));
 		memcpy(mapped_buffer.pData, src_data, desc.ByteWidth);
 		ctx->Unmap(resource.get(), 0);
+	}
+
+	/**
+	 * @brief Uploads a buffer prefix with write-discard, leaving the rest undefined.
+	 * @note Shaders must limit reads to the uploaded prefix.
+	 */
+	void UpdatePartial(void const* src_data, size_t data_size)
+	{
+		auto ctx = globals::d3d::context;
+		D3D11_MAPPED_SUBRESOURCE mapped_buffer{};
+		DX::ThrowIfFailed(ctx->Map(resource.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped_buffer));
+		memcpy(mapped_buffer.pData, src_data, data_size > desc.ByteWidth ? desc.ByteWidth : data_size);
+		ctx->Unmap(resource.get(), 0);
+	}
+
+	/**
+	 * @brief Updates a byte range without discarding the rest of the buffer.
+	 * @pre The buffer uses D3D11_USAGE_DEFAULT.
+	 * @pre For structured buffers, byteOffset and byteSize are multiples of StructureByteStride.
+	 * @note Invalid ranges throw before uploading. Valid empty ranges do nothing.
+	 */
+	void UpdateRange(void const* src_data, size_t byteOffset, size_t byteSize)
+	{
+		const auto stride = desc.StructureByteStride;
+		if (byteOffset > desc.ByteWidth || byteSize > desc.ByteWidth - byteOffset ||
+			((desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) && (!stride || byteOffset % stride || byteSize % stride)))
+			DX::ThrowIfFailed(E_INVALIDARG);
+		if (!byteSize)
+			return;
+
+		const D3D11_BOX box{ static_cast<UINT>(byteOffset), 0u, 0u, static_cast<UINT>(byteOffset + byteSize), 1u, 1u };
+		globals::d3d::context->UpdateSubresource(resource.get(), 0, &box, src_data, 0, 0);
 	}
 
 	/** @brief Uploads an array of elements to the structured buffer. */

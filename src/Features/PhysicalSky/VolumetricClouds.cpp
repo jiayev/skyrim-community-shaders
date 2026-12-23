@@ -572,7 +572,7 @@ void PhysicalSky::SetupVolumetricResources()
 	auto& mainTex = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 
 	D3D11_TEXTURE2D_DESC mainDesc;
-	mainTex.texture->GetDesc(&mainDesc);
+	REX::W32::AsReal(mainTex.texture)->GetDesc(&mainDesc);
 
 	cloudAmbientVolumeCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<CloudAmbientVolumeCB>(), "PhysicalSky::CloudAmbientVolumeConstants");
 
@@ -776,7 +776,7 @@ bool PhysicalSky::EnsureVolumetricScreenResources()
 	}
 
 	D3D11_TEXTURE2D_DESC mainDesc;
-	globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture->GetDesc(&mainDesc);
+	REX::W32::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture)->GetDesc(&mainDesc);
 	try {
 		for (const auto& target : kScreenTargets)
 			this->*target.texture = CreateCloudTexture(mainDesc.Width, mainDesc.Height, target.format, target.name);
@@ -792,6 +792,21 @@ bool PhysicalSky::EnsureVolumetricScreenResources()
 	ClearVolumetricToNeutral();
 	volMainHistoryValid = false;
 	return true;
+}
+
+void PhysicalSky::ReleaseVolumetricScreenResources()
+{
+	// Cloud transmittance and luminance sit on t110-t111, the lightning channels on t113 (see Reset and
+	// RenderVolumetricClouds) and the aux target on t116 (ViewAtmosphere::CompositeAfterWater):
+	// unbind them so the freed targets are not held by the pixel shader stage.
+	ID3D11ShaderResourceView* nullViews[2] = {};
+	globals::d3d::context->PSSetShaderResources(110, 2, nullViews);
+	globals::d3d::context->PSSetShaderResources(113, 1, nullViews);
+	globals::d3d::context->PSSetShaderResources(116, 1, nullViews);
+	for (const auto& target : kScreenTargets)
+		(this->*target.texture).reset();
+	volMainHistoryValid = false;
+	volHistoryFrameDim = {};
 }
 
 void PhysicalSky::CompileVolumetricShaders()
@@ -2462,18 +2477,18 @@ void PhysicalSky::RenderVolumetricClouds(VolumetricCloudPass a_pass)
 		context->CSSetShaderResources(Slots::kVoxelNoise, 1, &voxelNoise);
 
 	std::array<ID3D11ShaderResourceView*, 12> srvs = {
-		texTrLut->srv.get(),                                                  // t1
-		texApLut->srv.get(),                                                  // t2
-		renderer->GetDepthStencilData().depthStencils[depthTarget].depthSRV,  // t3
-		baseShapeNoiseSrv.get(),                                              // t4 cloud shape noise
-		nullptr,                                                              // t5 weather bounds
-		weatherMap.Weather(),                                                 // t6 coverage and type pairs
-		globals::deferred->GetDirectionalShadowMap(),                         // t7
-		texMsLut->srv.get(),                                                  // t8
-		renderCirrus ? cirrusTextures.weather : nullptr,                      // t9
-		renderCirrus ? cirrusTextures.patterns : nullptr,                     // t10
-		cloudProfileLutSrv.get(),                                             // t11 vertical profile
-		cloudAdjustmentLutSrv.get(),                                          // t12 profile expansion and noise warp
+		texTrLut->srv.get(),                                                                    // t1
+		texApLut->srv.get(),                                                                    // t2
+		REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[depthTarget].depthSRV),  // t3
+		baseShapeNoiseSrv.get(),                                                                // t4 cloud shape noise
+		nullptr,                                                                                // t5 weather bounds
+		weatherMap.Weather(),                                                                   // t6 coverage and type pairs
+		globals::deferred->GetDirectionalShadowMap(),                                           // t7
+		texMsLut->srv.get(),                                                                    // t8
+		renderCirrus ? cirrusTextures.weather : nullptr,                                        // t9
+		renderCirrus ? cirrusTextures.patterns : nullptr,                                       // t10
+		cloudProfileLutSrv.get(),                                                               // t11 vertical profile
+		cloudAdjustmentLutSrv.get(),                                                            // t12 profile expansion and noise warp
 	};
 	ID3D11ShaderResourceView* ambientShSrv = texVolCloudAmbientSH ? texVolCloudAmbientSH->srv.get() : nullptr;
 	std::array<ID3D11SamplerState*, 4> samplers = { sampTileable.get(), sampTr.get(), sampSv.get(), sampCirrus.get() };

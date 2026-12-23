@@ -4,6 +4,17 @@
 
 class BSLightingShaderMaterialPBR;
 
+/** @brief True when material's dynamic type is exactly T; GetFeature() and property flags cannot tell PBR materials from vanilla ones. */
+template <class T>
+bool IsMaterialOfType(const RE::BSShaderMaterial* material)
+{
+	static const auto* vtable = [] {
+		const T probe{};
+		return *reinterpret_cast<const void* const*>(&probe);
+	}();
+	return material != nullptr && *reinterpret_cast<const void* const*>(material) == vtable;
+}
+
 /** @brief The engine's default land texture, used where a land quad names none. */
 RE::TESLandTexture* GetDefaultLandTexture();
 
@@ -158,6 +169,13 @@ public:
 	 */
 	void SetShaderResources(ID3D11DeviceContext* a_context);
 	/**
+	 * @brief Returns the displacement map last set for landscape layer `layer` (t80 + layer).
+	 * @param layer Landscape layer, 0-5.
+	 * @return The SRV, or nullptr when none was set. The shader reads it only for tiles whose
+	 * PBRFlags mark displacement, so a value left from an earlier draw is never sampled.
+	 */
+	ID3D11ShaderResourceView* GetLandscapeDisplacementSRV(uint32_t layer) const;
+	/**
 	 * @brief Pre-compiles all PBR-specific lighting shader permutations.
 	 * @param shader The BSShader whose PBR permutations to generate.
 	 */
@@ -237,7 +255,22 @@ public:
 		float specularLevel = 1.f;
 
 		GlintParameters glintParameters;
+		int32_t bindingIndex = 0;  // Runtime-only index for vanilla meshes with a configured PBR projection.
 	};
+
+	std::vector<std::unique_ptr<ConstantBuffer>> hybridMaterialBuffers;
+
+	// GetRenderPasses reserves bit 4 for batching. Only the pixel descriptor uses it for deferred rendering.
+	static constexpr uint32_t PassPbrMato = 1u << 4;
+
+	/** @brief Checks whether a raw lighting pass projects a PBR material onto a vanilla mesh. */
+	bool IsHybridPass(uint32_t technique) const;
+	/** @brief Returns the geometry extra-data key for the projected material's binding index. */
+	const RE::BSFixedString& GetMaterialObjectKey() const;
+	/** @brief Returns the projection buffer for this geometry, or null if no binding is ready. */
+	ID3D11Buffer* GetHybridMaterialBuffer(const RE::BSGeometry* geometry) const;
+	/** @brief Upload projection constants, keeping the last successful binding on failure. */
+	void UpdateMaterialObjectBinding(std::string_view editorId, const PBRMaterialObjectData& data);
 
 	/** @brief Loads all PBR material object configurations from JSON files in Data/PBRMaterialObjects. */
 	void SetupMaterialObjectData();

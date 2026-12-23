@@ -461,6 +461,15 @@ void PhysicalGlare::ReleaseFFTTextures()
 	outputReady = false;
 }
 
+void PhysicalGlare::ReleaseIdleResources()
+{
+	constexpr uint32_t kIdleReleaseFrames = 600;
+	if (!texOutput || ++idleFrames <= kIdleReleaseFrames)
+		return;
+	ReleaseFFTTextures();
+	texOutput.reset();
+}
+
 bool PhysicalGlare::EnsureTargets(uint resolution)
 {
 	if (texOutput && currentFFTResolution == resolution)
@@ -475,7 +484,7 @@ bool PhysicalGlare::EnsureTargets(uint resolution)
 			auto gameTexMainCopy = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
 
 			D3D11_TEXTURE2D_DESC texDesc;
-			gameTexMainCopy.texture->GetDesc(&texDesc);
+			REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&texDesc);
 
 			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 				.Format = texDesc.Format,
@@ -937,6 +946,7 @@ void PhysicalGlare::Draw(TextureInfo& inout_tex)
 		}))
 		return;
 
+	idleFrames = 0;
 	if (!EnsureTargets(NormaliseFFTResolution(settings.FFTResolution))) {
 		outputReady = false;
 		return;

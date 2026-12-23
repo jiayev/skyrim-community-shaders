@@ -139,7 +139,7 @@ void LandscapeSeamsFix::Bind(RE::BSGeometry* a_geometry)
 			for (uint32_t texture = 0; texture < TexturesPerExtra; ++texture) {
 				const auto& source = resources->extras[extra][texture];
 				if (source != nullptr && source->rendererTexture != nullptr)
-					views[2 + extra * TexturesPerExtra + texture] = source->rendererTexture->resourceView;
+					views[2 + extra * TexturesPerExtra + texture] = REX::W32::AsReal(source->rendererTexture->resourceView);
 			}
 		}
 	}
@@ -734,25 +734,4 @@ void LandscapeSeamsFix::Install()
 	}
 
 	Hooks::Install();
-}
-
-void LandscapeSeamsFix::GenerateShaderPermutations(RE::BSShader* a_shader)
-{
-	if (!globals::features::truePBR.loaded || a_shader->shaderType.get() != RE::BSShader::Type::Lighting)
-		return;
-
-	auto state = globals::state;
-	auto shaderCache = globals::shaderCache;
-	for (const auto& entry : a_shader->pixelShaders) {
-		const auto type = SIE::ShaderCache::GetLightingTechnique(entry->id);
-		if (type != SIE::ShaderCache::LightingShaderTechniques::MTLand && type != SIE::ShaderCache::LightingShaderTechniques::MTLandLODBlend)
-			continue;
-
-		auto vertexShaderDescriptor = entry->id;
-		auto pixelShaderDescriptor = entry->id | SeamsFlag;
-		state->ModifyShaderLookup(*a_shader, vertexShaderDescriptor, pixelShaderDescriptor);
-		std::ignore = shaderCache->GetPixelShader(*a_shader, pixelShaderDescriptor, true);
-		state->ModifyShaderLookup(*a_shader, vertexShaderDescriptor, pixelShaderDescriptor, true);
-		std::ignore = shaderCache->GetPixelShader(*a_shader, pixelShaderDescriptor, true);
-	}
 }

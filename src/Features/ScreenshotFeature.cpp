@@ -280,7 +280,7 @@ namespace
 		winrt::com_ptr<ID3D11Texture2D>& holder)
 	{
 		if (slot.texture) {
-			return slot.texture;
+			return REX::W32::AsReal(slot.texture);
 		}
 		auto resolveFromView = [&](ID3D11View* view) -> ID3D11Texture2D* {
 			if (!view) {
@@ -296,10 +296,10 @@ namespace
 			}
 			return holder.get();
 		};
-		if (auto* tex = resolveFromView(slot.SRV)) {
+		if (auto* tex = resolveFromView(REX::W32::AsReal(slot.SRV))) {
 			return tex;
 		}
-		return resolveFromView(slot.RTV);
+		return resolveFromView(REX::W32::AsReal(slot.RTV));
 	}
 
 	// ApplyHDR has encoded the back buffer before the actual Present.
@@ -385,7 +385,7 @@ namespace
 
 		auto& slot = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER];
 		src.texture = ResolveSlotTexture(slot, holder);
-		src.srv = slot.SRV;
+		src.srv = REX::W32::AsReal(slot.SRV);
 		src.needsPreviewCache = true;
 		src.description = "kFRAMEBUFFER";
 		return src;
@@ -872,8 +872,11 @@ void ScreenshotFeature::Reset()
 void ScreenshotFeature::SnapshotCleanScene()
 {
 	const bool previewWanted = std::exchange(previewVisible, false);
-	if (!loaded || !(captureRequested || previewWanted) || IsFlatHdrScreenshotCapture() || !globals::game::renderer)
+	if (!loaded || !(captureRequested || previewWanted) || IsFlatHdrScreenshotCapture() || !globals::game::renderer) {
+		if (cleanSceneTexture && globals::state->frameCount - cleanSceneFrame > 600)
+			cleanSceneTexture.reset();
 		return;
+	}
 
 	winrt::com_ptr<ID3D11Texture2D> sceneKeepAlive;
 	auto* scene = globals::features::upscaling.d3d12SwapChainActive ?

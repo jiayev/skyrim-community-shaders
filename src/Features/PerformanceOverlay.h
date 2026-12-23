@@ -114,13 +114,36 @@ public:
 			headIdx = 0;
 	}
 
+	/** @brief Empties the buffer without changing its size: every slot back to T{}. */
+	void Clear()
+	{
+		std::fill(data.begin(), data.end(), T{});
+		headIdx = 0;
+	}
+
 	std::span<const T> GetData() const { return { data }; }
 	size_t GetHeadIdx() const { return headIdx; }
+};
+
+/**
+ * @brief Visual layout of the performance overlay window. Every style reads the same metrics; only the presentation differs.
+ * Stored as an int in the settings, so the order is part of the saved format: append new styles before Count.
+ */
+enum class PerfOverlayStyle : int
+{
+	Classic = 0,  ///< The original layout: FPS table, draw call table, render pass graph, VRAM bar
+	OSD,          ///< On-screen display: coloured labels, aligned values with units, a spike-style frametime graph
+	CompactBar,   ///< A single line of key numbers with a small sparkline
+	Analysis,     ///< Now / Avg / Min / Max table with a framed graph and a target frametime line
+	Minimal,      ///< One large FPS number with frametime and 1% low beneath
+	Count
 };
 
 struct PerformanceOverlay : OverlayFeature
 {
 	static constexpr std::string_view kWindowId = "###PerformanceOverlay";
+	/// Window of the non-Classic styles: they auto-size to their content, so they don't share the Classic window's size.
+	static constexpr std::string_view kStyledWindowId = "###PerformanceOverlayStyled";
 
 	// ============================================================================
 	// VIRTUAL OVERRIDES (Feature.h interface)
@@ -183,9 +206,26 @@ struct PerformanceOverlay : OverlayFeature
 
 	/** @brief Recomputes Avg and 1% low FPS from the rolling window. */
 	void UpdateFrameStats();
-	void DrawFPS();
-	void DrawVRAM();
-	void DrawPostFGFrameTimeGraph();
+
+	// ============================================================================
+	// STYLED LAYOUTS (PerformanceOverlay/OverlayStyles.cpp)
+	// ============================================================================
+	/** @brief Draws the overlay window in one of the non-Classic styles. */
+	void DrawStyledOverlay();
+
+	/**
+	 * @brief Draws the Classic layout's sections into the open overlay window: the FPS readout, frametime
+	 * graphs, draw calls table, render pass graph and VRAM, each under a heading, at a fixed content width.
+	 * @param mainRows Per shader type draw call rows.
+	 * @param summaryRows CS passes, Present, Other and Total rows.
+	 */
+	void DrawClassicStyle(const std::vector<DrawCallRow>& mainRows, const std::vector<DrawCallRow>& summaryRows);
+	void DrawOSDStyle();
+	void DrawCompactBarStyle();
+	void DrawAnalysisStyle();
+	void DrawMinimalStyle();
+	/** @brief The style the settings select, clamped to a valid value. */
+	PerfOverlayStyle GetStyle() const;
 
 	// ============================================================================
 	// A/B TESTING FUNCTIONS
@@ -235,11 +275,12 @@ struct PerformanceOverlay : OverlayFeature
 
 		// State flags
 		bool isFrameGenerationActive = false;
+		uint32_t lastGraphFrame = UINT32_MAX;  // Frame UpdateGraphValues last ran; it doesn't run while the overlay is hidden
 
 		// Performance counters
-		int64_t frequency;
-		int64_t lastFrameCounter;
-		int64_t currentFrameCounter;
+		int64_t frequency = 0;
+		int64_t lastFrameCounter = 0;
+		int64_t currentFrameCounter = 0;
 
 		// Current frame metrics
 		float frameTimeMs = 0.0f;
@@ -264,6 +305,8 @@ struct PerformanceOverlay : OverlayFeature
 		uint32_t lastStatsFrame = UINT32_MAX;
 		float avgFps = 0.0f;
 		float onePercentLowFps = 0.0f;
+		float windowMinFrameTimeMs = 0.0f;  // Fastest frame in the rolling window
+		float windowMaxFrameTimeMs = 0.0f;  // Slowest frame in the rolling window
 
 		// Update timing using QueryPerformanceCounter
 		float updateTimer = 0.0f;
@@ -284,30 +327,34 @@ struct PerformanceOverlay : OverlayFeature
 	struct Settings
 	{
 		// Performance threshold constants
-		static constexpr float kSmoothingFactor = 0.15f;             // Smoothing factor: 0.1f = slow, 0.3f = fast.
-		static constexpr float kFrameTimeGoodThreshold = 2.0f;       // ms - Good performance threshold
-		static constexpr float kFrameTimeWarningThreshold = 5.0f;    // ms - Warning performance threshold
-		static constexpr float kCostPerCallGoodThreshold = 0.05f;    // ms/call - Good cost per call threshold
-		static constexpr float kCostPerCallWarningThreshold = 0.2f;  // ms/call - Warning cost per call threshold
-		static constexpr float kMicrosecondThreshold = 0.01f;        // ms - Threshold for showing microseconds
-		static constexpr float kPercentDisplayThreshold = 0.01f;     // Minimum percent difference to display
-		static constexpr float kGraphSpreadMultiplier = 2.0f;        // Standard deviation multiplier for graph range
-		static constexpr float kGraphMinSpread = 2.0f;               // ms - Minimum graph spread
-		static constexpr float kGraphMaxSpread = 20.0f;              // ms - Maximum graph spread
-		static constexpr float kFrameGenerationMultiplier = 2.0f;    // Frame generation doubles frame rate
-		static constexpr float kMaxUpdateInterval = 2.0f;            // seconds - Maximum update interval
-		static constexpr float kDefaultWindowPadding = 10.0f;        // pixels - Default window padding
-		static constexpr float kLabelPadding = 100.0f;               // pixels - Padding for labels
-		static constexpr float kDrawCallsTableWidth = 600.0f;        // pixels - Draw calls table width
-		static constexpr float kVRAMSectionWidth = 300.0f;           // pixels - VRAM section width
-		static constexpr float kWindowBorderPadding = 20.0f;         // pixels - Window border padding
-		static constexpr float kDefaultFrameTimeMs = 16.67f;         // ms - Default frame time (60 FPS)
-		static constexpr float kStatsWindowSeconds = 5.0f;           // seconds - Rolling window for Avg / 1% low
-		static constexpr float kStatsMinSeconds = 1.0f;              // seconds - Minimum window before Avg / 1% low are shown
-		static constexpr float kMinSmoothingSeconds = 0.01f;         // seconds - Shortest FPS smoothing time constant
-		static constexpr float kMinStatsRefreshSeconds = 0.25f;      // seconds - Fastest Avg / 1% low refresh
-		static constexpr int kMinFrameHistorySize = 120;             // 2s @ 60fps, 0.5s @ 240fps
-		static constexpr int kMaxFrameHistorySize = 1800;            // 30s @ 60fps, 7.5s @ 240fps
+		static constexpr float kSmoothingFactor = 0.15f;                  // Smoothing factor: 0.1f = slow, 0.3f = fast.
+		static constexpr float kFrameTimeGoodThreshold = 2.0f;            // ms - Good performance threshold
+		static constexpr float kFrameTimeWarningThreshold = 5.0f;         // ms - Warning performance threshold
+		static constexpr float kCostPerCallGoodThreshold = 0.05f;         // ms/call - Good cost per call threshold
+		static constexpr float kCostPerCallWarningThreshold = 0.2f;       // ms/call - Warning cost per call threshold
+		static constexpr float kMicrosecondThreshold = 0.01f;             // ms - Threshold for showing microseconds
+		static constexpr float kPercentDisplayThreshold = 0.01f;          // Minimum percent difference to display
+		static constexpr float kGraphSpreadMultiplier = 2.0f;             // Standard deviation multiplier for graph range
+		static constexpr float kGraphMinSpread = 2.0f;                    // ms - Minimum graph spread
+		static constexpr float kGraphMaxSpread = 20.0f;                   // ms - Maximum graph spread
+		static constexpr float kFrameGenerationMultiplier = 2.0f;         // Frame generation doubles frame rate
+		static constexpr float kMaxUpdateInterval = 2.0f;                 // seconds - Maximum update interval
+		static constexpr float kDefaultWindowPadding = 10.0f;             // pixels - Default window padding
+		static constexpr float kClassicBaseWidth = 320.0f;                // pixels - Classic content width for FPS, graphs and VRAM
+		static constexpr float kDrawCallsTableWidth = 460.0f;             // pixels - Classic content width with the draw calls table or pass graph
+		static constexpr float kDrawCallsTestTableWidth = 620.0f;         // pixels - Classic content width while the table shows test columns
+		static constexpr ImVec2 kClassicWindowPadding = { 10.0f, 8.0f };  // pixels - Classic window padding
+		static constexpr ImVec2 kClassicCellPadding = { 6.0f, 2.0f };     // pixels - Classic draw calls table cell padding
+		static constexpr float kDefaultFrameTimeMs = 16.67f;              // ms - Default frame time (60 FPS)
+		static constexpr float kStatsWindowSeconds = 5.0f;                // seconds - Rolling window for Avg / 1% low
+		static constexpr float kStatsMinSeconds = 1.0f;                   // seconds - Minimum window before Avg / 1% low are shown
+		static constexpr float kMinSmoothingSeconds = 0.01f;              // seconds - Shortest FPS smoothing time constant
+		static constexpr float kMinStatsRefreshSeconds = 0.25f;           // seconds - Fastest Avg / 1% low refresh
+		static constexpr int kMinFrameHistorySize = 120;                  // 2s @ 60fps, 0.5s @ 240fps
+		static constexpr int kMaxFrameHistorySize = 1800;                 // 30s @ 60fps, 7.5s @ 240fps
+		static constexpr float kMinTargetFPS = 30.0f;                     // Target FPS slider range
+		static constexpr float kMaxTargetFPS = 360.0f;
+		static constexpr float kStutterRatio = 2.0f;  // A frame this many times the smoothed frametime counts as a stutter
 
 		bool ShowWeatherPicker = false;  // standalone weather picker window, independent of the overlay
 		bool ShowDrawCalls = true;
@@ -324,6 +371,12 @@ struct PerformanceOverlay : OverlayFeature
 		bool ShowBorder = true;
 		ImVec2 Position = ImVec2(10.f, 10.f);
 		bool PositionSet = false;
+
+		// Visual style (PerfOverlayStyle) and the options the non-Classic styles share
+		int Style = static_cast<int>(PerfOverlayStyle::Classic);
+		float TargetFPS = 60.0f;        // Colours readouts and places the graph's target line
+		bool ColorCodeValues = true;    // FPS and frametime coloured by how they compare to the target
+		bool HighlightStutters = true;  // Graph columns with a stutter are drawn in the error colour
 
 		// Profiler groups (a feature's short name, or another timer prefix) left out of the render pass graph.
 		// A list of hidden groups, so a feature that starts reporting later shows up by default.

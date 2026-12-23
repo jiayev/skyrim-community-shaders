@@ -22,6 +22,9 @@ struct DirectionalShadowLightData
 	column_major float4x4 InvShadowProj[2];
 	float2 EndSplitDistances;
 	float2 StartSplitDistances;
+	float DistantEndSplit;
+	uint3 _pad0;
+	column_major float4x4 DistantShadowProj;
 };
 StructuredBuffer<DirectionalShadowLightData> DirectionalShadowLights : register(t98);
 
@@ -132,7 +135,7 @@ float MediumVisibility(float3 position, out float atmosphereVisibility, out floa
 	// beyond the direct-shadow box, including light scattered by the clouds.
 	diffuseVisibility = atmosphereVisibility * PhysSky::Remap(layerShadow, remap.x, remap.y, 0, 1) * PhysSky::GetCloudDiffuseTransmittance(worldPosition);
 	atmosphereVisibility *= PhysSky::Remap(layerShadow, remap.x, remap.y, 0, 1) * PhysSky::Remap(apVolumeShadow, remap.x, remap.y, 0, 1);
-	visibility *= layerShadow * volumeShadow;
+	visibility *= layerShadow * (SharedData::physSkyData.directionalLightEnabled ? volumeShadow : 1.0);
 	return saturate(visibility);
 }
 

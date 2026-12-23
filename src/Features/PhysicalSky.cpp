@@ -607,6 +607,11 @@ void PhysicalSky::SaveSettings(json& o_json)
 	o_json = settings;
 }
 
+json PhysicalSky::GetSettingMapEntrySchemas() const
+{
+	return { { "worldspaceWhitelist", WorldspaceInfo{} } };
+}
+
 Aerosol::Optics PhysicalSky::Settings::GetAerosolOptics() const
 {
 	if (aerosolType > Aerosol::Type::Custom && aerosolType < Aerosol::Type::Count)
@@ -625,8 +630,9 @@ void PhysicalSky::Settings::ApplyAerosolOptics()
 
 bool PhysicalSky::IsActive() const
 {
-	// Needs Linear Lighting, which only Post Processing mode runs.
-	return loaded && settings.enabled && PostProcessingMode::Get() == PostProcessingMode::Mode::PostProcessing;
+	// Needs Linear Lighting, which only Post Processing mode runs. Interiors run only when forced on.
+	return loaded && settings.enabled && PostProcessingMode::Get() == PostProcessingMode::Mode::PostProcessing &&
+	       (settings.forceEnableAllInteriorCells || !IsCurrentCellInterior());
 }
 
 void PhysicalSky::DrawSettings()
@@ -1849,6 +1855,18 @@ void PhysicalSky::SetupResources()
 		texTrLut->CreateSRV(srvDesc);
 		texTrLut->CreateUAV(uavDesc);
 
+		{
+			auto dirLightTrDesc = tex2dDesc;
+			dirLightTrDesc.Width = 1;
+			dirLightTrDesc.Height = 1;
+			texDirLightTr = eastl::make_unique<Texture2D>(dirLightTrDesc, "PhysicalSky::DirLightTr");
+			texDirLightTr->CreateSRV(srvDesc);
+			texDirLightTr->CreateUAV(uavDesc);
+
+			constexpr float kOne[4] = { 1.f, 1.f, 1.f, 1.f };
+			globals::d3d::context->ClearUnorderedAccessViewFloat(texDirLightTr->uav.get(), kOne);
+		}
+
 		tex2dDesc.Width = kMsLutW;
 		tex2dDesc.Height = kMsLutH;
 
@@ -1890,7 +1908,7 @@ void PhysicalSky::SetupResources()
 	{
 		D3D11_TEXTURE2D_DESC texDesc;
 		auto mainTex = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-		mainTex.texture->GetDesc(&texDesc);
+		REX::W32::AsReal(mainTex.texture)->GetDesc(&texDesc);
 		texDesc.Format = DXGI_FORMAT_R8_UNORM;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 		texDesc.MipLevels = 1;
@@ -1954,6 +1972,8 @@ void PhysicalSky::UpdateShaders()
 		atmosphereLutCache.Invalidate();
 	}
 	shaders.Publish();
+	if (shaders.Pending())
+		atmosphereLutCache.Invalidate();
 	if (!baseShadersQueued) {
 		CompileShaders();
 		baseShadersQueued = true;
@@ -1992,7 +2012,7 @@ void PhysicalSky::CompileShaders()
 bool PhysicalSky::ShadersOK()
 {
 	bool baseShadersOk = csDiskPhaseLutGen && texDiskPhaseLut && diskPhaseCb && csTrLutGen && csMsLutGen && csSvLutGen && csApLutGen && csShadowAccum && csShadowAccumHalfRes &&
-	                     texTrLut && texSvLut && texApLut && texApShadow;
+	                     texTrLut && texDirLightTr && texSvLut && texApLut && texApShadow;
 	// The cloud maps themselves are created lazily by the first generation
 	// dispatch, so readiness is a property of the generation shaders. The render
 	// path still verifies every texture before binding.
@@ -2030,7 +2050,12 @@ void PhysicalSky::Reset()
 	}
 	UpdateCloudWind();
 	UpdateCloudStorm(worldspaceID);
-	const bool volumetricCloudsActive = IsActive() && VolumetricCloudsEnabled() && EnsureVolumetricScreenResources();
+	const bool volumetricCloudsWanted = IsActive() && VolumetricCloudsEnabled();
+	if (volumetricCloudsWanted)
+		volumetricIdleFrames = 0;
+	else if (texVolTr && ++volumetricIdleFrames > kVolumetricIdleReleaseFrames)
+		ReleaseVolumetricScreenResources();
+	const bool volumetricCloudsActive = volumetricCloudsWanted && EnsureVolumetricScreenResources();
 	voxelCloudManager.Update(settings.voxelClouds, worldspaceID, volumetricCloudsActive);
 	const float2 lowAltitudeRange = VisibleLow().GetAltitudeRangeKm(weatherMap.CumulusBaseAllowanceKm());
 	float lowCloudBaseKm = lowAltitudeRange.x;
@@ -2060,7 +2085,7 @@ void PhysicalSky::Reset()
 
 	auto& linearLighting = globals::features::linearLighting;
 
-	bool allGood = IsActive() && ShadersOK() && skySync.loaded && skySync.settings.Enabled && skySync.active;
+	bool allGood = IsActive() && ShadersOK() && skySync.loaded && skySync.settings.Enabled;
 
 	// check worldspace
 	bool worldspaceEnabled = false;
@@ -2086,10 +2111,12 @@ void PhysicalSky::Reset()
 				zBottom = worldspaceIt->second.zBottom;
 		}
 	}
-	bool allowForcedInterior = inInterior && settings.forceEnableAllInteriorCells;
-	allGood &= (worldspaceEnabled || settings.enableAllExteriorCells || allowForcedInterior) && (!inInterior || allowForcedInterior) && !menuArtOpen;
+	allGood &= (inInterior || worldspaceEnabled || settings.enableAllExteriorCells) && !menuArtOpen;
+	skySync.interiorCelestialsRequested.store(allGood && inInterior, std::memory_order_relaxed);
 
-	if (!allGood) {
+	const auto* sky = globals::game::sky;
+	const auto sunDir = allGood ? skySync.GetComputedDirection(sky, SkySync::Caster::Sun) : RE::NiPoint3{};
+	if (!allGood || sunDir.SqrLength() == 0.0f) {
 		lightning.Update(*this, worldspaceID, false);
 		if (skySync.loaded && skySync.settings.Enabled)
 			skySync.workingLightColors = std::nullopt;
@@ -2104,10 +2131,6 @@ void PhysicalSky::Reset()
 	float2 dynres = Util::ConvertToDynamic(res);
 	dynres = { floor(dynres.x), floor(dynres.y) };
 
-	const auto* sky = globals::game::sky;
-	// Match the world-space disc direction in State::UpdateSharedData. SkySync
-	// keeps its raw directions in sky-local coordinates for the caster logic.
-	const auto sunDir = skySync.GetCelestialDirection(sky, SkySync::Caster::Sun);
 	const auto masserDir = skySync.GetComputedDirection(sky, SkySync::Caster::Masser);
 	const auto secundaDir = skySync.GetComputedDirection(sky, SkySync::Caster::Secunda);
 
@@ -2149,6 +2172,7 @@ void PhysicalSky::Reset()
 		.secundaDir = { secundaDir.x, secundaDir.y, secundaDir.z },
 		.secundaColor = secundaDir.SqrLength() > 0.f ? secundaLight : float3(0.f),
 		.enabled = allGood,
+		.directionalLightEnabled = skySync.active,
 		.vanillaMix = settings.vanillaMix,
 		.zBottom = zBottom,
 		.rPlanet = settings.planetRadius / Util::Units::GAME_UNIT_TO_KM,
@@ -2194,7 +2218,7 @@ void PhysicalSky::Reset()
 	cbData.lightningColorIntensity.y = lightningColor.y;
 	cbData.lightningColorIntensity.z = lightningColor.z;
 
-	if (settings.overrideDirLight) {
+	if (settings.overrideDirLight && skySync.active) {
 		const float pbrCompensationMult = linearLighting.IsLinearLightingActive() ? 1.0f : RE::NI_PI;  // Colors should match PBR values when not using linear lighting
 		auto LightConvFn = [pbrCompensationMult](float3 color) {
 			color /= pbrCompensationMult;
@@ -2274,6 +2298,7 @@ void PhysicalSky::Reset()
 	const auto blend = skySync.GetDirectionalLightBlend(sky);
 	const std::array bodyRadii{ cbData.diskAngularRadius.x, cbData.diskAngularRadius.y, cbData.diskAngularRadius.z };
 	cbData.diskAngularRadius.w = std::lerp(bodyRadii[static_cast<size_t>(blend.source)], bodyRadii[static_cast<size_t>(blend.target)], blend.targetWeight);
+	cbData.dirLightDiskSinCos = { std::sin(cbData.diskAngularRadius.w), std::cos(cbData.diskAngularRadius.w), 0.f, 0.f };
 	cbData.dirLightBodyDir = { blend.direction.x, blend.direction.y, blend.direction.z };
 	cbData.dirLightDiskIndex = static_cast<uint>(blend.discBody);
 	const auto discDir = skySync.GetCelestialDirection(sky, blend.discBody);
@@ -2299,6 +2324,8 @@ void PhysicalSky::ReflectionsPrepass()
 		globals::d3d::context->PSSetShaderResources(109, 1, &lightningReflection);
 		std::array srvs = { texTrLut->srv.get(), texSvLut->srv.get(), texApLut->srv.get() };
 		globals::d3d::context->PSSetShaderResources(61, (uint)srvs.size(), srvs.data());
+		ID3D11ShaderResourceView* dirLightTrSrv = texDirLightTr ? texDirLightTr->srv.get() : nullptr;
+		globals::d3d::context->PSSetShaderResources(54, 1, &dirLightTrSrv);
 		ID3D11ShaderResourceView* shadowSrv = texShadowVolume ? texShadowVolume->srv.get() : nullptr;
 		globals::d3d::context->PSSetShaderResources(112, 1, &shadowSrv);
 		auto* shadowMeanSrv = texCloudShadowMean ? texCloudShadowMean->srv.get() : nullptr;
@@ -2491,6 +2518,8 @@ void PhysicalSky::Prepass()
 		globals::d3d::context->PSSetShaderResources(113, 1, &channels);
 		globals::d3d::context->PSSetShaderResources(109, 1, &reflection);
 		globals::d3d::context->PSSetShaderResources(61, (uint)srvs.size(), srvs.data());
+		auto* dirLightTrSrv = texDirLightTr ? texDirLightTr->srv.get() : nullptr;
+		globals::d3d::context->PSSetShaderResources(54, 1, &dirLightTrSrv);
 		auto* skyTailSrv = texSkyTail ? texSkyTail->srv.get() : nullptr;
 		globals::d3d::context->PSSetShaderResources(66, 1, &skyTailSrv);
 		auto* shadowMeanSrv = texCloudShadowMean ? texCloudShadowMean->srv.get() : nullptr;
@@ -2529,11 +2558,11 @@ void PhysicalSky::GenerateLuts()
 		/* ---- DISPATCH ---- */
 		context->CSSetSamplers(0, (int)samplers.size(), samplers.data());
 
-		if (atmosphereLutCache.Update(PhysicalSkyLut::MakeAtmosphereLutKey(cbData))) {
-			// Cached LUTs never self-heal, so bind the constants instead of relying on an earlier pass.
-			ID3D11Buffer* sharedBuffers[2]{ state->sharedDataCB->CB(), state->featureDataCB->CB() };
-			context->CSSetConstantBuffers(5, 2, sharedBuffers);
+		// Cached LUTs never self-heal, so bind the constants instead of relying on an earlier pass.
+		ID3D11Buffer* sharedBuffers[2]{ state->sharedDataCB->CB(), state->featureDataCB->CB() };
+		context->CSSetConstantBuffers(5, 2, sharedBuffers);
 
+		if (atmosphereLutCache.Update(PhysicalSkyLut::MakeAtmosphereLutKey(cbData))) {
 			// -> transmittance
 			uav = texTrLut->uav.get();
 			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
@@ -2554,15 +2583,17 @@ void PhysicalSky::GenerateLuts()
 			globals::profiler->EndPass();
 		}
 
-		// -> sky-view
-		uav = texSvLut->uav.get();
+		// -> sky-view and directional light transmittance
+		ID3D11UnorderedAccessView* svUavs[2] = { texSvLut->uav.get(), texDirLightTr->uav.get() };
 		srvs = { texTrLut->srv.get(), texMsLut->srv.get() };
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+		context->CSSetUnorderedAccessViews(0, 2, svUavs, nullptr);
 		context->CSSetShaderResources(0, (int)srvs.size(), srvs.data());
 		context->CSSetShader(csSvLutGen.get(), nullptr, 0);
 		globals::profiler->BeginPass("PhysicalSky::SkyViewLut");
 		context->Dispatch((kSvLutW + 7) >> 3, (kSvLutH + 7) >> 3, 1);
 		globals::profiler->EndPass();
+		ID3D11UnorderedAccessView* nullDirLightTrUav = nullptr;
+		context->CSSetUnorderedAccessViews(1, 1, &nullDirLightTrUav, nullptr);
 
 		// -> aerial perspective
 		uav = texApLut->uav.get();
@@ -2652,7 +2683,7 @@ void PhysicalSky::AccumShadow()
 		if (auto* directionalShadowBuffer = Deferred::GetSingleton()->directionalShadowLights)
 			directionalShadowLights = directionalShadowBuffer->srv.get();
 		auto srvs = std::array{
-			globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV,
+			REX::W32::AsReal(globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV),
 			globals::deferred->GetDirectionalShadowMap(),
 			static_cast<ID3D11ShaderResourceView*>(nullptr),
 			terrainShadows.IsShadowMapReady() ? terrainShadows.texShadowHeight->srv.get() : nullptr,

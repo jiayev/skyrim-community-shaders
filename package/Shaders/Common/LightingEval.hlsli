@@ -6,7 +6,7 @@
 #include "Common/ColorManagement.hlsli"
 #include "Common/LightDisk.hlsli"
 #include "Common/Math.hlsli"
-#if defined(TRUE_PBR)
+#if defined(TRUE_PBR) || defined(PBR_MATO)
 #	include "Common/PBR.hlsli"
 #elif defined(GRASS_LIGHTING)
 #	include "Common/PBRMath.hlsli"
@@ -31,6 +31,7 @@ DirectContext CreateDirectLightingContext(float3 worldNormal, float3 vertexNorma
 	context.detailedShadow = detailedShadow;
 	context.softShadow = softShadow;
 #if defined(TRUE_PBR)
+	context.frontTransmissionVisibility = 1.0f;
 	context.backTransmissionVisibility = 1.0f;
 	context.coatWorldNormal = normalize(coatWorldNormal);
 	context.coatViewDir = normalize(coatViewDir);
@@ -87,7 +88,7 @@ float3 VanillaSpecular(DirectContext context, float shininess, bool specular, fl
 	lightColorMultiplier *= 0.7 * LightDisk::DiffuseCosine(L.z, context.lightDisk);
 #endif
 
-#if defined(SPARKLE) && !defined(SNOW)
+#if defined(SPARKLE)
 	float3 sparkleUvScale = exp2(float3(1.3, 1.6, 1.9) * log2(abs(SparkleParams.x)).xxx);
 
 	float sparkleColor1 = TexProjDetail.SampleGrad(SampProjDetailSampler, uv * sparkleUvScale.xx, uv_ddx * sparkleUvScale.x, uv_ddy * sparkleUvScale.x).z;
@@ -231,42 +232,73 @@ float3 GetWetnessIndirectLobeWeights(inout IndirectLobeWeights lobeWeights, floa
 }
 #endif
 
+#if defined(PBR_MATO)
+// Reuse light attenuation, disk and shadowing. The base light color has vanilla normalization.
+void AccumulateProjectedLight(inout ProjectedLayer layer, DirectContext context, float3x3 tbnTr, float2 uv)
+{
+	[branch] if (layer.weight > 0)
+	{
+		context.worldNormal = layer.normal;
+		DirectContext pbrContext = context;
+		pbrContext.lightColor *= Color::PBRLightingCompensation;
+
+		DirectLightingOutput lighting;
+		PBR::GetDirectLightInput(lighting, pbrContext, layer.material, tbnTr, uv);
+		lighting.specular *= Color::PBRLightingScale;
+
+#	if defined(WETNESS_EFFECTS)
+		// The non-TRUE_PBR wetness evaluator compensates the film's light color itself.
+		if (layer.wetRoughness < 1)
+			EvaluateWetnessLighting(layer.wetNormal, context, layer.wetRoughness, lighting);
+#	endif
+
+		layer.diffuse += lighting.diffuse;
+		layer.specular += lighting.specular;
+	}
+}
+#endif
+
+#if defined(LIGHTING)
+float3 GetAmbientLighting(float3 normal, float3 position, bool inWorld, bool inReflection)
+{
+	float3 ambient = Color::Ambient(max(0, mul(DirectionalAmbient, float4(normal, 1.0))));
+
+#	if defined(IBL)
+	if (SharedData::iblSettings.EnableIBL) {
+		if (SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection)
+			ambient = ImageBasedLighting::GetStaticDiffuseIBL(normal, SampColorSampler);
+		else
+			ambient = ImageBasedLighting::GetDiffuseIBL(ambient, -normal, position);
+	}
+#	endif
+
+	return ambient;
+}
+#endif
+
 // Only PBR materials and grass have thin surfaces.
 #if defined(TRUE_PBR) || defined(GRASS_LIGHTING)
-// Foliage passes its own opacity to treat sky occluders as canopy. Other thin surfaces pass 1 for opaque occluders.
+// Foliage uses its own opacity as a canopy proxy. An opacity of 1 treats occluders as opaque.
 float3 GetThinSurfaceTransmissionLighting(float3 ambientColor, float3 transmissionWeight, float3 transmissionNormal,
-	float3 worldPosition, float vertexAO, float skyOccluderOpacity, out float3 transmittedAmbientColor
-#	if defined(IBL) && defined(LIGHTING)
-	,
-	SamplerState iblSampler, bool useStaticIBL
-#	endif
+	float3 worldPosition, float vertexAO, float skyOccluderOpacity
 #	if defined(SKYLIGHTING)
 	,
 	sh2 skylightingSH
 #	endif
 )
 {
-#	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
-#		if defined(LIGHTING)
-		if (useStaticIBL)
-			ambientColor = ImageBasedLighting::GetStaticDiffuseIBL(transmissionNormal, iblSampler);
-		else
-#		endif
-			ambientColor = ImageBasedLighting::GetDiffuseIBL(ambientColor, -transmissionNormal, worldPosition);
-	}
+#	if defined(IBL) && defined(GRASS_LIGHTING)
+	if (SharedData::iblSettings.EnableIBL)
+		ambientColor = ImageBasedLighting::GetDiffuseIBL(ambientColor, -transmissionNormal, worldPosition);
 #	endif
-	transmittedAmbientColor = transmissionWeight * ambientColor;
-	float3 diffuseColor = transmittedAmbientColor;
+	float3 transmittedAmbientColor = transmissionWeight * ambientColor;
 #	if defined(SKYLIGHTING)
-	// The ordinary diffuse helper biases downward normals upward. Subsurface needs the requested hemisphere.
-	float skylightingDiffuse = SharedData::InInterior ? 1.0f :
-	                                                    saturate(Skylighting::EvaluateDiffuse(skylightingSH, transmissionNormal, Skylighting::GetFadeOutFactor(worldPosition)) /
-																 max(vertexAO, EPSILON_DIVISION));
-	skylightingDiffuse = PBR::GetFoliageShadowVisibility(skylightingDiffuse, skyOccluderOpacity);
-	Skylighting::ApplySkylighting(diffuseColor, transmittedAmbientColor, transmissionWeight, skylightingDiffuse);
+	// Sample the requested hemisphere so backlighting can use downward normals.
+	float skylightingDiffuse = SharedData::InInterior ? 1.0f : saturate(Skylighting::EvaluateDiffuse(skylightingSH, transmissionNormal, Skylighting::GetFadeOutFactor(worldPosition)) / max(vertexAO, EPSILON_DIVISION));
+	float canopyVisibility = PBR::GetFoliageSkyVisibility(skylightingDiffuse, skyOccluderOpacity);
+	transmittedAmbientColor = Skylighting::ApplyAmbientOcclusion(transmittedAmbientColor, transmissionWeight, canopyVisibility);
 #	endif
-	return diffuseColor;
+	return transmittedAmbientColor;
 }
 #endif
 

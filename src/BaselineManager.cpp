@@ -97,7 +97,7 @@ std::string BaselineManager::ParseBaselineFeatureName(const std::filesystem::pat
 	if (const auto underscore = name.find_last_of('_'); underscore != std::string::npos) {
 		name.erase(0, underscore + 1);
 	}
-	return name;
+	return Feature::CurrentShortName(name);
 }
 
 size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory, const std::string& packId)
@@ -189,7 +189,7 @@ size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory
 	return filesProcessed;
 }
 
-size_t BaselineManager::ApplyBaselines(const std::string& featureName, json& featureJson)
+size_t BaselineManager::ApplyBaselines(const std::string& featureName, json& featureJson, std::span<const std::string> packIds)
 {
 	if (!discovered) {
 		return 0;
@@ -201,7 +201,13 @@ size_t BaselineManager::ApplyBaselines(const std::string& featureName, json& fea
 	const json canonicalShape = featureJson;
 	auto it = featureFileMap.find(featureName);
 	if (it != featureFileMap.end()) {
-		for (size_t index : it->second) {
+		auto order = it->second;
+		if (!packIds.empty()) {
+			order.clear();
+			for (const auto& packId : packIds)
+				std::ranges::copy_if(it->second, std::back_inserter(order), [&](size_t index) { return files[index].packId == packId; });
+		}
+		for (size_t index : order) {
 			auto& file = files[index];
 			PruneUnknownKeys(file, canonicalShape);
 			try {
@@ -518,7 +524,9 @@ void BaselineManager::PruneUnknownKeys(BaselineFile& file, const json& featureJs
 	if (!featureJson.is_object() || featureJson.empty())
 		return;
 	std::vector<std::string> pruned;
-	Util::Settings::PruneUnknownSettingKeys(file.values, featureJson, "", pruned);
+	// Baselines apply before features load.
+	const auto* feature = Feature::FindAnyFeatureByShortName(file.featureName);
+	Util::Settings::PruneUnknownSettingKeys(file.values, featureJson, "", pruned, feature ? feature->GetSettingMapEntrySchemas() : nullptr);
 	if (pruned.empty())
 		return;
 	std::string keys;

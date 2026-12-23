@@ -4,6 +4,8 @@
 #include "ShaderCache.h"
 
 #include <atomic>
+#include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -119,12 +121,21 @@ struct PostProcessFeature : public std::enable_shared_from_this<PostProcessFeatu
 
 	virtual inline void SetupResources() = 0;
 	virtual void ClearShaderCache() = 0;
+	/// Called once a frame while the pass is inactive, to free textures its next Draw can rebuild.
+	virtual void ReleaseIdleResources() {}
 	virtual void RestoreDefaultSettings() = 0;
 
 	virtual void LoadSettings(json& o_json) = 0;
 	virtual void SaveSettings(json& o_json) = 0;
 	/// Rewrites defaults that depend on the current settings; a_settings is shaped like SaveSettings output.
 	virtual void ApplyContextualDefaults(json& a_settings) const { (void)a_settings; }
+	/// Adds the files an exported preset must ship for these settings (path inside the preset -> source file).
+	/// a_settings is shaped like SaveSettings output, but may hold only some of the settings.
+	virtual void CollectPresetFiles(const json& a_settings, std::map<std::string, std::filesystem::path>& a_files) const
+	{
+		(void)a_settings;
+		(void)a_files;
+	}
 	virtual void DrawSettings() = 0;
 
 	/**

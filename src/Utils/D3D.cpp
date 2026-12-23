@@ -1,11 +1,13 @@
 #include "D3D.h"
 
+#include "Buffer.h"
 #include "Deferred.h"
 #include "Feature.h"
 #include "Features/TerrainBlending.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/CompileDedupe.h"
+#include "Utils/FileSystem.h"
 #include "Utils/Format.h"
 #include "Utils/Logging.h"
 #include <DDSTextureLoader.h>
@@ -18,6 +20,34 @@
 
 namespace Util
 {
+	Texture2D* CreateSquareTexture(uint32_t dim, DXGI_FORMAT format, bool unorderedAccess, const char* name)
+	{
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = dim;
+		desc.Height = dim;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = format;
+		desc.SampleDesc = { 1, 0 };
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (unorderedAccess ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+		auto texture = std::make_unique<Texture2D>(desc, name);
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		texture->CreateSRV(srvDesc);
+
+		if (unorderedAccess) {
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+			uavDesc.Format = format;
+			uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+			texture->CreateUAV(uavDesc);
+		}
+		return texture.release();
+	}
+
 	static_assert(MipChainLength(8, 8, 5) == 4);
 	static_assert(MipChainLength(1920, 1080, 5) == 5);
 	static_assert(MipChainLength(0, 0, 5) == 1);
@@ -29,15 +59,15 @@ namespace Util
 			return nullptr;
 		auto& zPrepassCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 		if (globals::deferred && globals::deferred->sceneDepthFinal)
-			return zPrepassCopy.depthSRV;
+			return REX::W32::AsReal(zPrepassCopy.depthSRV);
 
 		auto& tb = globals::features::terrainBlending;
-		if (tb.loaded && tb.settings.Enabled) {
+		if (tb.loaded && tb.BlendsDepth()) {
 			auto* srv = prefer16bit ? (tb.blendedDepthTexture16 ? tb.blendedDepthTexture16->srv.get() : nullptr) : (tb.blendedDepthTexture ? tb.blendedDepthTexture->srv.get() : nullptr);
 			if (srv)
 				return srv;
 		}
-		return zPrepassCopy.depthSRV;
+		return REX::W32::AsReal(zPrepassCopy.depthSRV);
 	}
 
 	ID3D11ShaderResourceView* GetSRVFromRTV(const ID3D11RenderTargetView* a_rtv)
@@ -46,8 +76,8 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_rtv == rt.RTV) {
-						return rt.SRV;
+					if (a_rtv == REX::W32::AsReal(rt.RTV)) {
+						return REX::W32::AsReal(rt.SRV);
 					}
 				}
 			}
@@ -61,8 +91,8 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_srv == rt.SRV || a_srv == rt.SRVCopy) {
-						return rt.RTV;
+					if (a_srv == REX::W32::AsReal(rt.SRV) || a_srv == REX::W32::AsReal(rt.SRVCopy)) {
+						return REX::W32::AsReal(rt.RTV);
 					}
 				}
 			}
@@ -78,7 +108,7 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_srv == rt.SRV || a_srv == rt.SRVCopy) {
+					if (a_srv == REX::W32::AsReal(rt.SRV) || a_srv == REX::W32::AsReal(rt.SRVCopy)) {
 						return std::string(magic_enum::enum_name(static_cast<RENDER_TARGET>(i)));
 					}
 				}
@@ -94,7 +124,7 @@ namespace Util
 			if (auto r = globals::game::renderer) {
 				for (int i = 0; i < RE::RENDER_TARGETS::kTOTAL; i++) {
 					auto rt = r->GetRuntimeData().renderTargets[i];
-					if (a_rtv == rt.RTV) {
+					if (a_rtv == REX::W32::AsReal(rt.RTV)) {
 						return std::string(magic_enum::enum_name(static_cast<RENDER_TARGET>(i)));
 					}
 				}
@@ -178,12 +208,20 @@ namespace Util
 	{
 		std::mutex shaderCompileFailuresMutex;
 		std::unordered_set<std::string> shaderCompileFailures;
+		std::uint64_t shaderCompileGeneration = 0;
 	}
 
 	void ClearShaderCompileFailures()
 	{
 		std::lock_guard lock(shaderCompileFailuresMutex);
+		++shaderCompileGeneration;
 		shaderCompileFailures.clear();
+	}
+
+	std::uint64_t GetShaderCompileFailureGeneration()
+	{
+		std::lock_guard lock(shaderCompileFailuresMutex);
+		return shaderCompileGeneration;
 	}
 
 	// CompileShader's shaders share the main cache's persistent store, which survives cache invalidation.
@@ -203,7 +241,10 @@ namespace Util
 
 			winrt::com_ptr<ID3DBlob> preprocessed;
 			winrt::com_ptr<ID3DBlob> errors;
-			const auto sourceName = Util::WStringToString(filePath);
+			std::error_code ec;
+			const auto canonicalPath = std::filesystem::canonical(filePath, ec);
+			// A relative name gets the working directory's case in #line, which would change the store key between launches.
+			const auto sourceName = Util::PathHelpers::ToUtf8(ec ? std::filesystem::path(filePath) : canonicalPath);
 			if (FAILED(D3DPreprocess(source.data(), source.size(), sourceName.c_str(), macros, include, preprocessed.put(), errors.put())) || !preprocessed)
 				return std::nullopt;
 
@@ -335,14 +376,18 @@ namespace Util
 		winrt::com_ptr<ID3DBlob> shaderErrors;
 
 		const auto failureKey = std::format("{}|{}|{}|{}|{}", str, ProgramType, Program, flags, DefinesToString(macros));
+		std::uint64_t generation;
 		{
 			std::lock_guard lock(shaderCompileFailuresMutex);
 			if (shaderCompileFailures.contains(failureKey))
 				return nullptr;
+			generation = shaderCompileGeneration;
 		}
 		const auto recordFailure = [&]() {
 			std::lock_guard lock(shaderCompileFailuresMutex);
-			shaderCompileFailures.insert(failureKey);
+			// A compile started before an edit must not poison the retry.
+			if (generation == shaderCompileGeneration)
+				shaderCompileFailures.insert(failureKey);
 		};
 
 		if (!std::filesystem::exists(FilePath)) {
@@ -379,7 +424,12 @@ namespace Util
 			SIE::SShaderCache::WriteContentStore(*storeKey, shaderBlob.get());
 
 		ID3D11DeviceChild* shader = nullptr;
-		DX::ThrowIfFailed(CreateShaderObject(device, ProgramType, shaderBlob.get(), &shader));
+		// Returned as a failure, not thrown: async callers read the result through a future.
+		if (const HRESULT hr = CreateShaderObject(device, ProgramType, shaderBlob.get(), &shader); FAILED(hr)) {
+			logger::warn("Shader creation failed for {}:{} (0x{:08X})", str, Program, static_cast<uint32_t>(hr));
+			recordFailure();
+			return nullptr;
+		}
 		Util::SetResourceName(shader, "%s:%s", str.c_str(), Program);
 		if (OutBlob && shader)
 			shaderBlob.copy_to(OutBlob);
@@ -694,5 +744,91 @@ namespace Util
 		}
 
 		return S_OK;
+	}
+
+	FullscreenPassScope::FullscreenPassScope(ID3D11DeviceContext* a_context) :
+		ctx(a_context)
+	{
+		assert(ctx);
+		// Offset-aware CB getters keep firstConstant/numConstants windows; absent on a pre-11.1 context.
+		ctx->QueryInterface(IID_PPV_ARGS(&ctx1));
+		for (UINT i = 0; i < kCBCount; ++i)
+			psNumConstants[i] = vsNumConstants[i] = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
+		// Save all MRT slots, not just slot 0 — a caller may enter with multiple RTVs bound.
+		ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTV, &savedDSV);
+		ctx->RSGetViewports(&numVP, savedVP);
+		ctx->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+		ctx->OMGetDepthStencilState(&savedDSState, &savedStencilRef);
+		ctx->VSGetShader(&savedVS, nullptr, nullptr);
+		ctx->PSGetShader(&savedPS, nullptr, nullptr);
+		ctx->GSGetShader(&savedGS, nullptr, nullptr);
+		ctx->HSGetShader(&savedHS, nullptr, nullptr);
+		ctx->DSGetShader(&savedDS, nullptr, nullptr);
+		ctx->RSGetState(&savedRS);
+		ctx->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, savedPSSamplers);
+		ctx->PSGetShaderResources(0, kPSSRVCount, savedPSSRVs);
+		if (ctx1) {
+			ctx1->PSGetConstantBuffers1(0, kCBCount, savedPSCBs, psFirstConstant, psNumConstants);
+			ctx1->VSGetConstantBuffers1(0, kCBCount, savedVSCBs, vsFirstConstant, vsNumConstants);
+		} else {
+			ctx->PSGetConstantBuffers(0, kCBCount, savedPSCBs);
+			ctx->VSGetConstantBuffers(0, kCBCount, savedVSCBs);
+		}
+		ctx->IAGetInputLayout(&savedIL);
+		ctx->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, savedVB, savedVBStride, savedVBOffset);
+		ctx->IAGetIndexBuffer(&savedIB, &savedIBFormat, &savedIBOffset);
+		ctx->IAGetPrimitiveTopology(&savedTopology);
+	}
+
+	FullscreenPassScope::~FullscreenPassScope()
+	{
+		// Restore targets before SRVs so an outgoing target cannot suppress a saved input.
+		ID3D11ShaderResourceView* nullSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+		ctx->PSSetShaderResources(0, kPSSRVCount, nullSRVs);
+
+		ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTV, savedDSV);
+		ctx->PSSetShaderResources(0, kPSSRVCount, savedPSSRVs);
+		ctx->RSSetViewports(numVP, savedVP);
+		ctx->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+		ctx->OMSetDepthStencilState(savedDSState, savedStencilRef);
+		ctx->VSSetShader(savedVS, nullptr, 0);
+		ctx->PSSetShader(savedPS, nullptr, 0);
+		ctx->GSSetShader(savedGS, nullptr, 0);
+		ctx->HSSetShader(savedHS, nullptr, 0);
+		ctx->DSSetShader(savedDS, nullptr, 0);
+		ctx->RSSetState(savedRS);
+		ctx->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, savedPSSamplers);
+		if (ctx1) {
+			ctx1->PSSetConstantBuffers1(0, kCBCount, savedPSCBs, psFirstConstant, psNumConstants);
+			ctx1->VSSetConstantBuffers1(0, kCBCount, savedVSCBs, vsFirstConstant, vsNumConstants);
+		} else {
+			ctx->PSSetConstantBuffers(0, kCBCount, savedPSCBs);
+			ctx->VSSetConstantBuffers(0, kCBCount, savedVSCBs);
+		}
+		ctx->IASetInputLayout(savedIL);
+		ctx->IASetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, savedVB, savedVBStride, savedVBOffset);
+		ctx->IASetIndexBuffer(savedIB, savedIBFormat, savedIBOffset);
+		ctx->IASetPrimitiveTopology(savedTopology);
+
+		SafeReleaseArray(savedRTV);
+		SafeRelease(savedDSV);
+		SafeRelease(savedBlend);
+		SafeRelease(savedDSState);
+		SafeRelease(savedVS);
+		SafeRelease(savedPS);
+		SafeRelease(savedGS);
+		SafeRelease(savedHS);
+		SafeRelease(savedDS);
+		SafeRelease(savedRS);
+		SafeReleaseArray(savedPSSamplers);
+		for (UINT i = 0; i < kPSSRVCount; ++i)
+			SafeRelease(savedPSSRVs[i]);
+		SafeReleaseArray(savedPSCBs);
+		SafeReleaseArray(savedVSCBs);
+		if (ctx1)
+			ctx1->Release();
+		SafeRelease(savedIL);
+		SafeReleaseArray(savedVB);
+		SafeRelease(savedIB);
 	}
 }  // namespace Util

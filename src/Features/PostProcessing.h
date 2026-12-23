@@ -11,7 +11,6 @@
 #include "PostProcessing/Composite.h"
 #include "PostProcessing/DoF.h"
 #include "PostProcessing/HistogramAutoExposure.h"
-#include "PostProcessing/LUT.h"
 #include "PostProcessing/LensFlare.h"
 #include "PostProcessing/LocalExposure.h"
 #include "PostProcessing/MotionBlur.h"
@@ -63,6 +62,7 @@ struct PostProcessing : Feature
 	void DrawImageSpaceDebug();
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
+	virtual void CollectPresetFiles(const json& a_settings, std::map<std::string, std::filesystem::path>& a_files) const override;
 	virtual void RestoreDefaultSettings() override;
 	virtual void ApplyContextualDefaults(json& a_defaults) const override;
 
@@ -108,7 +108,6 @@ struct PostProcessing : Feature
 		PhysicalLens,
 		Composite,
 		ColorGrading,
-		LUT,
 		Camera,
 		Border,
 		COUNT

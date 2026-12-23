@@ -370,6 +370,7 @@ void TruePBR::DrawSettings()
 				ImGui::TreePop();
 			}
 			if (wasEdited) {
+				UpdateMaterialObjectBinding(selectedPbrMaterialObjectName, *selectedPbrMaterialObject);
 				std::lock_guard lock(BSLightingShaderMaterialPBR::AllMutex);
 				for (auto& [material, extensions] : BSLightingShaderMaterialPBR::All) {
 					if (extensions.materialObjectData == selectedPbrMaterialObject) {
@@ -419,7 +420,14 @@ void TruePBR::RestoreDefaultSettings()
 void TruePBR::SetupResources()
 {
 	SetupTextureSetData();
-	SetupMaterialObjectData();
+	// Live materials and geometries retain their config pointers and indices across renderer setup.
+	if (pbrMaterialObjects.empty())
+		SetupMaterialObjectData();
+
+	for (const auto& [editorId, data] : pbrMaterialObjects) {
+		if (!hybridMaterialBuffers[data.bindingIndex])
+			UpdateMaterialObjectBinding(editorId, data);
+	}
 }
 
 void TruePBR::Prepass()
@@ -580,6 +588,63 @@ bool TruePBR::IsPBRTextureSet(const RE::TESForm* textureSet)
 	return GetPBRTextureSetData(textureSet) != nullptr;
 }
 
+bool TruePBR::IsHybridPass(uint32_t technique) const
+{
+	constexpr auto mask = static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::ProjectedUV) | PassPbrMato;
+	return (technique & mask) == mask;
+}
+
+const RE::BSFixedString& TruePBR::GetMaterialObjectKey() const
+{
+	static const RE::BSFixedString key("CS_PBRMaterialObject");
+	return key;
+}
+
+ID3D11Buffer* TruePBR::GetHybridMaterialBuffer(const RE::BSGeometry* geometry) const
+{
+	if (geometry && !hybridMaterialBuffers.empty()) {
+		const auto* extra = geometry->GetExtraData(GetMaterialObjectKey());
+		if (extra && extra->GetRTTI() == globals::rtti::NiIntegerExtraDataRTTI.get()) {
+			const auto index = static_cast<size_t>(static_cast<const RE::NiIntegerExtraData*>(extra)->value);
+			if (index < hybridMaterialBuffers.size() && hybridMaterialBuffers[index])
+				return hybridMaterialBuffers[index]->CB();
+		}
+	}
+	return nullptr;
+}
+
+void TruePBR::UpdateMaterialObjectBinding(std::string_view editorId, const PBRMaterialObjectData& data)
+{
+	struct alignas(16) Constants
+	{
+		std::array<float, 3> colorScale;
+		float roughness;
+		float specularLevel;
+		uint32_t glintEnabled;
+		uint32_t padding[2];
+		std::array<float, 4> glint;
+	};
+	static_assert(offsetof(Constants, glint) == 32);
+	static_assert(sizeof(Constants) == 48);
+	const auto& g = data.glintParameters;
+	const Constants constants{ data.baseColorScale, data.roughness, data.specularLevel, g.enabled, {},
+		{ g.screenSpaceScale, 40.f - g.logMicrofacetDensity, g.microfacetRoughness, g.densityRandomization } };
+	auto& binding = hybridMaterialBuffers[data.bindingIndex];
+	try {
+		if (binding) {
+			binding->Update(constants);
+			return;
+		}
+
+		// A non-null slot makes the pass eligible for hybrid lighting. Publish only after the first upload.
+		auto buffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<Constants>(), "TruePBR::HybridMaterialObject");
+		buffer->Update(constants);
+		binding = std::move(buffer);
+	} catch (const std::exception& e) {
+		logger::warn("[TruePBR] Failed to upload hybrid material object {}: {}", editorId, e.what());
+	}
+}
+
 void TruePBR::SetupMaterialObjectData()
 {
 	if (enableVerboseJsonLogging) {
@@ -596,6 +661,11 @@ void TruePBR::SetupMaterialObjectData()
 			logger::error("Failed to deserialize config for {}: {}.", editorId, e.what());
 			return false;
 		} }, enableVerboseJsonLogging);
+
+	hybridMaterialBuffers.resize(pbrMaterialObjects.size());
+	int32_t index = 0;
+	for (auto& [_, data] : pbrMaterialObjects)
+		data.bindingIndex = index++;
 }
 
 TruePBR::PBRMaterialObjectData* TruePBR::GetPBRMaterialObjectData(const RE::TESForm* materialObject)
@@ -659,7 +729,7 @@ namespace Permutations
 		constexpr std::array projectedUvFlags{ Deferred, AnisoLighting, DoAlphaTest, Snow };
 		constexpr std::array lodObjectsFlags{ Deferred, WorldMap, DoAlphaTest, ProjectedUV };
 		constexpr std::array treeFlags{ Deferred, AnisoLighting, Skinned, DoAlphaTest };
-		constexpr std::array landFlags{ Deferred, AnisoLighting, LandscapeSeams };
+		constexpr std::array landFlags{ Deferred, AnisoLighting };
 
 		constexpr uint32_t defaultConstantFlags = static_cast<uint32_t>(TruePbr) | static_cast<uint32_t>(VC);
 		constexpr uint32_t projectedUvConstantFlags = static_cast<uint32_t>(TruePbr) | static_cast<uint32_t>(VC) | static_cast<uint32_t>(ProjectedUV);
@@ -673,11 +743,16 @@ namespace Permutations
 		std::unordered_set<uint32_t> result;
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, defaultFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, projectedUvFlagValues, result);
+		if (!globals::features::truePBR.pbrMaterialObjects.empty()) {
+			const auto hybridFlags = GenerateFlagPermutations(std::array{ Deferred, DoAlphaTest, AnisoLighting },
+				static_cast<uint32_t>(PbrMato) | static_cast<uint32_t>(VC) | static_cast<uint32_t>(ProjectedUV));
+			AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, hybridFlags, result);
+			AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::Envmap, hybridFlags, result);
+		}
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::LODObjects, lodObjectsFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::LODObjectHD, lodObjectsFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::TreeAnim, treeFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::MTLand, landFlagValues, result);
-		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::MTLandLODBlend, landFlagValues, result);
 		return result;
 	}
 
@@ -721,7 +796,7 @@ struct ExtendedRendererState
 
 	void SetPSTexture(size_t textureIndex, RE::BSGraphics::Texture* newTexture)
 	{
-		ID3D11ShaderResourceView* resourceView = newTexture ? newTexture->resourceView : nullptr;
+		auto* resourceView = newTexture ? REX::W32::AsReal(newTexture->resourceView) : nullptr;
 		//if (PSTexture[textureIndex] != resourceView)
 		{
 			PSTexture[textureIndex] = resourceView;
@@ -846,7 +921,23 @@ struct BSLightingShaderProperty_LoadBinary
 
 static bool IsPBRShaderProperty(const RE::BSShaderProperty* property)
 {
-	return property->material != nullptr && property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting) && (property->material->GetFeature() == RE::BSShaderMaterial::Feature::kDefault || property->material->GetFeature() == RE::BSShaderMaterial::Feature::kMultiTexLandLODBlend);
+	// A plugin can swap a PBR property's material for a vanilla one with the same feature and leave the flag set.
+	const auto* material = property->material;
+	return property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting) &&
+	       (IsMaterialOfType<BSLightingShaderMaterialPBR>(material) || IsMaterialOfType<BSLightingShaderMaterialPBRLandscape>(material));
+}
+
+/** @brief False when BSLightingShader_SetupMaterial would cast the material to the other PBR class; vanilla picks the technique from property flags. */
+static bool PBRMaterialMatchesTechnique(SIE::ShaderCache::LightingShaderTechniques technique, bool landscapeMaterial)
+{
+	using enum SIE::ShaderCache::LightingShaderTechniques;
+	if (technique == MTLand || technique == MTLandLODBlend) {
+		return landscapeMaterial;
+	}
+	if (technique == None || technique == TreeAnim) {
+		return !landscapeMaterial;
+	}
+	return true;
 }
 
 /** @brief Returns the values of a NiFloatsExtraData block, or an empty span when it is absent or malformed. */
@@ -928,6 +1019,9 @@ struct BSLightingShaderProperty_GetRenderPasses
 		const auto issEnabledAndInteriorWithSun = globals::features::interiorSun.loaded && globals::features::interiorSun.isInteriorWithSun;
 
 		const bool isPbr = IsPBRShaderProperty(property);
+		const bool isPbrLandscape = isPbr && IsMaterialOfType<BSLightingShaderMaterialPBRLandscape>(property->material);
+		const bool hybrid = !isPbr && property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV) &&
+		                    globals::features::truePBR.GetHybridMaterialBuffer(geometry);
 
 		auto currentPass = renderPasses->head;
 		while (currentPass != nullptr) {
@@ -935,11 +1029,11 @@ struct BSLightingShaderProperty_GetRenderPasses
 				auto lightingTechnique = currentPass->passEnum - SIE::ShaderCache::LightingTechniqueStart;
 				auto lightingFlags = lightingTechnique & ~(~0u << 24);
 				auto lightingType = SIE::ShaderCache::GetLightingPassTechnique(currentPass->passEnum);
-				lightingFlags &= ~(static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::TruePbr) | static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Deferred));
-				if (isPbr) {
+				lightingFlags &= ~(static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::TruePbr) | TruePBR::PassPbrMato);
+				if (isPbr && PBRMaterialMatchesTechnique(lightingType, isPbrLandscape)) {
 					lightingFlags |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::TruePbr);
 					lightingFlags &= ~static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Specular);
-					if (property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape)) {
+					if (isPbrLandscape) {
 						auto* material = static_cast<BSLightingShaderMaterialPBRLandscape*>(property->material);
 						if (material->HasGlint()) {
 							lightingFlags |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AnisoLighting);
@@ -950,6 +1044,12 @@ struct BSLightingShaderProperty_GetRenderPasses
 							lightingFlags |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AnisoLighting);
 						}
 					}
+				} else if (hybrid && (lightingFlags & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::ProjectedUV))) {
+					using enum SIE::ShaderCache::LightingShaderTechniques;
+					// Parallax and multilayer techniques use the projection texture slots themselves.
+					if (lightingType == None || lightingType == Glowmap || lightingType == Envmap || lightingType == TreeAnim ||
+						lightingType == LODObjects || lightingType == LODObjectHD)
+						lightingFlags |= TruePBR::PassPbrMato;
 				}
 
 				if (issEnabledAndInteriorWithSun)
@@ -1306,6 +1406,26 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 
 struct BSLightingShader_SetupGeometry
 {
+	// Vanilla needs the point-light count in bits 3-5. Pixel lookups during setup need the pass flags there.
+	static constexpr uint32_t LightCountMask = 0b111000u;
+	struct Technique
+	{
+		uint32_t withLightCount;
+		uint32_t original;
+
+		uint32_t ForPixelLookup(uint32_t technique) const
+		{
+			// A projected lookup can already have unrelated flags masked or remapped by the caller.
+			// Restore only the count field and the flags temporarily changed for native PBR.
+			if ((technique & original & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::ProjectedUV)) != 0) {
+				const auto setupMask = LightCountMask | (withLightCount ^ original);
+				return (technique & ~setupMask) | (original & setupMask);
+			}
+			return technique == withLightCount ? original : technique;
+		}
+	};
+	static inline thread_local Technique activeTechnique{};
+
 	static void thunk(RE::BSLightingShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 	{
 		const auto originalTechnique = shader->currentRawTechnique;
@@ -1315,12 +1435,18 @@ struct BSLightingShader_SetupGeometry
 			shader->currentRawTechnique ^= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AnisoLighting);
 		}
 
-		shader->currentRawTechnique &= ~0b111000u;
-		shader->currentRawTechnique |= (std::min((pass->numLights - 1), 7) << 3);
+		shader->currentRawTechnique &= ~LightCountMask;
+		shader->currentRawTechnique |= (std::clamp(pass->numLights - 1, 0, 7) << 3);
 
+		const auto previous = std::exchange(activeTechnique, Technique{ shader->currentRawTechnique, originalTechnique });
 		func(shader, pass, renderFlags);
-
+		activeTechnique = previous;
 		shader->currentRawTechnique = originalTechnique;
+		const auto& truePBR = globals::features::truePBR;
+		if (truePBR.IsHybridPass(originalTechnique)) {
+			auto* buffer = truePBR.GetHybridMaterialBuffer(pass->geometry);
+			globals::d3d::context->PSSetConstantBuffers(8, 1, &buffer);
+		}
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -1329,9 +1455,13 @@ struct BSLightingShader_GetPixelTechnique
 {
 	static uint32_t thunk(uint32_t rawTechnique)
 	{
-		uint32_t pixelTechnique = rawTechnique;
+		const auto passTechnique = BSLightingShader_SetupGeometry::activeTechnique.ForPixelLookup(rawTechnique);
 
-		pixelTechnique &= ~0b111000000u;
+		uint32_t pixelTechnique = passTechnique & ~0b111000000u;
+		if (globals::features::truePBR.IsHybridPass(passTechnique)) {
+			pixelTechnique &= ~TruePBR::PassPbrMato;
+			pixelTechnique |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::PbrMato);
+		}
 		if ((pixelTechnique & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::ModelSpaceNormals)) == 0) {
 			pixelTechnique &= ~static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Skinned);
 		}
@@ -1495,14 +1625,12 @@ bool TruePBR::TESObjectLAND_SetupMaterial(RE::TESObjectLAND* land)
 void TruePBR::SetupGrassMaterial(RE::BSLightingShaderProperty* sourceProperty, RE::BSLightingShaderProperty* grassProperty)
 {
 	if (!loaded || sourceProperty == nullptr || grassProperty == nullptr ||
-		!sourceProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting)) {
+		!sourceProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting) ||
+		!IsMaterialOfType<BSLightingShaderMaterialPBR>(sourceProperty->material)) {
 		return;
 	}
 
 	auto* sourceMaterial = static_cast<BSLightingShaderMaterialPBR*>(sourceProperty->material);
-	if (sourceMaterial == nullptr) {
-		return;
-	}
 
 	// Populate the material before it is interned.
 	BSLightingShaderMaterialPBR grassMaterial;
@@ -1720,7 +1848,8 @@ struct BSGrassShaderProperty_GetRenderPasses
 	static RE::BSShaderProperty::RenderPassArray* thunk(RE::BSLightingShaderProperty* property, RE::BSGeometry* geometry, std::uint32_t renderFlags, RE::BSShaderAccumulator* accumulator)
 	{
 		auto* renderPasses = func(property, geometry, renderFlags, accumulator);
-		if (renderPasses == nullptr || !property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMenuScreen)) {
+		if (renderPasses == nullptr || !property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMenuScreen) ||
+			!IsMaterialOfType<BSLightingShaderMaterialPBR>(property->material)) {
 			return renderPasses;
 		}
 
@@ -1747,7 +1876,7 @@ struct BSGrassShader_SetupTechnique
 		auto* renderer = globals::game::renderer;
 
 		uint32_t shaderDescriptor = static_cast<uint32_t>(SIE::ShaderCache::GrassShaderTechniques::TruePbr);
-		if (graphicsState->useEarlyZ) {
+		if (graphicsState->GetUseEarlyZ()) {
 			shaderDescriptor |= static_cast<uint32_t>(SIE::ShaderCache::GrassShaderFlags::AlphaTest);
 		}
 
@@ -1824,15 +1953,15 @@ struct TESBoundObject_Clone3D
 			auto* stat = static_cast<RE::TESObjectSTAT*>(ref->data.objectReference);
 			RE::BGSMaterialObject* currentMato = stat->data.materialObj;
 
-			// Resolve PBR MATO data: non-null applies MATO to geometries with
-			// fork-before-write protection; null means no PBR config and is a no-op.
 			auto* pbrData = (currentMato != nullptr && currentMato->directionalData.singlePass) ? truePBR->GetPBRMaterialObjectData(currentMato) : nullptr;
 
 			if (pbrData != nullptr) {
-				RE::BSVisit::TraverseScenegraphGeometries(result, [pbrData, ref](RE::BSGeometry* geometry) {
+				RE::NiPointer<RE::NiIntegerExtraData> tag;
+				RE::BSVisit::TraverseScenegraphGeometries(result, [truePBR, pbrData, ref, &tag](RE::BSGeometry* geometry) {
 					if (auto* shaderProperty = static_cast<RE::BSShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get())) {
 						if (shaderProperty->GetMaterialType() == RE::BSShaderMaterial::Type::kLighting &&
-							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting)) {
+							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexLighting) &&
+							IsMaterialOfType<BSLightingShaderMaterialPBR>(shaderProperty->material)) {
 							if (auto* material = static_cast<BSLightingShaderMaterialPBR*>(shaderProperty->material)) {
 								auto& ext = BSLightingShaderMaterialPBR::GetExtensions(material);
 								const auto prevOwnerRefID = ext.lastOwnerRefFormID;
@@ -1871,6 +2000,13 @@ struct TESBoundObject_Clone3D
 								targetExt.materialObjectData = pbrData;
 								targetExt.lastOwnerRefFormID = ref->GetFormID();
 							}
+						} else if (shaderProperty->GetMaterialType() == RE::BSShaderMaterial::Type::kLighting && !IsPBRShaderProperty(shaderProperty)) {
+							// Vanilla materials can be shared by unrelated statics. Tag only the geometry in this clone.
+							const auto& key = truePBR->GetMaterialObjectKey();
+							if (!tag)
+								tag.reset(RE::NiIntegerExtraData::Create(key, pbrData->bindingIndex));
+							geometry->RemoveExtraData(key);
+							geometry->AddExtraData(tag.get());
 						}
 					}
 
@@ -1926,6 +2062,9 @@ struct PBR_BSLightingShader_SetupMaterial
 {
 	static void thunk(RE::BSLightingShader* shader, RE::BSLightingShaderMaterialBase const* material)
 	{
+		if (!material)
+			return;
+
 		if (globals::features::truePBR.BSLightingShader_SetupMaterial(shader, material)) {
 			return;
 		}
@@ -2001,6 +2140,11 @@ void TruePBR::SetupDefaultPBRLandTextureSet()
 			defaultLandTextureSetReplaced = true;
 		}
 	}
+}
+
+ID3D11ShaderResourceView* TruePBR::GetLandscapeDisplacementSRV(uint32_t layer) const
+{
+	return layer < BSLightingShaderMaterialPBRLandscape::NumTiles ? extendedRendererState.PSTexture[layer] : nullptr;
 }
 
 void TruePBR::SetShaderResources(ID3D11DeviceContext* a_context)

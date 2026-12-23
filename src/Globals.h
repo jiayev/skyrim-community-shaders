@@ -1,16 +1,17 @@
 #pragma once
 
 #include <atomic>
+#include <d3d11.h>
 
 struct CloudShadows;
 struct DynamicCubemaps;
 struct VolumetricShadows;
+struct ExtendedHorizon;
 struct ExtendedMaterials;
 struct GrassCollision;
 struct GrassLighting;
 struct GrassOptimizations;
 struct HairSpecular;
-struct HorizonFix;
 struct IBL;
 struct LightLimitFix;
 struct LinearLighting;
@@ -18,7 +19,7 @@ struct LODBlending;
 struct InteriorSun;
 struct PhysicalSky;
 struct ProceduralSun;
-struct RainRefraction;
+struct RealRain;
 struct ScreenSpaceGI;
 struct ScreenSpaceShadows;
 struct Skylighting;
@@ -35,6 +36,7 @@ class ViewAtmosphere;
 struct WaterEffects;
 struct PerformanceOverlay;
 struct WetnessEffects;
+struct WindFeature;
 struct ExtendedTranslucency;
 struct Upscaling;
 class Profiler;
@@ -47,6 +49,7 @@ struct ScreenshotFeature;
 struct Skin;
 struct SceneManager;
 struct ProceduralAurora;
+struct AtmosphericOptics;
 
 class State;
 class Deferred;
@@ -56,6 +59,7 @@ class RenderDoc;
 class RemoteControl;
 class Menu;
 class SceneSettingsManager;
+class TerrainHeightMap;
 class HiZPyramid;
 
 namespace SIE
@@ -103,12 +107,12 @@ namespace globals
 		extern CloudShadows cloudShadows;
 		extern DynamicCubemaps dynamicCubemaps;
 		extern VolumetricShadows volumetricShadows;
+		extern ExtendedHorizon extendedHorizon;
 		extern ExtendedMaterials extendedMaterials;
 		extern GrassCollision grassCollision;
 		extern GrassLighting grassLighting;
 		extern GrassOptimizations grassOptimizations;
 		extern HairSpecular hairSpecular;
-		extern HorizonFix horizonFix;
 		extern IBL ibl;
 		extern LightLimitFix lightLimitFix;
 		extern LinearLighting linearLighting;
@@ -116,7 +120,7 @@ namespace globals
 		extern InteriorSun interiorSun;
 		extern PhysicalSky physicalSky;
 		extern ProceduralSun proceduralSun;
-		extern RainRefraction rainRefraction;
+		extern RealRain realRain;
 		extern ScreenSpaceGI screenSpaceGI;
 		extern ScreenSpaceShadows screenSpaceShadows;
 		extern Skylighting skylighting;
@@ -133,6 +137,7 @@ namespace globals
 		extern WaterEffects waterEffects;
 		extern PerformanceOverlay performanceOverlay;
 		extern WetnessEffects wetnessEffects;
+		extern WindFeature wind;
 		extern ExtendedTranslucency extendedTranslucency;
 		extern Upscaling upscaling;
 		extern HDRDisplay hdrDisplay;
@@ -149,6 +154,7 @@ namespace globals
 		extern SceneManager sceneManager;
 		extern PostProcessing postProcessing;
 		extern ProceduralAurora proceduralAurora;
+		extern AtmosphericOptics atmosphericOptics;
 
 	}
 
@@ -225,6 +231,7 @@ namespace globals
 		extern float* deltaTime;
 		extern RE::BSUtilityShader* utilityShader;
 		extern RE::PlayerCharacter* player;
+		extern RE::BGSGrassManager* grassManager;
 		extern RE::Sky* sky;
 		extern RE::UI* ui;
 		extern RE::Calendar* calendar;
@@ -234,7 +241,7 @@ namespace globals
 
 		extern RE::BSGraphics::PixelShader** currentPixelShader;
 		extern RE::BSGraphics::VertexShader** currentVertexShader;
-		extern REX::EnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags;
+		extern REX::TEnumSet<RE::BSGraphics::ShaderFlags, uint32_t>* stateUpdateFlags;
 
 		extern RE::Setting* bEnableLandFade;
 		extern RE::Setting* bShadowsOnGrass;
@@ -265,6 +272,7 @@ namespace globals
 	extern Menu* menu;
 	extern SIE::ShaderCache* shaderCache;
 	extern Profiler* profiler;
+	extern TerrainHeightMap* terrainHeightMap;
 	extern HiZPyramid* hiZPyramid;
 	extern SceneSettingsManager* sceneSettingsManager;
 

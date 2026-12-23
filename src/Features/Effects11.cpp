@@ -13,6 +13,7 @@
 #include "Deferred.h"
 #include "Globals.h"
 #include "IBL.h"
+#include "InteriorSun.h"
 #include "PostProcessing.h"
 #include "PostProcessingMode.h"
 #include "Presets/UnifiedPresetCatalog.h"
@@ -39,11 +40,19 @@ namespace
 		return volumetricLighting;
 	}
 
+	/** @brief Whether Interior Sun lights the current cell; reads the cell itself, since sky updates can precede
+	 *  Interior Sun's early prepass on a cell change. */
+	bool InInteriorSunCell()
+	{
+		const auto* tes = globals::game::tes;
+		return globals::features::interiorSun.loaded && tes && InteriorSun::IsInteriorWithSun(tes->interiorCell);
+	}
+
 	/** @brief Largest radiance the main render target can hold; the procedural sun is encoded below it for alpha blending. */
 	float GetMainTargetRadianceLimit()
 	{
 		const auto renderer = globals::game::renderer;
-		const auto rtv = renderer ? renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].RTV : nullptr;
+		const auto rtv = renderer ? REX::W32::AsReal(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].RTV) : nullptr;
 		if (!rtv)
 			return 1.0f;
 
@@ -351,7 +360,7 @@ Effects11::PerFrame Effects11::GetCommonBufferData()
 	data.VolumetricFogEnableLighting = settingManager.GetValue<bool>("EnableLighting", "VOLUMETRICFOG");
 	data.VolumetricFogEnableShadows = settingManager.GetValue<bool>("EnableShadows", "VOLUMETRICFOG");
 
-	data.GameVolumetricRaysDisableDithering = settingManager.GetValue<bool>("DisableGameDithering", "GAMEVOLUMETRICRAYS");
+	data.GameVolumetricRaysDisableDithering = !InInteriorSunCell() && settingManager.GetValue<bool>("DisableGameDithering", "GAMEVOLUMETRICRAYS");
 	const auto& gameVolumetricLighting = GetGameVolumetricLighting();
 	// Interiors light VL from the lighting template, which the sunlight grade never touched
 	data.GameVolumetricRaysLightScale = Util::IsInterior() ? float3{ 1.0f, 1.0f, 1.0f } : directLightingUngradeScale;
@@ -685,7 +694,8 @@ float3 Effects11::GradeSkyColors(std::span<RE::NiColor, RE::TESWeather::ColorTyp
 
 	float rawSunMean = 0.0f;
 	float sunGradingRatio = 1.0f;
-	{
+	// Interior Sun cells keep the incoming sunlight colour and intensity
+	if (!InInteriorSunCell()) {
 		auto& dirLightColor = a_colors[(uint)RE::TESWeather::ColorTypes::kSunlight];
 
 		auto dirLightColorF3 = NiToF3(dirLightColor);
@@ -955,10 +965,16 @@ void Effects11::OverrideWeather(RE::Sky* a_sky)
 		}
 	}
 
-	{
+	// Cells lit by Interior Sun keep the game's rays, so scene and Interior Sun settings still shape the beams. Elsewhere,
+	// presets zero [GAMEVOLUMETRICRAYS] interior values since vanilla interiors have no sun VL; keep the game's value there
+	if (!InInteriorSunCell()) {
+		auto applyMultiplier = [interior = Util::IsInterior()](float& a_value, float a_multiplier) {
+			if (!interior || a_multiplier > 0.0f)
+				a_value *= a_multiplier;
+		};
 		auto& volumetricLighting = GetGameVolumetricLighting();
-		volumetricLighting.intensity *= settingManager.GetInterpolatedTimeOfDayValue("Intensity", "GAMEVOLUMETRICRAYS");
-		volumetricLighting.samplingRepartition.rangeFactor *= settingManager.GetInterpolatedTimeOfDayValue("RangeFactor", "GAMEVOLUMETRICRAYS");
+		applyMultiplier(volumetricLighting.intensity, settingManager.GetInterpolatedTimeOfDayValue("Intensity", "GAMEVOLUMETRICRAYS"));
+		applyMultiplier(volumetricLighting.samplingRepartition.rangeFactor, settingManager.GetInterpolatedTimeOfDayValue("RangeFactor", "GAMEVOLUMETRICRAYS"));
 	}
 }
 
@@ -1194,7 +1210,7 @@ void Effects11::DrawVolumetricRays()
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 
 	D3D11_TEXTURE2D_DESC mainTexDesc{};
-	main.texture->GetDesc(&mainTexDesc);
+	REX::W32::AsReal(main.texture)->GetDesc(&mainTexDesc);
 	float2 resolution = { static_cast<float>(mainTexDesc.Width), static_cast<float>(mainTexDesc.Height) };
 	resolution = Util::ConvertToDynamic(resolution);
 	uint32_t dynWidth = static_cast<uint32_t>(resolution.x);
@@ -1307,7 +1323,7 @@ void Effects11::DrawVolumetricRays()
 	// Pass 4: Apply blurred shadow with color → main RT (additive)
 	{
 		profiler->BeginPass("Effects11::VolumetricRays Pass 3");
-		ID3D11RenderTargetView* rtv = main.RTV;
+		ID3D11RenderTargetView* rtv = REX::W32::AsReal(main.RTV);
 		context->OMSetRenderTargets(1, &rtv, nullptr);
 		context->RSSetViewports(1, &viewport);
 
@@ -1426,7 +1442,7 @@ void Effects11::DrawSunRays()
 	auto& main = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 
 	D3D11_TEXTURE2D_DESC mainTexDesc{};
-	main.texture->GetDesc(&mainTexDesc);
+	REX::W32::AsReal(main.texture)->GetDesc(&mainTexDesc);
 	const float2 resolution = Util::ConvertToDynamic(float2{ static_cast<float>(mainTexDesc.Width), static_cast<float>(mainTexDesc.Height) });
 	const uint32_t halfTexWidth = (mainTexDesc.Width + 1) / 2;
 	const uint32_t halfTexHeight = (mainTexDesc.Height + 1) / 2;
@@ -1502,7 +1518,7 @@ void Effects11::DrawSunRays()
 
 	data.stepCount = compositeSteps[qualityIndex];
 	data.useNoise = qualityIndex == 4;
-	drawPass(sunRaysCompositePS, main.RTV, sunRaysTexB->srv.get(), viewport, additiveBlendState.get(), "Effects11::SunRays Composite");
+	drawPass(sunRaysCompositePS, REX::W32::AsReal(main.RTV), sunRaysTexB->srv.get(), viewport, additiveBlendState.get(), "Effects11::SunRays Composite");
 
 	stateBackup.Restore(context);
 	stateBackup.Release();

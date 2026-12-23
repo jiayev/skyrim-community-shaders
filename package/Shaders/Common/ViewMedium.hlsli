@@ -32,7 +32,14 @@ namespace ViewMedium
 		return result;
 	}
 
-	ViewAtmosphere::Medium SampleViewMedium(float3 position, float2 screenUV, SamplerState samplerState, bool fullCloudRay)
+	/**
+	 * @brief The view's fog and atmosphere in front of position, with the main view's clouds in front of it.
+	 * @param fullCloudRay Take the clouds along the whole ray, as for a backdrop.
+	 * @param cloudFadeShare 0 fades a cloud in over the 40 m past its depth. Above 0, over this share of the cloud's
+	 * distance, centred on its depth: the cloud depth texture is low resolution, and a short fade traces its blocks
+	 * across anything that rises into the cloud.
+	 */
+	ViewAtmosphere::Medium SampleViewMedium(float3 position, float2 screenUV, SamplerState samplerState, bool fullCloudRay, float cloudFadeShare)
 	{
 		const bool unified = ViewAtmosphere::Enabled();
 		if (fullCloudRay && unified)
@@ -55,7 +62,8 @@ namespace ViewMedium
 			const float4 metadata = TexMediumCloudDepth.SampleLevel(samplerState, sampleUv, 0);
 			cloudDistance = metadata.x * 1000.0 / GAME_UNIT_TO_M;
 			if (!fullCloudRay)
-				visibility = saturate((distance - cloudDistance) * GAME_UNIT_TO_M * 0.025);
+				visibility = cloudFadeShare > 0.0 ? saturate(0.5 + (distance - cloudDistance) / max(cloudFadeShare * cloudDistance, 1e-3)) :
+				                                    saturate((distance - cloudDistance) * GAME_UNIT_TO_M * 0.025);
 		}
 
 		if (visibility <= 0.0)
@@ -78,9 +86,14 @@ namespace ViewMedium
 		return medium;
 	}
 
+	ViewAtmosphere::Medium SampleViewMedium(float3 position, float2 screenUV, SamplerState samplerState, bool fullCloudRay)
+	{
+		return SampleViewMedium(position, screenUV, samplerState, fullCloudRay, 0.0);
+	}
+
 	ViewAtmosphere::Medium SampleViewMedium(float3 position, float2 screenUV, SamplerState samplerState)
 	{
-		return SampleViewMedium(position, screenUV, samplerState, false);
+		return SampleViewMedium(position, screenUV, samplerState, false, 0.0);
 	}
 
 	float3 CompositeViewMedium(float3 color, float3 position, float2 screenUV, SamplerState samplerState, bool fullCloudRay)

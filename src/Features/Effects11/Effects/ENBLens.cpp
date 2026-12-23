@@ -4,7 +4,7 @@
 
 void ENBLens::Execute()
 {
-	// Get common textures for input/output
+	hasOutput = false;
 	auto& textureManager = TextureManager::GetSingleton();
 
 	auto textureHDRTemp = textureManager.GetCommonTexture("TextureHDRTemp");
@@ -23,6 +23,7 @@ void ENBLens::Execute()
 
 	[[maybe_unused]] auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(GetSelectedTechnique(), downsampledInputSRV, *textureLens, *textureHDRTemp);
 
+	hasOutput = executed;
 	if (executed && !inOutput) {
 		textureManager.SwapTextures("TextureLens", "TextureHDRTemp");
 	}
@@ -37,5 +38,5 @@ void ENBLens::UpdateEffectVariables()
 	SetShaderResourceVariable("TextureDownsampled", TextureManager::GetSingleton().GetDownsampleTexture());
 
 	// Set original texture, not typically used due to aliasing
-	SetShaderResourceVariable("TextureOriginal", globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].SRV);
+	SetShaderResourceVariable("TextureOriginal", REX::W32::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].SRV));
 }

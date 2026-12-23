@@ -86,10 +86,17 @@ public:
 	LARGE_INTEGER frameStartTime;
 	bool frameTimingActive = false;
 
-	/** @brief Per-draw-call hook: updates feature state, constant buffers, and overlay. */
-	void Draw();
+	/**
+	 * @brief Per-draw-call hook: updates feature state, constant buffers, and overlay.
+	 * @param a_isCompute True when the engine is setting up a compute dispatch rather than a draw.
+	 */
+	void Draw(bool a_isCompute);
 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
 	void Debug();
+	/** @brief Queue loading menu edges without touching render resources. */
+	static void RegisterSceneTransitions();
+	/** @brief Drain transitions before the frame's first rendering pass. */
+	void DispatchSceneTransitions();
 	/** @brief Per-frame reset: advances timer, caches menu state, resets descriptors and frame counters. */
 	void Reset();
 
@@ -234,9 +241,10 @@ public:
 	/**
 	 * @brief Saves the named core settings that differ from the last save in one write, without a full Save.
 	 * @param paths JSON pointers into the user config naming core settings, e.g. "/Menu/RecentFeatures".
+	 * @param force Write every named setting, even one equal to the last save (it may be absent from disk).
 	 * @return True when nothing differed or the write succeeded.
 	 */
-	bool SaveCoreSettings(std::span<const std::string_view> paths);
+	bool SaveCoreSettings(std::span<const std::string_view> paths, bool force = false);
 
 	/**
 	 * @brief A feature's settings in the layers beneath the user's edits: defaults with the enabled Baseline packs applied.
@@ -426,6 +434,8 @@ public:
 		ProjectedTextureIsSRGB = 1 << 12,
 		GrassPBR = 1 << 13,
 		IsSecunda = 1 << 14,
+		WaterFlowmapAtlas = 1 << 15,  ///< Water draw whose ObjectUV and CellTexCoordOffset hold Unified Water flowmap atlas values
+		HairNormalFlow = 1 << 16,     ///< Hair normal map holds the normal xy in RG and the flow xy in BA (HairSpecular)
 	};
 
 	/** @brief Bitflags describing extra feature-specific properties related to terrain displacement and material models. */
@@ -439,10 +449,12 @@ public:
 		THLand5HasDisplacement = 1 << 5,
 		ETMaterialModel = 0b111 << 6,
 		THLandHasDisplacement = 1 << 9,
-		TVMeshVariation = 1 << 10
+		TVMeshVariation = 1 << 10,
+		TerrainNoBlend = 1 << 11
 	};
 
 	bool inWorld = false;
+	bool worldRenderedThisFrame = false;  // Main_RenderWorld ran this frame; Reset() clears it after Present
 	bool activeReflections = false;
 
 	// Cached menu open states, updated once per frame in Reset().
@@ -516,6 +528,14 @@ public:
 		// Model-space height of the grass mesh being drawn, for root-to-tip canopy occlusion.
 		float GrassCanopyHeight;
 
+		// Extended Materials height pyramid slices of the draw's height sources, two 16-bit
+		// slices per element (ExtendedMaterials::PrepareHeightPyramids).
+		uint HeightPyramidSlices[4];
+
+		// Interior Sun window glow scale for the current lighting draw; 1 leaves emittance unchanged.
+		float MaterialEmissiveMultiplier = 1.0f;
+		float PerShaderPadding[3]{};
+
 		bool operator==(const PermutationCB& other) const
 		{
 			return VertexShaderDescriptor == other.VertexShaderDescriptor &&
@@ -523,7 +543,9 @@ public:
 			       ExtraShaderDescriptor == other.ExtraShaderDescriptor &&
 			       ExtraFeatureDescriptor == other.ExtraFeatureDescriptor &&
 			       EffectRadius == other.EffectRadius && BaseTextureIsWorking == other.BaseTextureIsWorking && RenderToUI == other.RenderToUI &&
-			       GrassCanopyHeight == other.GrassCanopyHeight;
+			       GrassCanopyHeight == other.GrassCanopyHeight &&
+			       std::equal(std::begin(HeightPyramidSlices), std::end(HeightPyramidSlices), std::begin(other.HeightPyramidSlices)) &&
+			       MaterialEmissiveMultiplier == other.MaterialEmissiveMultiplier;
 		}
 	};
 	STATIC_ASSERT_ALIGNAS_16(PermutationCB);
@@ -634,6 +656,8 @@ public:
 	}
 
 private:
+	Util::FrameChecker sceneTransitionFrame;
+
 	/// The code's defaults, captured on the first load; the bottom settings layer.
 	nlohmann::json defaultSettings;
 	/// Per feature (keyed by GetName()): defaults with the enabled Baseline packs applied. The user's

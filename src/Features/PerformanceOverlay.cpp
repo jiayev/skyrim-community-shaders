@@ -129,6 +129,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ShowBorder,
 	Position,
 	PositionSet,
+	Style,
+	TargetFPS,
+	ColorCodeValues,
+	HighlightStutters,
 	HiddenProfilerGroups)
 
 static const std::unordered_map<RE::BSShader::Type, std::string> kShaderTypeTooltips = {
@@ -162,6 +166,42 @@ void PerformanceOverlay::DrawSettings()
 	if (!IsOverlayVisible()) {
 		weatherPicker();
 		return;
+	}
+
+	{
+		Util::SectionCard card("##OverlayStyle", ICON_TI_CHART_BAR, T(TKEY("style"), "Style"));
+		const std::array<const char*, static_cast<size_t>(PerfOverlayStyle::Count)> styleLabels = {
+			T(TKEY("style_classic"), "Classic"),
+			T(TKEY("style_osd"), "OSD"),
+			T(TKEY("style_compact_bar"), "Compact Bar"),
+			T(TKEY("style_analysis"), "Analysis"),
+			T(TKEY("style_minimal"), "Minimal"),
+		};
+		const std::array<const char*, static_cast<size_t>(PerfOverlayStyle::Count)> styleHints = {
+			T(TKEY("style_classic_hint"), "The original layout, with the draw call table and render pass graph."),
+			T(TKEY("style_osd_hint"), "An on-screen display in the style of hardware monitors: coloured labels, aligned values and a spike-style frametime graph."),
+			T(TKEY("style_compact_bar_hint"), "One slim line of key numbers with a small sparkline. Takes the least room."),
+			T(TKEY("style_analysis_hint"), "Now / Avg / Min / Max for each metric over the last 5 seconds, with a framed graph and a target frametime line."),
+			T(TKEY("style_minimal_hint"), "A single large FPS number with frametime and 1% low beneath it."),
+		};
+		int style = static_cast<int>(GetStyle());
+		if (Util::SegmentedControl("##OverlayStyleSelect", styleLabels.data(), static_cast<int>(styleLabels.size()), style))
+			this->settings.Style = style;
+		Util::SettingHint(styleHints[static_cast<size_t>(style)], false);
+
+		if (GetStyle() != PerfOverlayStyle::Classic) {
+			Util::SettingColumns columns("##OverlayStyleColumns", 3, 9.0f);
+			Util::FitNextItemWithLabel(T(TKEY("target_fps"), "Target FPS"));
+			ImGui::SliderFloat(T(TKEY("target_fps"), "Target FPS"), &this->settings.TargetFPS, Settings::kMinTargetFPS, Settings::kMaxTargetFPS, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::TextUnformatted(T(TKEY("target_fps_tooltip"), "The frame rate you aim for. Readouts turn amber below 95% of it and red below 75%, and the graph draws a line at its frametime."));
+			columns.Next();
+			ImGui::Checkbox(T(TKEY("color_code_values"), "Colour-Code Values"), &this->settings.ColorCodeValues);
+			columns.Next();
+			ImGui::Checkbox(T(TKEY("highlight_stutters"), "Highlight Stutters"), &this->settings.HighlightStutters);
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::TextUnformatted(T(TKEY("highlight_stutters_tooltip"), "Draws graph spikes red when a frame takes more than twice the smoothed frametime."));
+		}
 	}
 
 	{
@@ -329,6 +369,8 @@ void PerformanceOverlay::LoadSettings(json& j)
 		this->settings = PerformanceOverlay::Settings{};
 	}
 	this->settings.FrameHistorySize = std::clamp(this->settings.FrameHistorySize, Settings::kMinFrameHistorySize, Settings::kMaxFrameHistorySize);
+	this->settings.Style = std::clamp(this->settings.Style, 0, static_cast<int>(PerfOverlayStyle::Count) - 1);
+	this->settings.TargetFPS = std::isfinite(this->settings.TargetFPS) ? std::clamp(this->settings.TargetFPS, Settings::kMinTargetFPS, Settings::kMaxTargetFPS) : Settings{}.TargetFPS;
 	this->settings.UpdateInterval = std::isfinite(this->settings.UpdateInterval) ? std::clamp(this->settings.UpdateInterval, 0.001f, Settings::kMaxUpdateInterval) : Settings{}.UpdateInterval;
 	// Hand-edited configs: drop empty and repeated groups
 	auto& hidden = this->settings.HiddenProfilerGroups;
@@ -359,9 +401,6 @@ void PerformanceOverlay::RestoreDefaultSettings()
 
 void PerformanceOverlay::DataLoaded()
 {
-	// Initialize performance overlay state
-	REX::W32::QueryPerformanceFrequency(&this->state.frequency);
-	REX::W32::QueryPerformanceCounter(&this->state.lastFrameCounter);
 	this->state.frameTimeHistory.Resize(this->settings.FrameHistorySize);
 	this->state.postFGFrameTimeHistory.Resize(this->settings.FrameHistorySize);
 }
@@ -377,6 +416,11 @@ void PerformanceOverlay::DrawOverlay()
 		return;
 	}
 	if (!IsOverlayVisible()) {
+		return;
+	}
+
+	if (GetStyle() != PerfOverlayStyle::Classic) {
+		DrawStyledOverlay();
 		return;
 	}
 
@@ -422,35 +466,9 @@ void PerformanceOverlay::DrawOverlay()
 		ImGui::SetNextWindowPos(*defaultPlacement);
 	}
 
-	// Set window size based on whether graphs are shown, was rapidly changing size based on text
-	bool hasGraphs = this->settings.ShowPreFGFrameTimeGraph ||
-	                 (this->settings.ShowPostFGFrameTimeGraph && this->state.isFrameGenerationActive);
-	if (!hasGraphs) {
-		// Calculate minimum width needed based on actual content
-		float minWidth = 0.0f;
-
-		// Calculate width needed for each enabled section
-		if (this->settings.ShowFPS) {
-			// Measure FPS text width
-			std::string fpsText = std::format("{:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
-			if (this->state.isFrameGenerationActive) {
-				fpsText = std::format("Raw FPS: {:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
-			}
-			float fpsWidth = ImGui::CalcTextSize(fpsText.c_str()).x;
-			minWidth = std::max(minWidth, fpsWidth + Settings::kLabelPadding * scale);
-		}
-		if (this->settings.ShowDrawCalls) {
-			minWidth = std::max(minWidth, Settings::kDrawCallsTableWidth * scale * this->settings.TextSize);
-		}
-		if (this->settings.ShowVRAM && menu->GetDXGIAdapter3()) {
-			minWidth = std::max(minWidth, Settings::kVRAMSectionWidth * scale * this->settings.TextSize);
-		}
-
-		minWidth += Settings::kWindowBorderPadding * scale;
-
-		// Set minimum width, but allow auto-resize for larger content
-		ImGui::SetNextWindowSize(ImVec2(minWidth, 0), ImGuiCond_FirstUseEver);
-	}
+	// Sized to its content every frame, so it shrinks when sections are hidden and ignores a stale saved size
+	windowFlags |= ImGuiWindowFlags_AlwaysAutoResize;
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Settings::kClassicWindowPadding.x * scale, Settings::kClassicWindowPadding.y * scale));
 
 	// Create the window
 	Util::BeginWithRoundedClose(std::format("{}{}", T(TKEY("overlay_title"), "Performance Overlay"), kWindowId).c_str(), nullptr, windowFlags);
@@ -466,39 +484,11 @@ void PerformanceOverlay::DrawOverlay()
 		this->settings.PositionSet = true;
 	}
 
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * scale, 1.0f * scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * scale, 3.0f * scale));
 	ImGui::SetWindowFontScale(this->settings.TextSize);
 
-	// Update graph values
 	this->UpdateGraphValues();
-
-	bool needsSeparator = false;
-
-	if (this->settings.ShowFPS) {
-		DrawFPS();
-		needsSeparator = true;
-	}
-
-	if (this->settings.ShowDrawCalls) {
-		if (needsSeparator)
-			ImGui::Separator();
-		DrawDrawCallsTable(mainRows, summaryRows);
-		needsSeparator = true;
-	}
-
-	if (this->settings.ShowCSPasses) {
-		if (needsSeparator)
-			ImGui::Separator();
-		ProfilingRenderer::RenderOverlayGraph();
-		needsSeparator = true;
-	}
-
-	if (this->settings.ShowVRAM && menu->GetDXGIAdapter3()) {
-		if (needsSeparator)
-			ImGui::Separator();
-		DrawVRAM();
-		needsSeparator = true;
-	}
+	DrawClassicStyle(mainRows, summaryRows);
 
 	ImGui::PopStyleVar();             // ItemSpacing
 	ImGui::SetWindowFontScale(1.0f);  // Reset font scale
@@ -507,167 +497,8 @@ void PerformanceOverlay::DrawOverlay()
 	DrawABTestSection(allRows);
 
 	ImGui::End();
-	ImGui::PopStyleVar();    // WindowBorderSize
+	ImGui::PopStyleVar(2);   // WindowPadding, WindowBorderSize
 	ImGui::PopStyleColor();  // WindowBg
-}
-// ============================================================================
-// CORE PERFORMANCE DISPLAY FUNCTIONS
-// ============================================================================
-
-void PerformanceOverlay::DrawFPS()
-{
-	if (ImGui::BeginTable("FrametimeTargets", 2, ImGuiTableFlags_SizingStretchProp)) {
-		ImGui::TableSetupColumn("##prop", ImGuiTableColumnFlags_WidthFixed, ImGui::GetTextLineHeight() * 5);
-		ImGui::TableSetupColumn("##value");
-
-		ImGui::TableNextColumn();
-		ImGui::Text(this->state.isFrameGenerationActive ? T(TKEY("raw_fps"), "Raw FPS:") : T(TKEY("fps"), "FPS:"));
-		ImGui::TableNextColumn();
-
-		ImGui::Text("%.1f (%.2f ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
-
-		if (this->state.avgFps > 0.0f) {
-			ImGui::TableNextColumn();
-			ImGui::Text("%s", T(TKEY("avg_fps"), "Avg:"));
-			ImGui::TableNextColumn();
-			ImGui::Text("%.1f | %s %.1f", this->state.avgFps, T(TKEY("one_percent_low"), "1% Low:"), this->state.onePercentLowFps);
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", T(TKEY("avg_fps_tooltip"), "Average FPS (frames / time) and 1% low (FPS of the 99th percentile frame time) over the last 5 seconds."));
-		}
-
-		if (this->state.isFrameGenerationActive) {
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted(T(TKEY("post_fg_fps"), "Post-FG FPS:"));
-			ImGui::TableNextColumn();
-			ImGui::Text("%.1f (%.2f ms)", this->state.postFGSmoothFps, this->state.postFGSmoothFrameTimeMs);
-		}
-
-		ImGui::EndTable();
-	}
-
-	// Show Pre-FG frametime graph if enabled
-	if (this->settings.ShowPreFGFrameTimeGraph) {
-		// Prepare overlay text
-		char overlay_text[128];
-		snprintf(overlay_text, IM_ARRAYSIZE(overlay_text),
-			"%s%.2f ms (%.1f FPS)",
-			this->state.isFrameGenerationActive ? "Pre-FG: " : "",
-			this->state.smoothFrameTimeMs, this->state.smoothFps);
-
-		// Set graph colors
-		ImGui::PushStyleColor(ImGuiCol_PlotLines, ImVec4(0.0f, 1.0f, 0.0f, 1.0f));  // Green line
-
-		// Draw the graph
-		float graphWidth = ImGui::GetWindowWidth() * 0.9f;
-		ImGui::PlotLines("##frametime",
-			this->state.frameTimeHistory.GetData().data(),
-			this->settings.FrameHistorySize,
-			static_cast<int>(this->state.frameTimeHistory.GetHeadIdx()),
-			overlay_text,
-			this->state.smoothedMinFrameTime, this->state.smoothedMaxFrameTime,
-			ImVec2(graphWidth, 50.0f * Util::GetUIScale() * this->settings.TextSize));
-
-		ImGui::PopStyleColor();
-
-		// Draw frametime target reference lines
-		if (ImGui::BeginTable("FrametimeTargets", 3, ImGuiTableFlags_SizingStretchSame)) {
-			ImGui::TableNextColumn();
-			ImGui::Text("30 FPS: 33.3 ms");
-
-			ImGui::TableNextColumn();
-			ImGui::Text("60 FPS: 16.7 ms");
-
-			ImGui::TableNextColumn();
-			ImGui::Text("120 FPS: 8.3 ms");
-
-			ImGui::EndTable();
-		}
-	}
-
-	// Show Post-FG frametime graph if enabled
-	if (this->settings.ShowPostFGFrameTimeGraph && this->state.isFrameGenerationActive) {
-		Util::Text::Warning("%s", T(TKEY("post_fg_calculated"), "Post-FG: Calculated timing (2x Pre-FG)"));
-		this->DrawPostFGFrameTimeGraph();
-	}
-}
-
-void PerformanceOverlay::DrawVRAM()
-{
-	auto menu = Menu::GetSingleton();
-	if (!menu)
-		return;
-	auto dxgiAdapter3 = menu->GetDXGIAdapter3();
-	if (!dxgiAdapter3)
-		return;
-	DXGI_QUERY_VIDEO_MEMORY_INFO videoMemoryInfo{};
-	HRESULT hr = dxgiAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &videoMemoryInfo);
-
-	// Only proceed if the call succeeded and Budget is not zero
-	if (SUCCEEDED(hr) && videoMemoryInfo.Budget > 0) {
-		float currentGpuUsage = videoMemoryInfo.CurrentUsage / (1024.f * 1024.f * 1024.f);
-		float totalGpuMemory = videoMemoryInfo.Budget / (1024.f * 1024.f * 1024.f);
-		float percent = currentGpuUsage / totalGpuMemory;
-
-		// Center the VRAM text
-		ImGui::TextUnformatted(T(TKEY("vram_usage"), "VRAM Usage:"));
-
-		// Use a centered text format for the numeric values
-		std::string vramText = std::format("{:.2f}GB/{:.2f}GB ({:.1f}%)", currentGpuUsage, totalGpuMemory, 100 * percent);
-		float textWidth = ImGui::CalcTextSize(vramText.c_str()).x;
-		float windowWidth = ImGui::GetWindowWidth();
-
-		// Center the text if it fits within the window
-		if (textWidth < windowWidth) {
-			ImGui::SetCursorPosX((windowWidth - textWidth) * 0.5f);
-			ImGui::Text("%s", vramText.c_str());
-		} else {
-			ImGui::Text("%s", vramText.c_str());
-		}
-
-		// Only move the progress bar, not the text
-		ImGui::ProgressBar(percent, ImVec2(ImGui::GetWindowWidth() * 0.9f, 0.0f), "");
-	} else {
-		// Display a fallback message if we couldn't get the VRAM info
-		ImGui::Text("%s", T(TKEY("vram_not_available"), "VRAM Usage: Not available"));
-	}
-}
-
-void PerformanceOverlay::DrawPostFGFrameTimeGraph()
-{
-	// Prepare overlay text
-	char overlay_text[128];
-	snprintf(overlay_text, IM_ARRAYSIZE(overlay_text),
-		"Post-FG: %.2f ms (%.1f FPS)",
-		state.postFGSmoothFrameTimeMs, state.postFGSmoothFps);
-
-	// Set graph colors - blue for post-FG
-	ImGui::PushStyleColor(ImGuiCol_PlotLines, ImVec4(0.0f, 0.5f, 1.0f, 1.0f));  // Blue line
-
-	// Draw the graph
-	float graphWidth = ImGui::GetWindowWidth() * 0.9f;
-	ImGui::PlotLines("##postfgframetime",
-		state.postFGFrameTimeHistory.GetData().data(),
-		settings.FrameHistorySize,
-		static_cast<int>(state.postFGFrameTimeHistory.GetHeadIdx()),
-		overlay_text,
-		state.smoothedMinFrameTime, state.smoothedMaxFrameTime,
-		ImVec2(graphWidth, 50.0f * Util::GetUIScale() * settings.TextSize));
-
-	ImGui::PopStyleColor();
-
-	// Draw frametime target reference lines
-	if (ImGui::BeginTable("PostFGFrametimeTargets", 3, ImGuiTableFlags_SizingStretchSame)) {
-		ImGui::TableNextColumn();
-		ImGui::Text("30 FPS: 33.3 ms");
-
-		ImGui::TableNextColumn();
-		ImGui::Text("60 FPS: 16.7 ms");
-
-		ImGui::TableNextColumn();
-		ImGui::Text("120 FPS: 8.3 ms");
-
-		ImGui::EndTable();
-	}
 }
 
 // ============================================================================
@@ -1437,7 +1268,9 @@ void PerformanceOverlay::DrawDrawCallsTable(const std::vector<DrawCallRow>& main
 		true,  // Default ascending
 		sorters,
 		rowHandler,
-		summaryRowsCopy);
+		summaryRowsCopy,
+		ImVec2(0.0f, 0.0f),
+		ImGuiTableFlags_Sortable | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX);
 
 	// Handle clear test data request
 	if (clearTestDataRequested) {
@@ -2022,6 +1855,8 @@ void PerformanceOverlay::ResetFrameStats()
 	state.statsFrameTimeSumMs = 0.0;
 	state.avgFps = 0.0f;
 	state.onePercentLowFps = 0.0f;
+	state.windowMinFrameTimeMs = 0.0f;
+	state.windowMaxFrameTimeMs = 0.0f;
 }
 
 void PerformanceOverlay::AccumulateFrameStats()
@@ -2062,8 +1897,14 @@ void PerformanceOverlay::UpdateFrameStats()
 	if (state.statsFrameTimes.empty() || state.statsFrameTimeSumMs < Settings::kStatsMinSeconds * 1000.0) {
 		state.avgFps = 0.0f;
 		state.onePercentLowFps = 0.0f;
+		state.windowMinFrameTimeMs = 0.0f;
+		state.windowMaxFrameTimeMs = 0.0f;
 		return;
 	}
+
+	const auto [minIt, maxIt] = std::ranges::minmax_element(state.statsFrameTimes);
+	state.windowMinFrameTimeMs = *minIt;
+	state.windowMaxFrameTimeMs = *maxIt;
 
 	state.avgFps = Util::CalcFPS(static_cast<float>(state.statsFrameTimeSumMs / state.statsFrameTimes.size()));
 
@@ -2077,7 +1918,15 @@ void PerformanceOverlay::UpdateFrameStats()
 void PerformanceOverlay::UpdateGraphValues()
 {
 	// Check if Frame Generation is active
+	const bool wasFrameGenerationActive = state.isFrameGenerationActive;
 	state.isFrameGenerationActive = globals::features::upscaling.IsFrameGenerationActive();
+	// A frame gap means the overlay was hidden, so frame generation may have restarted unseen
+	const uint32_t frame = globals::state->frameCount;
+	const bool sawPreviousFrame = frame == state.lastGraphFrame || frame == state.lastGraphFrame + 1;
+	state.lastGraphFrame = frame;
+	// Each frame generation session starts its post-FG graph empty rather than with an earlier session's frames
+	if (state.isFrameGenerationActive && (!wasFrameGenerationActive || !sawPreviousFrame))
+		state.postFGFrameTimeHistory.Clear();
 
 	// Sync frame history buffer size with user settings
 	settings.FrameHistorySize = std::clamp(
@@ -2086,6 +1935,20 @@ void PerformanceOverlay::UpdateGraphValues()
 		settings.kMaxFrameHistorySize);
 	state.frameTimeHistory.Resize(settings.FrameHistorySize);
 	state.postFGFrameTimeHistory.Resize(settings.FrameHistorySize);
+
+	// The overlay draws during startup shader compilation, before DataLoaded runs.
+	// The first update only takes the baseline: an interval measured from a counter
+	// read moments earlier is not a frame, and would inflate FPS, the smoothed stats
+	// and the graph. The draw shows the zero-initialised state until the next update.
+	// The stats and graph frame markers still advance, so the next update counts as
+	// contiguous rather than as a gap that would discard its interval.
+	if (state.frequency == 0) {
+		REX::W32::QueryPerformanceFrequency(&state.frequency);
+		REX::W32::QueryPerformanceCounter(&state.lastFrameCounter);
+		state.lastStatsFrame = globals::state->frameCount;
+		state.graphSampleGate.ShouldSample();
+		return;
+	}
 
 	// Calculate counter deltas
 	REX::W32::QueryPerformanceCounter(&state.currentFrameCounter);

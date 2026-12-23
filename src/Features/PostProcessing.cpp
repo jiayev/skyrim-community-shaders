@@ -15,6 +15,7 @@
 #include "Profiler.h"
 #include "State.h"
 #include "Util.h"
+#include "VanillaBinding.h"
 
 #include "PostProcessing/RasterPass.h"
 
@@ -357,18 +358,38 @@ void PostProcessing::ProcessSettings(json& o_json)
 
 	for (auto& feat : pipeline) {
 		if (feat && o_json.contains(feat->GetType())) {
-			if (!feat->IsAutoEnabled())
-				feat->enabled = o_json.value(feat->GetType(), json::object()).value("enabled", true);
-			json featSettings = o_json.value(feat->GetType(), json::object()).value("settings", json::object());
-			feat->LoadSettings(featSettings);
+			try {
+				if (!feat->IsAutoEnabled())
+					feat->enabled = o_json.value(feat->GetType(), json::object()).value("enabled", true);
+				json featSettings = o_json.value(feat->GetType(), json::object()).value("settings", json::object());
+				feat->LoadSettings(featSettings);
+			} catch (const json::exception& e) {
+				logger::warn("Failed to load Post Processing settings for {}: {}", feat->GetType(), e.what());
+				feat->RestoreDefaultSettings();
+			}
 		}
 	}
 
 	if (o_json.contains("cinematic_camera")) {
-		json camJson = o_json["cinematic_camera"];
-		cinematicCamera.LoadSettings(camJson);
+		try {
+			json camJson = o_json["cinematic_camera"];
+			cinematicCamera.LoadSettings(camJson);
+		} catch (const json::exception& e) {
+			logger::warn("Failed to load Post Processing cinematic camera settings: {}", e.what());
+			cinematicCamera.RestoreDefaultSettings();
+		}
 	} else {
 		cinematicCamera.RestoreDefaultSettings();
+	}
+}
+
+void PostProcessing::CollectPresetFiles(const json& a_settings, std::map<std::string, std::filesystem::path>& a_files) const
+{
+	for (const auto& pipe : pipeline) {
+		if (!pipe)
+			continue;
+		if (auto section = a_settings.find(pipe->GetType()); section != a_settings.end() && section->contains("settings"))
+			pipe->CollectPresetFiles((*section)["settings"], a_files);
 	}
 }
 
@@ -422,7 +443,6 @@ void PostProcessing::BuildPipeline()
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::LocalExposure)] = std::make_shared<LocalExposure>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::AutoExposure)] = std::make_shared<HistogramAutoExposure>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::ColorGrading)] = std::make_shared<ColorGrading>();
-	pipeline[static_cast<size_t>(FeaturePipelineIndex::LUT)] = std::make_shared<LUT>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::MotionBlur)] = std::make_shared<MotionBlur>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::DoF)] = std::make_shared<DoF>();
 	pipeline[static_cast<size_t>(FeaturePipelineIndex::PhysicalGlare)] = std::make_shared<PhysicalGlare>();
@@ -439,7 +459,7 @@ void PostProcessing::BuildPipeline()
 void PostProcessing::ApplyDefaultEnabledStates()
 {
 	using enum FeaturePipelineIndex;
-	constexpr std::array kOffByDefault = { LUT, MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
+	constexpr std::array kOffByDefault = { MotionBlur, PhysicalGlare, PhysicalLens, Camera, Border };
 	for (size_t index = 0; index < pipeline.size(); ++index) {
 		if (auto& pipe = pipeline[index]; pipe && !pipe->IsAutoEnabled())
 			pipe->enabled = std::ranges::find(kOffByDefault, static_cast<FeaturePipelineIndex>(index)) == kOffByDefault.end();
@@ -477,8 +497,8 @@ void PostProcessing::SetupResources()
 	colorTargetRetry.clear();
 
 	auto& renderTargets = globals::game::renderer->GetRuntimeData().renderTargets;
-	renderTargets[RE::RENDER_TARGETS::kMAIN].texture->GetDesc(&mainColorDesc);
-	renderTargets[RE::RENDER_TARGETS::kMAIN_COPY].texture->GetDesc(&sceneColorDesc);
+	REX::W32::AsReal(renderTargets[RE::RENDER_TARGETS::kMAIN].texture)->GetDesc(&mainColorDesc);
+	REX::W32::AsReal(renderTargets[RE::RENDER_TARGETS::kMAIN_COPY].texture)->GetDesc(&sceneColorDesc);
 
 	copyCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CopyCB>());
 
@@ -653,6 +673,11 @@ void PostProcessing::ReleaseIdleColorTargets()
 
 bool PostProcessing::BeginLinearProcessing(PostProcessFeature::TextureInfo& texture)
 {
+	// Both pipeline paths start here. Pipeline shaders decode PreExposure from b5, and an unbound slot
+	// reads 0 and freezes auto exposure. PS b4 is left alone: Composite binds its own buffer there.
+	// Bound before the RasterPass below so its restore of PS b0-b5 keeps SharedData on b5.
+	VanillaBinding::BindSharedConstantBuffers(VanillaBinding::SharedBuffers::DataOnly);
+
 	auto& ll = globals::features::linearLighting;
 	if (ll.IsLinearLightingActive())
 		return true;
@@ -706,7 +731,7 @@ void PostProcessing::DrawBeforeUpscaling()
 
 	bool inMainLoadingMenu = state->IsMainOrLoadingMenuOpen();
 	auto gameTexMain = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-	PostProcessFeature::TextureInfo lastTexColor = { gameTexMain.texture, gameTexMain.SRV };
+	PostProcessFeature::TextureInfo lastTexColor = { REX::W32::AsReal(gameTexMain.texture), REX::W32::AsReal(gameTexMain.SRV) };
 	bool processing = false;
 
 	state->BeginPerfEvent("[Post Processing] Pre-Upscale");
@@ -733,7 +758,7 @@ void PostProcessing::DrawBeforeUpscaling()
 
 	if (processing) {
 		const CopyCB conversion{ .gamma = globals::features::linearLighting.IsLinearLightingActive() ? 1.f : Util::ColorSpace::GAME_GAMMA_INV };
-		if (const auto copy = PrepareRenderTargetCopy(gameTexMain.texture, lastTexColor, conversion))
+		if (const auto copy = PrepareRenderTargetCopy(REX::W32::AsReal(gameTexMain.texture), lastTexColor, conversion))
 			CopyToRenderTarget(*copy);
 	}
 
@@ -772,7 +797,7 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 	isrefraction = false;
 
 	auto gameTexMain = useMainCopy ? gameTexMainCopyRT : gameTexMainRT;
-	PostProcessFeature::TextureInfo lastTexColor = { gameTexMain.texture, gameTexMain.SRV };
+	PostProcessFeature::TextureInfo lastTexColor = { REX::W32::AsReal(gameTexMain.texture), REX::W32::AsReal(gameTexMain.SRV) };
 	if (!BeginLinearProcessing(lastTexColor))
 		return sceneTarget;
 	auto gameTexMainAlt = useMainCopy ? gameTexMainRT : gameTexMainCopyRT;
@@ -811,7 +836,7 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 			// Composite takes a scratch target after the preceding effects have selected
 			// its input. Matching the game target lets writeback use a direct copy.
 			D3D11_TEXTURE2D_DESC targetDesc;
-			gameTexMain.texture->GetDesc(&targetDesc);
+			REX::W32::AsReal(gameTexMain.texture)->GetDesc(&targetDesc);
 			if (targetDesc.Width == sceneColorDesc.Width && targetDesc.Height == sceneColorDesc.Height &&
 				targetDesc.SampleDesc.Count == 1 && targetDesc.SampleDesc.Quality == 0) {
 				copyCB->Update(conversion);
@@ -865,10 +890,10 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 	}
 	// Both copies must be ready before either game target is modified. The
 	// alternate is derived from the committed main target, including its format.
-	const auto mainCopy = PrepareRenderTargetCopy(gameTexMain.texture, lastTexColor, conversion);
+	const auto mainCopy = PrepareRenderTargetCopy(REX::W32::AsReal(gameTexMain.texture), lastTexColor, conversion);
 	if (!mainCopy)
 		return sceneTarget;
-	const auto alternateCopy = PrepareRenderTargetCopy(gameTexMainAlt.texture, { gameTexMain.texture, gameTexMain.SRV }, CopyCB{});
+	const auto alternateCopy = PrepareRenderTargetCopy(REX::W32::AsReal(gameTexMainAlt.texture), { REX::W32::AsReal(gameTexMain.texture), REX::W32::AsReal(gameTexMain.SRV) }, CopyCB{});
 	if (!alternateCopy)
 		return sceneTarget;
 
@@ -949,9 +974,11 @@ void PostProcessing::Prepass()
 		UpdateVanillaEffects(globals::state->GetTonemapOwner() == State::TonemapOwner::kPostProcessing);
 	}
 
-	if (auto* lut = GetPipelineFeature<::LUT>(FeaturePipelineIndex::LUT))
-		lut->UpdateTexture();
 	ReleaseIdleColorTargets();
+	for (auto& pipe : pipeline) {
+		if (pipe && !pipe->IsActive())
+			pipe->ReleaseIdleResources();
+	}
 
 	{
 		auto graphicsState = globals::game::graphicsState;
@@ -964,12 +991,14 @@ void PostProcessing::Prepass()
 
 	// Update gameISData
 	const auto ImageSpace = RE::ImageSpaceManager::GetSingleton();
+	if (!ImageSpace)
+		return;
 	const auto& iSRuntimeData = ImageSpace->GetRuntimeData();
 	imageSpaceManager->gameISData = iSRuntimeData.data;
 	if (const auto& overrideBaseData = iSRuntimeData.overrideBaseData) {
 		imageSpaceManager->gameISData.baseData = *overrideBaseData;
-	} else {
-		imageSpaceManager->gameISData.baseData = *iSRuntimeData.currentBaseData;
+	} else if (const auto& currentBaseData = iSRuntimeData.currentBaseData) {
+		imageSpaceManager->gameISData.baseData = *currentBaseData;
 	}
 }
 

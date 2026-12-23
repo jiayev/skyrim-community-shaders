@@ -1,9 +1,20 @@
 #ifndef __LANDSCAPE_SEAMS_HLSLI__
 #define __LANDSCAPE_SEAMS_HLSLI__
 
+#include "Common/Permutation.hlsli"
+
 // Borrowed layers blend color, normal and material only; parallax height stays on the engine's six layers.
+// Seams are a runtime branch rather than a permutation: every landscape pixel shader carries this code and
+// runs it only on draws whose pass set the seams descriptor bit, which halves the landscape pixel shaders
+// to compile. Every use is gated on IsActive(), so other draws take the same arithmetic as without seams.
 namespace LandscapeSeams
 {
+	/** @brief True when this draw's pass carries the seams descriptor bit (LandscapeSeamsFix sets it on blended quads). */
+	bool IsActive()
+	{
+		return (Permutation::PixelShaderDescriptor & Permutation::LightingFlags::LandscapeSeams) != 0;
+	}
+
 	struct QuadData
 	{
 		float2 Origin;
@@ -84,7 +95,7 @@ namespace LandscapeSeams
 			}                                                                                                                                                                              \
 			float landAlpha = landColor.a;                                                                                                                                                 \
 			float4 landNormal = SampleTerrain(NORM_TEX, SampColorSampler, uv, sharedOffset);                                                                                               \
-			float3 landNormalRGB = landNormal.rgb;                                                                                                                                         \
+			float3 landNormalRGB = Math::ReconstructTwoChannelNormal(landNormal.rgb);                                                                                                      \
 			float landNormalAlpha = landNormal.a;                                                                                                                                          \
 			float4 landRMAOS;                                                                                                                                                              \
 			[branch] if (LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, INDEX))                                                                                                          \
@@ -107,7 +118,7 @@ namespace LandscapeSeams
 		}
 #else
 #	define LANDSCAPE_SEAMS_BLEND_EXTRA(INDEX, COLOR_TEX, NORM_TEX, RMAOS_TEX, WEIGHT) \
-		LIGHTING_LANDSCAPE_BLEND_ONE_LAYER(INDEX, COLOR_TEX, SampColorSampler, NORM_TEX, SampColorSampler, WEIGHT, LandscapeSeams::Data.IsSnow[INDEX])
+		LIGHTING_LANDSCAPE_BLEND_ONE_LAYER(INDEX, COLOR_TEX, SampColorSampler, NORM_TEX, SampColorSampler, WEIGHT)
 #endif
 
 #define LANDSCAPE_SEAMS_BLEND_EXTRAS                                                                                                        \

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cfloat>  // For FLT_MAX
 #include <cstdint>
 #include <cstdio>
@@ -187,11 +188,17 @@ namespace Util
 	 */
 	void TextUnformattedDisabled(const char* a_text, const char* a_textEnd = nullptr);
 
+	/** @brief Editor IDs of the realms that bring their own sky: Sovngarde, the Soul Cairn and Apocrypha. */
+	inline const std::array<std::string, 4> kOtherRealms{ "Sovngarde", "DLC01SoulCairn", "DLC01Boneyard", "DLC2ApocryphaWorld" };
+
 	/** @brief True when the worldspace's editor ID is in the list, case-insensitive like the engine. */
 	bool IsWorldspaceListed(std::span<const std::string> a_list, const RE::TESWorldSpace* a_worldspace);
 
-	/** @brief Draws an editable list of worldspace editor IDs with an Add Current button; true when it changed. */
-	bool WorldspaceListEditor(std::vector<std::string>& a_list);
+	/**
+	 * @brief Draws an editable list of worldspace editor IDs with an Add Current button; true when it changed.
+	 * Edits a copy and writes it back under a_mutex, so readers holding a_mutex never see the list change mid-scan.
+	 */
+	bool WorldspaceListEditor(std::vector<std::string>& a_list, std::mutex& a_mutex);
 
 	/** @brief ImGui::SeparatorText in the given font role. */
 	void SeparatorTextWithFont(const char* a_text, Menu::FontRole a_role);
@@ -404,16 +411,19 @@ namespace Util
 		return g_activeDefaultsScopes > 0;
 	}
 
-	/** @brief While active, shows a default-constructed copy in place of the saved settings until the scope ends. */
+	/**
+	 * @brief While active, shows a default-constructed copy in place of the saved settings until the scope ends.
+	 * @param a_mutex Held during each swap, for settings that other threads read under it.
+	 */
 	template <class Settings>
 	class DefaultsWhileActive
 	{
 	public:
-		DefaultsWhileActive(Settings& a_settings, bool a_active) :
-			m_settings(a_settings), m_active(a_active)
+		DefaultsWhileActive(Settings& a_settings, bool a_active, std::mutex* a_mutex = nullptr) :
+			m_settings(a_settings), m_mutex(a_mutex), m_active(a_active)
 		{
 			if (m_active) {
-				std::swap(m_settings, m_saved);
+				Swap();
 				++g_activeDefaultsScopes;
 			}
 		}
@@ -421,7 +431,7 @@ namespace Util
 		{
 			if (m_active) {
 				--g_activeDefaultsScopes;
-				std::swap(m_settings, m_saved);
+				Swap();
 			}
 		}
 
@@ -429,8 +439,17 @@ namespace Util
 		DefaultsWhileActive& operator=(const DefaultsWhileActive&) = delete;
 
 	private:
+		void Swap()
+		{
+			std::unique_lock<std::mutex> lock;
+			if (m_mutex)
+				lock = std::unique_lock(*m_mutex);
+			std::swap(m_settings, m_saved);
+		}
+
 		Settings& m_settings;
 		Settings m_saved{};
+		std::mutex* m_mutex;
 		bool m_active;
 	};
 
@@ -1214,6 +1233,7 @@ namespace Util
 	 * @param cellRender Function to render a cell: (rowIdx, colIdx, const T& row).
 	 * @param footerRows Optional static footer rows (not sorted, rendered after main rows).
 	 * @param outerSize Optional outer size for the table (0,0 = auto-size).
+	 * @param flags Table flags. Keep ImGuiTableFlags_Sortable for the sort to apply.
 	 */
 	template <typename T>
 	void ShowSortedStringTableCustom(
@@ -1225,9 +1245,9 @@ namespace Util
 		const std::vector<std::function<bool(const T&, const T&, bool)>>& customSorts,
 		std::function<void(int, int, const T&)> cellRender,
 		const std::vector<T>& footerRows = {},
-		const ImVec2& outerSize = ImVec2(0, 0))
+		const ImVec2& outerSize = ImVec2(0, 0),
+		ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)
 	{
-		ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
 		ImVec2 tableSize = outerSize;
 		if (outerSize.y == 0.0f) {
 			size_t totalRows = rows.size() + footerRows.size();
@@ -1254,17 +1274,13 @@ namespace Util
 				}
 			}
 
-			// Add separator between main rows and footer rows if there are footer rows
-			if (!footerRows.empty() && !rows.empty()) {
-				ImGui::TableNextRow();
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Separator();
-			}
-
-			// Render static footer rows (not sorted)
+			// Render static footer rows (not sorted), tinted like the header so they read as one summary block
+			const ImVec4 headerBg = ImGui::GetStyleColorVec4(ImGuiCol_TableHeaderBg);
+			const ImU32 footerBg = ImGui::GetColorU32(ImVec4(headerBg.x, headerBg.y, headerBg.z, headerBg.w * 0.6f));
 			for (size_t rowIdx = 0; rowIdx < footerRows.size(); ++rowIdx) {
 				const auto& row = footerRows[rowIdx];
 				ImGui::TableNextRow();
+				ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, footerBg);
 				for (size_t col = 0; col < headers.size(); ++col) {
 					ImGui::TableSetColumnIndex(static_cast<int>(col));
 					if (cellRender) {

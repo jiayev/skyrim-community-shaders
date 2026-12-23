@@ -20,6 +20,9 @@ namespace AtmosphereShadow
 		column_major float4x4 InvShadowProj[2];
 		float2 EndSplitDistances;
 		float2 StartSplitDistances;
+		float DistantEndSplit;
+		uint3 _pad0;
+		column_major float4x4 DistantShadowProj;
 	};
 	StructuredBuffer<DirectionalShadowLightData> DirectionalShadowLights : register(t98);
 
@@ -28,7 +31,7 @@ namespace AtmosphereShadow
 
 	float3 GetVolumetricCloudTransmittance(float3 posWorldRel)
 	{
-		return GetDirlightTransmittance(posWorldRel + FrameBuffer::CameraPosAdjust.xyz, SampTr);
+		return SampleCloudTransmittance(posWorldRel + FrameBuffer::CameraPosAdjust.xyz, SampTr);
 	}
 
 	struct ShadowRayData

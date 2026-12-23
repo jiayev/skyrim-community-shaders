@@ -109,7 +109,7 @@ struct THExtendedRendererState
 
 	void SetPSTexture(size_t textureIndex, RE::BSGraphics::Texture* newTexture)
 	{
-		ID3D11ShaderResourceView* resourceView = newTexture ? newTexture->resourceView : nullptr;
+		auto* resourceView = newTexture ? REX::W32::AsReal(newTexture->resourceView) : nullptr;
 
 		PSTexture[textureIndex] = resourceView;
 		PSResourceModifiedBits |= (1 << textureIndex);
@@ -120,6 +120,11 @@ struct THExtendedRendererState
 		std::fill(PSTexture.begin(), PSTexture.end(), nullptr);
 	}
 } thExtendedRendererState;
+
+ID3D11ShaderResourceView* TerrainHelper::GetDisplacementSRV(uint32_t layer) const
+{
+	return layer < THExtendedRendererState::NumPSTextures ? thExtendedRendererState.PSTexture[layer] : nullptr;
+}
 
 void TerrainHelper::SetShaderResources(ID3D11DeviceContext* a_context)
 {

@@ -694,7 +694,7 @@ void SettingsTabRenderer::RenderShadersSection()
 			Util::Text::Disabled("%s", T("menu.home.shaders_none", "No shaders compiled yet"));
 		} else {
 			ImGui::TextUnformatted(i18n->Format("menu.home.shaders_build_time",
-										   { { "time", shaderCache->GetShaderStatsString(true, true) } }, "Last build: {time}")
+										   { { "time", shaderCache->GetShaderStatsString(true) } }, "Last build: {time}")
 					.c_str());
 			ImGui::SameLine();
 			if (failed > 0)
@@ -805,7 +805,7 @@ void SettingsTabRenderer::RenderKeybindingsSection(SettingsState& state)
 	}
 }
 
-void SettingsTabRenderer::RenderLanguageSection()
+void SettingsTabRenderer::RenderLanguageCombo(const char* label)
 {
 	auto* i18n = I18n::GetSingleton();
 	auto locales = i18n->GetAvailableLocales();
@@ -820,7 +820,7 @@ void SettingsTabRenderer::RenderLanguageSection()
 		}
 	}
 
-	if (ImGui::BeginCombo(T("menu.settings.language", "Language"), currentDisplayName.c_str())) {
+	if (ImGui::BeginCombo(label, currentDisplayName.c_str())) {
 		for (const auto& [code, name] : locales) {
 			bool isSelected = (code == currentLocale);
 			auto displayName = GetLocaleDisplayLabel(code, name);
@@ -836,13 +836,19 @@ void SettingsTabRenderer::RenderLanguageSection()
 		}
 		ImGui::EndCombo();
 	}
+}
+
+void SettingsTabRenderer::RenderLanguageSection()
+{
+	auto* i18n = I18n::GetSingleton();
+	RenderLanguageCombo(T("menu.settings.language", "Language"));
+	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the Community Shaders interface."));
 	if (const int coverage = i18n->GetCoveragePercent(); coverage < 100) {
 		ImGui::TextDisabled("%s", i18n->Format("menu.settings.language_coverage",
 										  { { "percent", std::to_string(coverage) } },
 										  "Only {percent}% of the interface is translated in this language; the rest stays in English.")
 									  .c_str());
 	}
-	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the Community Shaders interface."));
 }
 
 void SettingsTabRenderer::RenderInterfaceOptions()
@@ -1432,7 +1438,7 @@ void SettingsTabRenderer::RenderFontsSection()
 			if (ImGui::BeginChild("##FontPreview", ImVec2(0.0f, 0.0f), ImGuiChildFlags_FrameStyle | ImGuiChildFlags_AutoResizeY)) {
 				MenuFonts::FontRoleGuard sampleFont(role);
 				ImGui::TextWrapped("%s", T("menu.settings.font_preview_sample", "The quick brown fox jumps over the lazy dog."));
-				ImGui::TextWrapped("%s", "0123456789 ABCDEFGHIJKLM abcdefghijklm");
+				ImGui::TextWrapped("%s", "0123456789 ABCDEFGHIJKLM abcdefghijklm");  // i18n-ignore: Latin glyph sample
 			}
 			ImGui::EndChild();
 			ImGui::PopStyleVar();

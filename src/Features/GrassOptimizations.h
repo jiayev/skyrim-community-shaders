@@ -32,14 +32,14 @@ public:
 
 	struct Settings
 	{
-		float MinPixelSize = 2.0f;
 		float FullDetailPixelSize = 10.0f;
-		float MinDensity = 0.07f;
+		float MinDensity = 0.12f;
 		float MeshCostBias = 0.25f;
 		float CostBiasStartDistance = 6000.0f;
 		float InvisibleFadeCull = 0.0f;
 		float RenderDistanceOverride = 0.0f;
-		float EdgeFadeStart = 0.85f;
+		bool EnableEdgeFade = true;
+		float EdgeFadeFraction = 0.25f;
 		bool EnableOcclusionCulling = true;
 		float SimpleShadingPixelSize = 8.0f;
 		// Occlusion bias as a fraction of view depth.
@@ -96,7 +96,7 @@ private:
 		float cameraViewProj[4][4];
 		float cameraPos[4];
 
-		float minPixelSize;
+		float pad0;
 		float fullDetailPixelSize;
 		float lodMinKeep;
 		float lodFadeBand;
@@ -104,7 +104,7 @@ private:
 		float meshCostBias;
 		float projScale;
 		float maxDistSq;
-		float edgeFadeStart;
+		uint32_t edgeFadeEnabled;
 
 		float alphaParam1;
 		float alphaParam2;
@@ -127,18 +127,17 @@ private:
 		float costBiasStartDist;
 
 		float farLODPixelSize;
-		// Precomputed sqrt(maxDistSq) for edge fading.
-		float maxDist;
+		float edgeFadeFraction;
 		float occlusionTightness;
 		// NDC depth = ndcDepthAtInfinity + ndcDepthNumerator / w.
 		float ndcDepthAtInfinity;
 
 		float ndcDepthNumerator;
-		float pad0[3];
+		float pad3[3];
 	};
 	STATIC_ASSERT_ALIGNAS_16(CullParamsCB);
-	static_assert(sizeof(CullParamsCB) == 304 && offsetof(CullParamsCB, occlusionTightness) == 280 && offsetof(CullParamsCB, ndcDepthAtInfinity) == 284 &&
-				  offsetof(CullParamsCB, ndcDepthNumerator) == 288);
+	static_assert(sizeof(CullParamsCB) == 304 && offsetof(CullParamsCB, edgeFadeEnabled) == 204 && offsetof(CullParamsCB, edgeFadeFraction) == 276 &&
+				  offsetof(CullParamsCB, occlusionTightness) == 280 && offsetof(CullParamsCB, ndcDepthAtInfinity) == 284 && offsetof(CullParamsCB, ndcDepthNumerator) == 288);
 
 	struct alignas(16) CullBucketCB
 	{
@@ -182,11 +181,14 @@ private:
 	struct alignas(16) CullBucketEntry
 	{
 		CullBucketCB cull;
-		uint32_t pad0[2]{};
+		// Storm wave time now and last frame, from Grass Collision.
+		float stormTimer = 0.0f;
+		float stormPrevTimer = 0.0f;
 		uint32_t dispatchStart = 0;
-		uint32_t pad1 = 0;
+		// GrassWindClass of the bucket's grass type.
+		uint32_t windClass = 0;
 	};
-	static_assert(sizeof(CullBucketEntry) == 112 && offsetof(CullBucketEntry, dispatchStart) == 104);
+	static_assert(sizeof(CullBucketEntry) == 112 && offsetof(CullBucketEntry, stormTimer) == 96 && offsetof(CullBucketEntry, dispatchStart) == 104);
 
 	/** @brief Sizes the cull dispatch over every CullBucketEntry, matching DispatchParams in GrassCullingCS. */
 	struct alignas(16) CullDispatchCB
@@ -214,7 +216,10 @@ private:
 	struct CullBucketSlot
 	{
 		CullBucketCB cull;
-		std::array<std::byte, 256 - sizeof(CullBucketCB)> cullPadding;
+		// Read only by RunGrass (GrassPinBase, c6), per LOD tier: 1 = cap sway by height so a base with vertex alpha stays planted.
+		std::array<float, kTierCount> pinBase;
+		float drawPad;
+		std::array<std::byte, 256 - sizeof(CullBucketCB) - 16> cullPadding;
 		TruePBR::GrassPBRConstants material;
 		std::array<std::byte, 256 - sizeof(TruePBR::GrassPBRConstants)> materialPadding;
 		GrassPerGeometry geometry;
@@ -230,17 +235,6 @@ private:
 			__m128 nx, ny, nz, d;
 		};
 		Plane planes[6];  // Broadcast each coefficient to test four runs at once.
-	};
-
-	/** @brief Conservative per-bucket limits past which the compute shader rejects every instance. */
-	struct RunCullLimits
-	{
-		float maxDistanceSq = 0.0f;
-		// View depth past which even the bucket's largest instance projects under Min Pixel Size.
-		float maxViewDepth = 0.0f;
-		// Negative MaxPlaneDistance places a whole box deeper than maxViewDepth.
-		FrustumSoA::Plane depthPlane{};
-		bool useDepthPlane = false;
 	};
 
 	/** @brief Four axis-aligned boxes in structure-of-arrays form, one per SSE lane. */
@@ -326,17 +320,17 @@ private:
 	/** @brief Requires ResetCullState() before appending visible runs to the slice table. */
 	void CullBucketSlices(GrassBucket& b, const FrustumSoA& frustumSoA, __m128 camPosV);
 
-	/** @brief Returns true only when every visible group fails frustum or size culling. */
+	/** @brief Returns true only when every visible group fails frustum culling. */
 	bool IsBucketEmpty(const GrassBucket& bucket, const CullParamsCB& params) const;
 
-	/** @brief Conservative distance and view-depth cutoffs for all instances in a bucket. */
-	RunCullLimits BucketCullLimits(const GrassBucket& b) const;
+	/** @brief Returns the conservative squared distance limit for a bucket. */
+	float BucketMaxDistanceSq(const GrassBucket& b) const;
 
 	/** @brief Tests cached blocks, then culls runs in partially visible blocks. */
-	void CullBucketSliceBlocks(GrassBucket& b, const FrustumSoA& frustumSoA, __m128 camPosV, uint32_t planeMask, bool allWithinLimits, const RunCullLimits& limits);
+	void CullBucketSliceBlocks(GrassBucket& b, const FrustumSoA& frustumSoA, __m128 camPosV, uint32_t planeMask, bool allWithinDistance, float maxDistanceSq);
 
 	/** @brief Tests runs [firstRun, endRun) in batches of four. */
-	void CullSliceRuns(GrassBucket& b, const FrustumSoA& frustumSoA, __m128 camPosV, uint32_t firstRun, uint32_t endRun, uint32_t planeMask, bool withinLimits, const RunCullLimits& limits);
+	void CullSliceRuns(GrassBucket& b, const FrustumSoA& frustumSoA, __m128 camPosV, uint32_t firstRun, uint32_t endRun, uint32_t planeMask, bool withinDistance, float maxDistanceSq);
 
 	/** @brief Appends visible groups, coalescing adjacent ranges. */
 	void AppendVisibleGroups(GrassBucket& b, uint32_t firstGroup, uint32_t groupCount);
@@ -413,7 +407,7 @@ private:
 	uint32_t cullBucketCBSlots = 0;
 	inline static constexpr uint32_t kSlotBytes = sizeof(CullBucketSlot);
 	inline static constexpr uint32_t kSlotMaterialOffset = offsetof(CullBucketSlot, material);
-	static_assert(sizeof(CullBucketSlot) == 768 && offsetof(CullBucketSlot, cull) == 0 &&
+	static_assert(sizeof(CullBucketSlot) == 768 && offsetof(CullBucketSlot, cull) == 0 && offsetof(CullBucketSlot, pinBase) == 96 &&
 				  kSlotMaterialOffset == 256 && offsetof(CullBucketSlot, geometry) == 512);
 
 	std::unique_ptr<ConstantBuffer> vanillaDrawCB;
@@ -436,11 +430,6 @@ private:
 	float vanillaMaxDistance = 0.0f;
 	float maxGrassDistance = 0.0f;
 	float maxDistSq = 0.0f;
-
-	// Cached main-view values for bucket depth cutoffs.
-	RE::NiPoint3 cullForward{};
-	float cullForwardDotEye = 0.0f;
-	float cullPixelsPerRadius = 0.0f;
 
 	struct Hooks
 	{

@@ -45,11 +45,14 @@ struct PhysicalSky final : public Feature
 	void RestoreDefaultSettings() override;
 	void LoadSettings(json& o_json) override;
 	void SaveSettings(json& o_json) override;
+	json GetSettingMapEntrySchemas() const override;
 
-	/** @brief Whether Physical Sky is loaded, enabled, and not owned by Effects 11 (unless handed back through the Scene Manager). */
+	/** @brief Whether Physical Sky can run with the current lighting mode and cell settings. */
 	bool IsActive() const;
 	/** @brief Whether Physical Sky rendered this frame. */
 	bool IsRendering() const { return loaded && cbData.enabled; }
+	/** @brief Whether Physical Sky rendered this frame and Sky Sync steers the directional light, not the scene's own. */
+	bool OwnsDirectionalLight() const { return IsRendering() && cbData.directionalLightEnabled; }
 	/** @brief Whether volumetric clouds are enabled and their screen targets have not failed to allocate. */
 	bool VolumetricCloudsEnabled() const { return settings.enableVolumetricClouds && !volumetricScreenResourcesFailed; }
 
@@ -262,7 +265,7 @@ struct PhysicalSky final : public Feature
 
 		// GENERAL
 		uint enabled;  //
-		float pad;
+		uint directionalLightEnabled;
 		float vanillaMix;
 
 		// WORLD
@@ -323,6 +326,8 @@ struct PhysicalSky final : public Feature
 		float4 dirLightDisc;                 // world direction to that body, and its glow weight fading out and back in across a swap
 		float4 diskBillboardScale;
 		float4 moonDiscRadiance[2];  // Masser, Secunda; w = 0: rgb is radiance per texture colour, 1: rgb is mean * solid angle / light Y for the glare tint, -1: vanilla
+		// xy = sin/cos(diskAngularRadius.w)
+		float4 dirLightDiskSinCos{ 0.f, 1.f, 0.f, 0.f };
 	} cbData;
 	STATIC_ASSERT_ALIGNAS_16(CbData);
 
@@ -337,6 +342,7 @@ struct PhysicalSky final : public Feature
 	std::array<MoonPhotometry, 2> moonPhotometry;  // Masser, Secunda
 
 	eastl::unique_ptr<Texture2D> texTrLut = nullptr;  // transmittance
+	eastl::unique_ptr<Texture2D> texDirLightTr = nullptr;
 	constexpr static uint32_t kDiskPhaseLutSize = 2048;
 	constexpr static uint32_t kCloudCoronaLutSize = 1024;
 	constexpr static uint32_t kDiskPhaseLutRows = 12;  // three discs, six corona rows, three multiple-scatter rows
@@ -733,6 +739,10 @@ struct PhysicalSky final : public Feature
 	void SetupVolumetricResources();
 	/** @brief Creates the full-resolution cloud targets on first use; on failure disables volumetric clouds for the session. @return True when they exist. */
 	bool EnsureVolumetricScreenResources();
+	/** @brief Frees the full-resolution cloud targets; EnsureVolumetricScreenResources recreates them. */
+	void ReleaseVolumetricScreenResources();
+	uint32_t volumetricIdleFrames = 0;
+	static constexpr uint32_t kVolumetricIdleReleaseFrames = 600;
 	bool volumetricScreenResourcesFailed = false;
 	/** @brief Clears every cloud output to white transmittance and black luminance. */
 	void ClearVolumetricToNeutral();
