@@ -990,6 +990,64 @@ bool UseSkylightingShadowVisibility()
 #		include "Skylighting/Skylighting.hlsli"
 #	endif
 
+#	if defined(WETNESS_EFFECTS)
+/** @brief Whether rain follows the model instead of the world, so it does not slide over animated meshes. */
+bool IsWetnessAttachedToModel()
+{
+#		if defined(LANDSCAPE)
+	return false;
+#		else
+	return (Permutation::VertexShaderDescriptor & Permutation::LightingFlags::Skinned) != 0 || ((Permutation::VertexShaderDescriptor >> 24) & 0x3F) == Permutation::LightingTechnique::TreeAnim;
+#		endif
+}
+
+/** @brief Whether splashes likely cover the rain flow, from a cheaper occlusion estimate than the lighting uses. */
+bool IsWallRainHidden(float3 worldPosition, float3 vertexNormal)
+{
+#		if defined(SKIN) || defined(HAIR)
+	return false;
+#		else
+	bool hidden = WetnessEffects::GetSplashCoverage(vertexNormal, 1.0) >= 1.0;
+#			if defined(SKYLIGHTING)
+	const float occlusionMargin = 0.25;
+	[branch] if (hidden)
+	{
+		float occlusion = SphericalHarmonics::Unproject(Skylighting::SampleNoBias(worldPosition), float3(0, 0, 1));
+		hidden = occlusion >= WetnessEffects::SPLASH_OCCLUSION_CUTOFF + occlusionMargin;
+	}
+#			endif
+	return hidden;
+#		endif
+}
+
+/**
+ * @brief Evaluates the surface rain flow, empty where it cannot show.
+ *
+ * Call it where few values are live: its registers add to the caller's for every pixel, raining or not.
+ */
+WetnessEffects::WallRainState EvaluateWallRain(PS_INPUT input, float3 vertexNormal, bool inWorld, float nearFactor, float2 parallaxOffset)
+{
+	WetnessEffects::WallRainState rainFlow = (WetnessEffects::WallRainState)0;
+	const bool attachToModel = IsWetnessAttachedToModel();
+	// Derivatives are undefined next to pixels that skip the branch below, so take them before it.
+	// Differentiate before adding the camera offset to preserve nearby detail far from the origin.
+	float3 positionDx = ddx(input.WorldPosition.xyz);
+	float3 positionDy = ddy(input.WorldPosition.xyz);
+	float3 rainPositionDx = attachToModel ? ddx(input.ModelPosition.xyz) : positionDx;
+	float3 rainPositionDy = attachToModel ? ddy(input.ModelPosition.xyz) : positionDy;
+	[branch] if (WetnessEffects::GetWallRainFlowBlend(input.WorldPosition.xyz, vertexNormal, inWorld, nearFactor) > 0.0)
+	{
+		float3 rainPosition = attachToModel ? input.ModelPosition.xyz : input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
+		rainPosition += rainPositionDx * parallaxOffset.x + rainPositionDy * parallaxOffset.y;
+		[branch] if (!IsWallRainHidden(input.WorldPosition.xyz, vertexNormal))
+		{
+			rainFlow = WetnessEffects::GetWallRainState(rainPosition, normalize(vertexNormal), positionDx, positionDy, rainPositionDx, rainPositionDy, attachToModel);
+		}
+	}
+	return rainFlow;
+}
+#	endif
+
 #	if defined(CS_HAIR_SHADING)
 #		include "Hair/Hair.hlsli"
 #	endif
@@ -1160,22 +1218,22 @@ LandscapeBlend BlendLandscapeLayers(PS_INPUT input, float2 uv, bool landscapeSea
 #	endif      // LANDSCAPE
 
 #	if defined(LANDSCAPE) && defined(EMAT)
-/// Height-sharpened landscape layer weights at `coords` (sum 1), from the engine layers of `input`, and
+/// Height-sharpened landscape layer weights at `coords` (sum 1), from the layers of `input`, and
 /// the raw blended height there at HeightScale 1 (TruePBR layer scales kept) and full height blending:
 /// what the terrain virtual texture's height layer stores and what GetParallaxCoords blends near the camera.
-/// @param mipLevels Shared mip of the six layers (ExtendedMaterials::InitializeTerrainMipLevels).
-float LandscapeHeightWeights(PS_INPUT input, float2 coords, float mipLevels[6], StochasticOffsets sharedOffset, out float weights[6])
+/// @param mipLevels Shared mip of the layers (ExtendedMaterials::InitializeTerrainMipLevels).
+float LandscapeHeightWeights(PS_INPUT input, float2 coords, float mipLevels[EM_TERRAIN_LAYERS], StochasticOffsets sharedOffset, out float weights[EM_TERRAIN_LAYERS])
 {
 	float4 w1 = input.LandBlendWeights1;
-	float2 w2 = input.LandBlendWeights2.xy;
-	const float totalWeight = dot(w1, 1.0) + w2.x + w2.y;
+	EM_TERRAIN_WEIGHTS2 w2 = input.LandBlendWeights2.EM_TERRAIN_WEIGHTS2_SWIZZLE;
+	const float totalWeight = dot(w1, 1.0) + dot(w2, 1.0);
 	if (totalWeight > 0.0) {
 		w1 /= totalWeight;
 		w2 /= totalWeight;
 	}
 
-	DisplacementParams params[6];
-	[unroll] for (uint i = 0; i < 6; i++)
+	DisplacementParams params[EM_TERRAIN_LAYERS];
+	[unroll] for (uint i = 0; i < EM_TERRAIN_LAYERS; i++)
 	{
 		params[i].DisplacementScale = 1.0;
 		params[i].DisplacementOffset = 0.0;
@@ -1189,11 +1247,15 @@ float LandscapeHeightWeights(PS_INPUT input, float2 coords, float mipLevels[6], 
 	params[3].HeightScale = LandscapeTexture4PBRParams.y;
 	params[4].HeightScale = LandscapeTexture5PBRParams.y;
 	params[5].HeightScale = LandscapeTexture6PBRParams.y;
+#			if defined(EM_VT_BAKE)
+	if (LandscapeSeams::IsActive()) {
+		params[6].HeightScale = LandscapeSeams::Data.PBRParams[0].y;
+		params[7].HeightScale = LandscapeSeams::Data.PBRParams[1].y;
+	}
+#			endif
 #		endif
 
 	const float blendFactor = SharedData::extendedMaterialSettings.EnableHeightBlending ? 1.0 : 0.0;
-	if (SharedData::extendedMaterialSettings.EnableHeightBlending)
-		ExtendedMaterials::BreakUpTerrainWeights(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, w1, w2);
 	w1 = lerp(w1, smoothstep(0, 1, w1), blendFactor);
 	w2 = lerp(w2, smoothstep(0, 1, w2), blendFactor);
 	const ExtendedMaterials::TerrainHeightBlend blend = ExtendedMaterials::PrepareTerrainHeightBlend(blendFactor, w1, w2, params);
@@ -1225,39 +1287,35 @@ VTBakeOutput TerrainVTBakePS(PS_INPUT input)
 		LandscapeSeams::Load(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, input.LandBlendWeights1, input.LandBlendWeights2);
 	}
 
-	float totalWeight = dot(input.LandBlendWeights1, 1.0) + input.LandBlendWeights2.x + input.LandBlendWeights2.y;
-	if (landscapeSeams) {
-		totalWeight += dot(LandscapeSeams::ExtraWeights, 1.0);
-		if (totalWeight > 0.0)
-			LandscapeSeams::ExtraWeights /= totalWeight;
-	}
+	// The borrowed layers' weights ride in zw (EM_TERRAIN_LAYERS); zero without seams.
+	input.LandBlendWeights2.zw = LandscapeSeams::ExtraWeights;
+	const float totalWeight = dot(input.LandBlendWeights1, 1.0) + dot(input.LandBlendWeights2, 1.0);
 	if (totalWeight > 0.0) {
 		input.LandBlendWeights1 /= totalWeight;
-		input.LandBlendWeights2.xy /= totalWeight;
+		input.LandBlendWeights2 /= totalWeight;
 	}
 
 	const float2 uv = input.TexCoord0.xy;
-	float mipLevels[6];
+	float mipLevels[EM_TERRAIN_LAYERS];
 	float maxTexDim;
 	ExtendedMaterials::InitializeTerrainMipLevels(uv, mipLevels, maxTexDim);
 #		if defined(TERRAIN_VARIATION)
-	StochasticOffsets sharedOffset = ComputeStochasticOffsets(input.TexCoord0.zw, input.Position.xy);
+	StochasticOffsets sharedOffset = ComputeStochasticOffsets(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, input.Position.xy);
 #		else
 	StochasticOffsets sharedOffset = (StochasticOffsets)0;
 #		endif
 
-	// Height blending covers only the engine layers; they keep their share beside the borrowed ones.
 	float height = 0.0;
 	[branch] if (LANDSCAPE_PARALLAX_ENABLED)
 	{
-		float weights[6];
+		float weights[EM_TERRAIN_LAYERS];
 		height = LandscapeHeightWeights(input, uv, mipLevels, sharedOffset, weights);
 		if (SharedData::extendedMaterialSettings.EnableHeightBlending) {
-			const float engineShare = dot(input.LandBlendWeights1, 1.0) + input.LandBlendWeights2.x + input.LandBlendWeights2.y;
-			input.LandBlendWeights1 = float4(weights[0], weights[1], weights[2], weights[3]) * engineShare;
-			input.LandBlendWeights2.xy = float2(weights[4], weights[5]) * engineShare;
+			input.LandBlendWeights1 = float4(weights[0], weights[1], weights[2], weights[3]);
+			input.LandBlendWeights2 = float4(weights[4], weights[5], weights[6], weights[7]);
 		}
 	}
+	LandscapeSeams::ExtraWeights = input.LandBlendWeights2.zw;
 
 	const LandscapeBlend blend = BlendLandscapeLayers(input, uv, landscapeSeams LANDSCAPE_OFFSET_ARG);
 
@@ -1458,13 +1516,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if defined(LANDSCAPE)
 #		if defined(TERRAIN_VARIATION) || defined(EMAT)
 #			if defined(TERRAIN_VARIATION)
-	StochasticOffsets sharedOffset = ComputeStochasticOffsets(input.TexCoord0.zw, input.Position.xy);
+	StochasticOffsets sharedOffset = ComputeStochasticOffsets(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, input.Position.xy);
 #			else
 	StochasticOffsets sharedOffset = (StochasticOffsets)0;
 #			endif
 #		endif
 #		if defined(EMAT)
-	float mipLevels[6];
+	float mipLevels[EM_TERRAIN_LAYERS];
 	bool hasTerrainParallaxShadow = false;
 #		endif
 #	else
@@ -1475,7 +1533,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #	if defined(EMAT)
 #		if defined(LANDSCAPE)
-	DisplacementParams displacementParams[6];
+	DisplacementParams displacementParams[EM_TERRAIN_LAYERS];
 	displacementParams[0].DisplacementScale = 1.f;
 	displacementParams[0].DisplacementOffset = 0.f;
 	displacementParams[0].HeightScale = 1;
@@ -1691,11 +1749,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		displacementParams[5].HeightScale *= LandscapeTexture6PBRParams.y;
 #			endif
 
-#			if !defined(EM_TERRAIN_VT_LAND)  // the virtual texture bakes the broken-up weights per page
-		if (SharedData::extendedMaterialSettings.EnableHeightBlending)
-			ExtendedMaterials::BreakUpTerrainWeights(input.WorldPosition.xy + FrameBuffer::CameraPosAdjust.xy, input.LandBlendWeights1, input.LandBlendWeights2.xy);
-#			endif
-		float weights[6];
+		float weights[EM_TERRAIN_LAYERS];
 		weights[0] = input.LandBlendWeights1.x;
 		weights[1] = input.LandBlendWeights1.y;
 		weights[2] = input.LandBlendWeights1.z;
@@ -1715,7 +1769,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			// Fades out over the same range as the parallax path's height blend (GetParallaxCoords).
 			const float nearBlendToFar = smoothstep(1024.0 * 1024.0, 2048.0 * 2048.0, viewPosition.z * viewPosition.z);
 			float unusedHeight;
-			unusedHeight = ExtendedMaterials::GetTerrainHeight(screenNoise, input, uv, mipLevels, displacementParams, sqrt(saturate(1.0 - nearBlendToFar)), input.LandBlendWeights1, input.LandBlendWeights2.xy, sharedOffset, weights);
+			unusedHeight = ExtendedMaterials::GetTerrainHeight(screenNoise, input, uv, mipLevels, displacementParams, sqrt(saturate(1.0 - nearBlendToFar)), input.LandBlendWeights1, input.LandBlendWeights2.EM_TERRAIN_WEIGHTS2_SWIZZLE, sharedOffset, weights);
 		}
 #			endif
 
@@ -1750,6 +1804,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		parallaxSurfaceHeight.y = 0.0;
 #			endif
 	wetnessParallaxOffset = WetnessEffects::GetParallaxSampleOffset(uv - uvOriginal, uvOriginal_ddx, uvOriginal_ddy, parallaxSurfaceHeight.y);
+#		endif
+#		if !defined(MODELSPACENORMALS) && !defined(LANDSCAPE)
+	WetnessEffects::WallRainState wetnessRainFlow = EvaluateWallRain(input, vertexNormal, inWorld, nearFactor, wetnessParallaxOffset);
 #		endif
 #	endif
 
@@ -2320,7 +2377,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	const float2 groundFold = -surfaceNormal.xy / (1.0 + saturate(surfaceNormal.z));
 	const float2 groundDX = ddx(input.WorldPosition.xy) + groundFold * ddx(input.WorldPosition.z);
 	const float2 groundDY = ddy(input.WorldPosition.xy) + groundFold * ddy(input.WorldPosition.z);
-	[branch] if (SharedData::terrainBlendingSettings.Enabled && (Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::TerrainNoBlend) == 0)
+	// Menu models are not placed in the world, so CameraPosAdjust gives them no absolute position to find the ground with.
+	[branch] if ((inWorld || inReflection) && SharedData::terrainBlendingSettings.Enabled && (Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::TerrainNoBlend) == 0)
 	{
 		const float3 absolutePosition = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
 		float groundZ;
@@ -2402,6 +2460,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 #	if defined(MODELSPACENORMALS)
 	float3 vertexNormal = worldNormal;
+#	endif
+
+	// Landscape waits until its layers are blended: their weights and mips are live before that.
+#	if defined(WETNESS_EFFECTS) && (defined(MODELSPACENORMALS) || defined(LANDSCAPE))
+	WetnessEffects::WallRainState wetnessRainFlow = EvaluateWallRain(input, vertexNormal, inWorld, nearFactor, wetnessParallaxOffset);
 #	endif
 
 	float3 screenSpaceNormal = normalize(FrameBuffer::WorldToView(worldNormal, false));
@@ -2546,6 +2609,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// image-based and deferred reflections follow the page like TruePBR land (min roughness: PBR::Constants).
 	material.F0 = lerp(lodPbrRmaos.w, baseColor.xyz, lodPbrRmaos.y) * lodPbrWeight;
 	material.Roughness = lerp(1.0, clamp(lodPbrRmaos.x, 0.04, 1.0), lodPbrWeight);
+	material.AO = lerp(1.0, lodPbrRmaos.z, lodPbrWeight);
 #		else
 	material.SpecularColor = hasSpecular ? SpecularColor.xyz : 0;
 #		endif
@@ -2753,13 +2817,12 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 
 	bool wetnessSkinned = (Permutation::VertexShaderDescriptor & Permutation::LightingFlags::Skinned) != 0;
-	bool attachWetnessToModel = wetnessSkinned || ((Permutation::VertexShaderDescriptor >> 24) & 0x3F) == Permutation::LightingTechnique::TreeAnim;
 #		if defined(DEFERRED)
 	float3 wetnessRipplePosition = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
 #		else
 	float3 wetnessRipplePosition = !FrameBuffer::FrameParams.y ? input.ModelPosition.xyz : input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
 #		endif
-	if (attachWetnessToModel)
+	if (IsWetnessAttachedToModel())
 		wetnessRipplePosition = input.ModelPosition.xyz;
 #		if !(defined(SKIN) && defined(CS_SKIN))
 	bool enableWetnessPuddleEffects = !wetnessSkinned;
@@ -2774,7 +2837,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	if (skinEnabled && skinWetness > 0.0f)
 		wetnessBaseNormal = skinWetNormal;
 #		endif
-	WetnessEffects::SurfaceWetnessState wetnessState = WetnessEffects::GetSurfaceWetnessState(input.WorldPosition.xyz, wetnessRipplePosition, wetnessPuddlePosition, wetnessBaseNormal, vertexNormal.xyz, waterHeight, wetnessOcclusion, nearFactor, rainWetnessOverride, rainWetnessAdd, enableWetnessPuddleEffects, enableWetnessRainFlowEffects, attachWetnessToModel, wetnessParallaxOffset, parallaxSurfaceHeight);
+	WetnessEffects::SurfaceWetnessState wetnessState = WetnessEffects::GetSurfaceWetnessState(input.WorldPosition.xyz, wetnessRipplePosition, wetnessPuddlePosition, wetnessBaseNormal, vertexNormal.xyz, waterHeight, wetnessOcclusion, nearFactor, rainWetnessOverride, rainWetnessAdd, enableWetnessPuddleEffects, enableWetnessRainFlowEffects, wetnessRainFlow, parallaxSurfaceHeight);
 
 #		if defined(CS_SKIN_SHADING)
 	if (skinEnabled) {
@@ -3081,7 +3144,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		dirLightOutput.specular *= saturate(dot(N, dirLightContext.lightDir));
 		[branch] if (lodPbrWeight > 0.0)
 		{
-			// TruePBR land's sun specular (PBR::GetDirectLightInput without glints, fuzz or thin surfaces).
+			// TruePBR land's sun lighting (PBR::GetDirectLightInput without glints, fuzz or thin surfaces).
 			const float roughness = material.Roughness;
 			const float3 L = LightDisk::SpecularDirection(N, V, dirLightContext.lightDir, dirLightContext.lightDisk);
 			const float3 H = normalize(V + L);
@@ -3092,7 +3155,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			const float3 F = BRDF::F_Schlick(material.F0 / lodPbrWeight, saturate(dot(V, H)));
 			// Legacy light units, scaled as EvaluateWetnessLighting scales its PBR lobe in legacy shaders.
 			const float3 pbrSpecular = D * visibility * F * dirLightContext.lightColor * dirLightContext.detailedShadow * NdotL * Color::PBRLightingCompensation * Color::PBRLightingScale;
-			dirLightOutput.specular = lerp(dirLightOutput.specular, pbrSpecular, lodPbrWeight);
+			const float microShadow = SharedData::truePBRSettings.EnableMicroShadows != 0 ? lerp(1.0, ApproximateDirectOcculusion(material.AO, dot(N, dirLightContext.lightDir)), SharedData::truePBRSettings.MicroShadowStrength) : 1.0;
+			dirLightOutput.specular = lerp(dirLightOutput.specular, pbrSpecular * microShadow, lodPbrWeight);
+			dirLightOutput.diffuse *= lerp(1.0, (1.0 - F) * microShadow, lodPbrWeight);
 		}
 #	endif
 		dirLightOutput.transmission *= dirTransmissionContactShadow;
@@ -3495,6 +3560,12 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		GetIndirectLobeWeights(indirectLobeWeights, indirectContext, material,
 			uvOriginal);
 
+#	if defined(EM_LOD_TERRAIN) && !defined(TRUE_PBR)
+	// Ambient occlusion as PBR::GetIndirectLobeWeights applies it; a legacy page's AO is 1, which changes nothing.
+	indirectLobeWeights.diffuse *= MultiBounceAO(material.BaseColor, material.AO);
+	indirectLobeWeights.specular *= SpecularOcclusion(saturate(dot(indirectContext.worldNormal, indirectContext.viewDir)), material.Roughness * material.Roughness, material.AO);
+#	endif
+
 #	if defined(CS_SKIN_SHADING) && defined(SSS) && defined(DEFERRED)
 	const float skinDiffuseAO = skinEnabled ? saturate(Skin::DiffuseAO(material)) : 1.0f;
 #	endif
@@ -3588,6 +3659,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		specularColor *= Color::PBRLightingScale;
 		indirectLobeWeights.diffuse *= Color::PBRLightingScale;
 	}
+#	elif defined(EM_LOD_TERRAIN)
+	// The PBR sun specular above already carries the scale.
+	const float lodPbrScale = lerp(1.0, Color::PBRLightingScale, lodPbrWeight);
+	color.xyz *= lodPbrScale;
+	indirectLobeWeights.diffuse *= lodPbrScale;
 #	endif
 
 	float3 outputAlbedo = indirectLobeWeights.diffuse * vertexColor.xyz;
@@ -3598,6 +3674,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float3 skylightingAlbedo = outputAlbedo;
 #		if defined(TRUE_PBR)
 	skylightingAlbedo /= Color::PBRLightingScale;
+#		elif defined(EM_LOD_TERRAIN)
+	skylightingAlbedo /= lodPbrScale;
 #		endif
 	Skylighting::ApplySkylighting(color.xyz, directionalAmbientColor, skylightingAlbedo, skylightingDiffuse);
 #	endif
